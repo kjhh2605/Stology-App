@@ -36,8 +36,16 @@ impl ImageLink {
         )
     }
 }
+/// The Markdown dialect of a note. The editor and the core read note text
+/// with these options only, so they agree on blocks, links and images.
+pub const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_STRIKETHROUGH);
+pub fn parser(source: &str) -> Parser<'_> {
+    Parser::new_ext(source, OPTIONS)
+}
 pub fn images(source: &str) -> Vec<ImageLink> {
-    Parser::new_ext(source, Options::all())
+    parser(source)
         .into_offset_iter()
         .filter_map(|(event, bytes)| {
             let Event::Start(Tag::Image {
@@ -160,5 +168,14 @@ mod tests {
         assert_eq!(rebase(&moved, "a/b", ""), markup);
         let code = format!("```\n{markup}\n```");
         assert_eq!(rebase(&code, "", "a"), code);
+    }
+    /// Audit I-2. With every parser option on, the lines from a rule that
+    /// follows a blank line to the next rule are a metadata block, and an
+    /// image written between them is not found.
+    #[test]
+    fn an_image_between_two_rules_is_found() {
+        let source = "---\n글\n![첫째](a.png)\n---\n\n뒤\n\n---\n글\n\n![둘째](b.png)\n\n---\n";
+        let found: Vec<_> = images(source).into_iter().map(|image| image.destination).collect();
+        assert_eq!(found, ["a.png", "b.png"]);
     }
 }

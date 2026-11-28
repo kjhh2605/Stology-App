@@ -135,17 +135,21 @@ fn main() {
             assert_eq!(text.string().to_string(), continued);
             check_caret(continued);
         }
-        for (source, empty, restored) in [
-            ("<u>한</u>", "<u></u>", "<u>새</u>"),
-            ("[한](https://example.test)", "[](https://example.test)", "[새](https://example.test)"),
+        // Deleting all a wrapper holds takes the wrapper with it, so nothing
+        // hidden is left behind. Typing over the same selection keeps it.
+        for (source, typed) in [
+            ("<u>한</u>", "<u>새</u>"),
+            ("[한](https://example.test)", "[새](https://example.test)"),
         ] {
             show(source);
             text.setSelectedRange(NSRange::new(position(source, "한"), 1));
             let _: () = msg_send![&*text, deleteBackward:std::ptr::null::<AnyObject>()];
-            assert_eq!(text.string().to_string(), empty);
-            check_caret(empty);
+            assert_eq!(text.string().to_string(), "");
+            check_caret("emptied wrapper");
+            show(source);
+            text.setSelectedRange(NSRange::new(position(source, "한"), 1));
             native_insert(&text, "새");
-            assert_eq!(text.string().to_string(), restored);
+            assert_eq!(text.string().to_string(), typed);
         }
         for (source, separator, overlay_class) in [
             ("본문\n\n![](pixel.png)", "\n\n", class!(StologyInlineMarkdownImage)),
@@ -424,19 +428,22 @@ fn main() {
             font_at(&text, task_start).pointSize() < 0.1,
             "inactive task syntax remains visible"
         );
+        // A table stays a grid wherever the caret is asked to go. Its source
+        // is never shown in place, and a caret sent into it comes to rest in
+        // the text below.
         text.setSelectedRange(NSRange::new(table_start, 0));
         editor::style_with_base(&text, Some(&directory));
-        assert_eq!(
-            table_count(&text),
-            0,
-            "active table has duplicate rendered grid"
-        );
+        assert_eq!(table_count(&text), 1, "a table left its grid for the caret");
         assert!(
-            font_at(&text, table_start).pointSize() > 10.0,
-            "active table syntax hidden"
+            font_at(&text, table_start).pointSize() < 0.1,
+            "table source shown in place"
         );
-        text.setSelectedRange(NSRange::new(0, 0));
-        editor::style_with_base(&text, Some(&directory));
+        let placed: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(
+            (placed.location, placed.length),
+            (position(body, "확인"), 0),
+            "a caret sent into a table did not land below it"
+        );
         let table = text
             .subviews()
             .iter()
@@ -445,18 +452,18 @@ fn main() {
                 result
             })
             .unwrap();
+        // A click on the grid is for its cells. It does not open the source.
         let _: () = msg_send![&*table,mouseDown:std::ptr::null::<NSEvent>()];
         let clicked: NSRange = msg_send![&*text, selectedRange];
         assert_eq!(
-            clicked.location, table_start,
-            "table click mapped to wrong source block"
+            (clicked.location, clicked.length),
+            (placed.location, 0),
+            "a click on the grid moved the caret into table source"
         );
-        // No manual style/timer tick here: the mouse callback must reveal the
-        // source before an immediate Korean composition event can arrive.
-        assert_eq!(table_count(&text), 0, "table reveal deferred until timer");
+        assert_eq!(table_count(&text), 1, "a click on the grid removed it");
         assert!(
-            font_at(&text, table_start).pointSize() > 10.0,
-            "table source still concealed immediately after click"
+            font_at(&text, table_start).pointSize() < 0.1,
+            "table source shown after a click"
         );
         assert_eq!(
             text.subviews()
@@ -656,12 +663,18 @@ fn main() {
             let wrap_height = rect_at("끝표시").origin.y - rect_at("두 번째").origin.y;
             assert!(wrap_height >= 24.0);
             assert!((wrap_height / 24.0 - (wrap_height / 24.0).round()).abs() < 0.01, "wrapped list height: {wrap_height}");
+            // A heading keeps the spacing of body text: none before, 10pt after.
             assert_eq!(paragraph_at("첫 제목").paragraphSpacingBefore(), 0.0);
-            assert_eq!(paragraph_at("다음 제목").paragraphSpacingBefore(), 24.0);
-            assert_eq!(paragraph_at("다음 제목").paragraphSpacing(), 8.0);
+            assert_eq!(paragraph_at("다음 제목").paragraphSpacingBefore(), 0.0);
+            assert_eq!(paragraph_at("다음 제목").paragraphSpacing(), 10.0);
             assert_eq!(paragraph_at("두 번째").paragraphSpacing(), 4.0);
             assert_eq!(paragraph_at("확인 항목").paragraphSpacing(), 0.0);
-            assert_eq!(paragraph_at("\n1. 첫 항목").paragraphSpacing(), 6.0);
+            // A blank line takes the room of a line of text: what a line of
+            // text has as line spacing stands before it.
+            let blank = paragraph_at("\n1. 첫 항목");
+            assert_eq!((blank.paragraphSpacingBefore(), blank.lineSpacing(), blank.paragraphSpacing()), (6.0, 0.0, 10.0));
+            let blank_pitch = rect_at("첫 항목").origin.y - rect_at("본문 둘째").origin.y;
+            assert!((blank_pitch - 2.0 * body_pitch).abs() < 0.1, "blank line pitch: {blank_pitch}");
             assert_eq!(paragraph_at("let value").paragraphSpacing(), 0.0);
             assert_eq!(text.string().to_string(), fixture);
             println!("PASS: B note spacing; body pitch={body_pitch}, item pitch={item_pitch}, wrapped height={wrap_height}; heading/blank/task/code boundaries and source preserved.");

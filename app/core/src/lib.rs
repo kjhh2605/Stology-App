@@ -4,6 +4,7 @@ pub mod chat;
 mod antigravity;
 pub mod distill;
 pub mod knowledge;
+pub mod merge;
 pub mod ontology;
 pub mod organize;
 pub mod pdf_recovery;

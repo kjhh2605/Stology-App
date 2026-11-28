@@ -78,6 +78,7 @@ Mermaid 11.12.2 (MIT)를 내장한다. 고정 출처·체크섬은 [런타임 �
 | objc2-core-text | 0.3.2 | Zlib OR Apache-2.0 OR MIT | 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b | https://github.com/madsmtm/objc2 | 없음 |
 | objc2-core-video | 0.3.2 | Zlib OR Apache-2.0 OR MIT | 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b | https://github.com/madsmtm/objc2 | 없음 |
 | objc2-encode | 4.1.0 | MIT | 8d214f5477365ffcbcbb7de058c86ed9a518efb7 | https://github.com/madsmtm/objc2 | 없음 |
+| objc2-exception-helper | 0.1.1 | Zlib OR Apache-2.0 OR MIT | 8d214f5477365ffcbcbb7de058c86ed9a518efb7 | https://github.com/madsmtm/objc2 | 없음 |
 | objc2-foundation | 0.3.2 | MIT | 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b | https://github.com/madsmtm/objc2 | 없음 |
 | objc2-io-surface | 0.3.2 | Zlib OR Apache-2.0 OR MIT | 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b | https://github.com/madsmtm/objc2 | 없음 |
 | objc2-quartz-core | 0.3.2 | Zlib OR Apache-2.0 OR MIT | 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b | https://github.com/madsmtm/objc2 | 없음 |

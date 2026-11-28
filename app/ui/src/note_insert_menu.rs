@@ -68,6 +68,7 @@ impl MarkdownEditor {
 
     unsafe fn insert_block_text(&self, replacement: &NSString, range: NSRange) {
         // This is a complete Markdown edit. Bypass smart typing and multi-selection replacement.
+        let _own = OwnEdit::begin();
         let _: () = msg_send![super(self), insertText:replacement, replacementRange:range];
     }
 }

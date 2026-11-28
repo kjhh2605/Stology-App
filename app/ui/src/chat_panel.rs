@@ -168,9 +168,13 @@ define_class!(
  impl ChatTarget {#[unsafe(method(chatAction:))] fn action(&self,sender:&AnyObject){let tag:i64=unsafe{msg_send![sender,tag]};enqueue(tag);}}
 );
 define_class!(
- #[unsafe(super(NSTextView))] #[thread_kind=MainThreadOnly] struct ChatInput;
+ #[unsafe(super(NSTextView))] #[thread_kind=MainThreadOnly] #[ivars=Retained<AnyObject>] struct ChatInput;
  unsafe impl NSObjectProtocol for ChatInput {}
- impl ChatInput {#[unsafe(method(keyDown:))] unsafe fn key_down(&self,event:&NSEvent){
+ impl ChatInput {
+ // 질문 입력창은 실행 취소 기록을 따로 가진다. 창의 기록을 함께 쓰면 노트의 ⌘Z가
+ // 질문을 지우고, 전송으로 비운 뒤에는 이미 없는 글자를 가리키는 기록이 노트 쪽에 남는다.
+ #[unsafe(method(undoManager))] fn own_undo(&self)->*mut AnyObject{Retained::as_ptr(self.ivars()) as *mut AnyObject}
+ #[unsafe(method(keyDown:))] unsafe fn key_down(&self,event:&NSEvent){
    let marked:bool=msg_send![self,hasMarkedText];
    if !marked && event.modifierFlags().contains(NSEventModifierFlags::Command) && event.keyCode()==36 {enqueue(1);return;}
    let _:()=msg_send![super(self),keyDown:event];
@@ -470,8 +474,9 @@ unsafe fn send_button_state(button: &NSButton, stopping: bool) {
 unsafe fn area(input: bool) -> (Retained<NSScrollView>, Retained<NSTextView>) {
     let scroll = crate::scrollbar::vertical(rect(0., 0., 300., 100.));
     let text: Retained<NSTextView> = if input {
+        let undo: Retained<AnyObject> = msg_send![objc2::class!(NSUndoManager), new];
         let t: Retained<ChatInput> =
-            msg_send![ChatInput::alloc(mtm()),initWithFrame:rect(0.,0.,300.,100.)];
+            msg_send![super(ChatInput::alloc(mtm()).set_ivars(undo)),initWithFrame:rect(0.,0.,300.,100.)];
         Retained::into_super(t)
     } else {
         NSTextView::initWithFrame(NSTextView::alloc(mtm()), rect(0., 0., 300., 100.))
@@ -496,6 +501,14 @@ unsafe fn area(input: bool) -> (Retained<NSScrollView>, Retained<NSTextView>) {
     let _: () = msg_send![&text,setAccessibilityLabel:&*NSString::from_str(if input{"질문 입력"}else{"학습도우미 대화"})];
     scroll.setDocumentView(Some(&text));
     (scroll, text)
+}
+/// 입력창의 글을 코드로 바꾼다. 바꾸기 전 글자를 가리키는 실행 취소 기록은 버린다.
+unsafe fn set_input(input: &NSTextView, value: &str) {
+    input.setString(&NSString::from_str(value));
+    let undo: Option<Retained<AnyObject>> = msg_send![input, undoManager];
+    if let Some(undo) = undo {
+        let _: () = msg_send![&*undo, removeAllActions];
+    }
 }
 impl Panel {
     pub unsafe fn new() -> Self {
@@ -1033,7 +1046,7 @@ impl Panel {
         }
         self.last_draft = strv(&self.data, "draft");
         let pending = self.running.as_ref().is_some_and(|r| r.pending_in(self.workspace.as_deref(), &self.selected));
-        self.input.setString(&NSString::from_str(if pending { "" } else { &self.last_draft }));
+        set_input(&self.input, if pending { "" } else { &self.last_draft });
         // 붙인 노트는 그 과목의 질문에만 간다.
         self.attached = None;
         self.note_chip.close_preview();
@@ -1288,7 +1301,7 @@ impl Panel {
             images: self.attachments.len(),
             context,
         });
-        self.input.setString(&NSString::from_str(""));
+        set_input(&self.input, "");
         self.scroll_to_bottom = true;
         self.render();
     }
@@ -1687,7 +1700,7 @@ impl Panel {
    n if (2000..3000).contains(&n)=>{if !self.busy(){let turn=self.data["turns"][n as usize-2000].clone();let prompt=strv(&turn,"user");if self.input.string().to_string().trim().is_empty(){
        // 다시 시도는 그 질문에 붙였던 노트도 다시 보낸다.
        if turn["context"].is_object(){self.attached=Some(turn["context"].clone());}
-       self.input.setString(&NSString::from_str(&prompt));self.send();}else{self.error="작성 중인 질문을 먼저 전송하거나 비워 주세요.".into();}}},
+       set_input(&self.input,&prompt);self.send();}else{self.error="작성 중인 질문을 먼저 전송하거나 비워 주세요.".into();}}},
    n if (chat_messages::NOTE_TAG as i64..chat_messages::NOTE_TAG as i64+3000).contains(&n)=>self.note_action(n-chat_messages::NOTE_TAG as i64),
    n if n >= chat_messages::SOURCE_TAG => {
        let index=(n-chat_messages::SOURCE_TAG) as usize;
@@ -1728,7 +1741,7 @@ impl Panel {
             if kind == "process_exit" {
                 if let Some(r) = self.running.take() {
                     if r.pending_in(self.workspace.as_deref(), &self.selected) {
-                        self.input.setString(&NSString::from_str(&r.prompt));
+                        set_input(&self.input, &r.prompt);
                     }
                     if !r.terminal {
                         self.error="연결이 중단되었습니다. 전송 결과를 확인할 수 없어요. 자동 재전송하지 않았습니다.".into();
@@ -1779,7 +1792,7 @@ impl Panel {
                 self.unsaved = Some(e.clone());
             }
             if visible && kind == "accepted" {
-                self.input.setString(&NSString::from_str(""));
+                set_input(&self.input, "");
                 self.last_draft.clear();
                 if !self.data["turns"].is_array() {
                     self.data["turns"] = json!([])

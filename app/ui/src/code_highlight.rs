@@ -1,6 +1,6 @@
 //! Language-aware code presentation. Source bytes remain the canonical Markdown;
 //! callers convert these UTF-8 boundaries to their native text system's ranges.
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 use std::{ops::Range, sync::OnceLock};
 use syntect::{
     easy::HighlightLines,
@@ -333,14 +333,84 @@ fn syntax_for_language<'a>(set: &'a SyntaxSet, language: &str) -> Option<&'a Syn
     set.find_syntax_by_token(token)
 }
 
+/// The colours of one code block: for each piece of its text, by number, the
+/// ranges inside the piece. `lengths` tells the pieces it was made for.
+struct Highlighted {
+    lengths: Vec<usize>,
+    spans: Vec<(usize, Range<usize>, [u8; 3])>,
+}
+
+thread_local! {
+    /// Highlighted blocks by the hash of their fence info and text. A note
+    /// is styled again on every key, and only the block being written in
+    /// has changed: the others are found here.
+    static HIGHLIGHTED: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Highlighted>>> = Default::default();
+    static HIGHLIGHT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Blocks kept before the oldest work is thrown away with the rest.
+const HIGHLIGHT_CACHE_BLOCKS: usize = 512;
+
+/// Code blocks highlighted from scratch since the last call. Typing in one
+/// block costs that block. Read by the performance example.
+#[allow(dead_code)]
+pub fn take_highlight_runs() -> usize {
+    HIGHLIGHT_RUNS.with(|runs| runs.replace(0))
+}
+
+fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowStr<'_>, Range<usize>)]) -> Highlighted {
+    HIGHLIGHT_RUNS.with(|runs| runs.set(runs.get() + 1));
+    let mut block = Highlighted { lengths: fragments.iter().map(|(code, _)| code.len()).collect(), spans: Vec::new() };
+    // Inference sees parser text, excluding quote/list prefixes and
+    // the closing fence; no guesses about source string boundaries.
+    let language = if info.trim().is_empty() {
+        if block.lengths.iter().sum::<usize>() > MAX_INFERENCE_BYTES {
+            "text".to_string()
+        } else {
+            let body: String = fragments.iter().map(|(code, _)| code.as_ref()).collect();
+            effective_language(info, &body)
+        }
+    } else {
+        canonical_language(info)
+    };
+    let (syntaxes, theme) = resources();
+    let Some(syntax) = syntax_for_language(syntaxes, &language) else {
+        return block;
+    };
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    for (index, (code, bytes)) in fragments.iter().enumerate() {
+        // Synthesized parser fragments advance lexer state without
+        // guessing a source offset or touching unrelated characters.
+        let direct = source.get(bytes.clone()) == Some(code.as_ref());
+        let mut offset = 0;
+        for line in LinesWithEndings::from(code.as_ref()) {
+            if let Ok(tokens) = highlighter.highlight_line(line, syntaxes) {
+                if direct {
+                    let mut token_offset = offset;
+                    for (style, token) in tokens {
+                        let end = token_offset + token.len();
+                        if end > token_offset {
+                            let color = style.foreground;
+                            block.spans.push((index, token_offset..end, [color.r, color.g, color.b]));
+                        }
+                        token_offset = end;
+                    }
+                }
+            }
+            offset += line.len();
+        }
+    }
+    block
+}
+
 /// Highlight recognized fenced languages, inferring only unlabelled blocks.
 /// Explicit Plain Text and unknown languages retain neutral monospace styling.
 /// Markdown parsing prevents inline code and longer nested fences from being
 /// mistaken for separate blocks; UTF-8 offsets always refer to original source.
 pub fn highlight_markdown(source: &str) -> Vec<HighlightSpan> {
+    use std::hash::{Hash, Hasher};
     let mut result = Vec::<HighlightSpan>::new();
     let mut block: Option<(String, Vec<(pulldown_cmark::CowStr<'_>, Range<usize>)>)> = None;
-    for (event, bytes) in Parser::new(source).into_offset_iter() {
+    for (event, bytes) in super::parse(source).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
                 block = Some((language.into_string(), Vec::new()));
@@ -354,56 +424,33 @@ pub fn highlight_markdown(source: &str) -> Vec<HighlightSpan> {
                 let Some((info, fragments)) = block.take() else {
                     continue;
                 };
-                // Inference sees parser text, excluding quote/list prefixes and
-                // the closing fence; no guesses about source string boundaries.
-                let language = if info.trim().is_empty() {
-                    if fragments.iter().map(|(code, _)| code.len()).sum::<usize>()
-                        > MAX_INFERENCE_BYTES
-                    {
-                        "text".to_string()
-                    } else {
-                        let body: String =
-                            fragments.iter().map(|(code, _)| code.as_ref()).collect();
-                        effective_language(&info, &body)
-                    }
-                } else {
-                    canonical_language(&info)
-                };
-                let (syntaxes, theme) = resources();
-                let Some(syntax) = syntax_for_language(syntaxes, &language) else {
-                    continue;
-                };
-                let mut highlighter = HighlightLines::new(syntax, theme);
-                for (code, bytes) in fragments {
-                    // Synthesized parser fragments advance lexer state without
-                    // guessing a source offset or touching unrelated characters.
-                    let direct = source.get(bytes.clone()) == Some(code.as_ref());
-                    let mut offset = bytes.start;
-                    for line in LinesWithEndings::from(code.as_ref()) {
-                        if let Ok(tokens) = highlighter.highlight_line(line, syntaxes) {
-                            if direct {
-                                let mut token_offset = offset;
-                                for (style, token) in tokens {
-                                    let end = token_offset + token.len();
-                                    if end > token_offset {
-                                        let color = style.foreground;
-                                        let rgb = [color.r, color.g, color.b];
-                                        if let Some(last) = result.last_mut().filter(|last| {
-                                            last.bytes.end == token_offset && last.rgb == rgb
-                                        }) {
-                                            last.bytes.end = end;
-                                        } else {
-                                            result.push(HighlightSpan {
-                                                bytes: token_offset..end,
-                                                rgb,
-                                            });
-                                        }
-                                    }
-                                    token_offset = end;
-                                }
-                            }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                info.hash(&mut hasher);
+                for (code, bytes) in &fragments {
+                    code.as_ref().hash(&mut hasher);
+                    (source.get(bytes.clone()) == Some(code.as_ref())).hash(&mut hasher);
+                }
+                let key = hasher.finish();
+                let known = HIGHLIGHTED.with(|blocks| blocks.borrow().get(&key).cloned())
+                    .filter(|known| known.lengths.iter().copied().eq(fragments.iter().map(|(code, _)| code.len())));
+                let colours = known.unwrap_or_else(|| {
+                    let fresh = std::rc::Rc::new(highlight_block(source, &info, &fragments));
+                    HIGHLIGHTED.with(|blocks| {
+                        let mut blocks = blocks.borrow_mut();
+                        if blocks.len() >= HIGHLIGHT_CACHE_BLOCKS {
+                            blocks.clear();
                         }
-                        offset += line.len();
+                        blocks.insert(key, fresh.clone());
+                    });
+                    fresh
+                });
+                for (index, range, rgb) in &colours.spans {
+                    let start = fragments[*index].1.start;
+                    let bytes = start + range.start..start + range.end;
+                    if let Some(last) = result.last_mut().filter(|last| last.bytes.end == bytes.start && last.rgb == *rgb) {
+                        last.bytes.end = bytes.end;
+                    } else {
+                        result.push(HighlightSpan { bytes, rgb: *rgb });
                     }
                 }
             }

@@ -64,11 +64,25 @@ fn main() {
             let color: Retained<NSColor> = msg_send![&*storage, attribute:NSForegroundColorAttributeName, atIndex:index as usize, effectiveRange:std::ptr::null_mut::<NSRange>()];
             assert!((color.redComponent() - expected_red).abs() < 0.001, "wrong color: {source}");
         }
-        for marker in ["-", "*", "+", "12.", ">", "|", "\""] {
+        // `|` starts a table row; it is not a quote alias.
+        reset(&text, "");
+        insert(&text, "|");
+        insert(&text, " ");
+        assert_eq!(text.string().to_string(), "| ");
+        // A numbered list starts with `1.`; any other number is text.
+        reset(&text, "");
+        insert(&text, "12.");
+        insert(&text, " ");
+        {
+            let storage = text.textStorage().unwrap();
+            let font: Retained<NSFont> = msg_send![&*storage, attribute:NSFontAttributeName, atIndex:0usize, effectiveRange:std::ptr::null_mut::<NSRange>()];
+            assert!(font.pointSize() > 1.0, "`12. ` at the start of a note is text, not a hidden list marker");
+        }
+        for marker in ["-", "*", "+", "1.", ">", "\""] {
             reset(&text, "");
             insert(&text, marker);
             insert(&text, " ");
-            let expected = if matches!(marker, "|" | "\"") {
+            let expected = if marker == "\"" {
                 ">"
             } else {
                 marker
@@ -81,8 +95,8 @@ fn main() {
             assert!(font.pointSize() < 0.1, "visible marker {marker}");
             insert(&text, "한글 😀");
             let _: () = msg_send![&*text, insertNewline:std::ptr::null::<AnyObject>()];
-            if expected == "12." {
-                assert_eq!(text.string().to_string(), "12. 한글 😀\n13. ");
+            if expected == "1." {
+                assert_eq!(text.string().to_string(), "1. 한글 😀\n2. ");
             } else if expected == ">" {
                 assert_eq!(text.string().to_string(), "> 한글 😀\n\n");
             } else {

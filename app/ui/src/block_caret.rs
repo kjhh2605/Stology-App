@@ -1,7 +1,7 @@
 // TextKit hit testing can only return a position in the existing string.
 // Make blank writing rows addressable without placing the caret in a hidden
 // table row, attachment link or closing fence.
-// NOTE_LINE_HEIGHT is shared with the editor's body typography.
+// NOTE_ROW_PITCH, the height a blank line takes, is the editor's own.
 
 impl MarkdownEditor {
     unsafe fn ends_with_rendered_attachment(&self) -> bool {
@@ -111,14 +111,20 @@ impl MarkdownEditor {
         let (note, placed) = note_rows(&source);
         if !source.ends_with('\n') && placed.last().is_some_and(|row| row.side == Some(note.len() - 1) && !is_attachment(&note[note.len() - 1])) {
             let floor = bottom.max(last.origin.y + last.size.height);
-            let rows = 1 + ((point.y - floor) / NOTE_LINE_HEIGHT).floor().max(0.) as usize;
+            let rows = 1 + ((point.y - floor) / NOTE_ROW_PITCH).floor().max(0.) as usize;
             self.breakUndoCoalescing();
             self.insert_block_text(&NSString::from_str(&ending.repeat(rows)), end);
             self.breakUndoCoalescing();
             self.setSelectedRange(NSRange::new(end.location + rows * ending.len(), 0));
             return true;
         }
-        let mut rows = ((point.y - last.origin.y) / NOTE_LINE_HEIGHT).floor() as usize;
+        // Only a block that ends the note has no line below it to click.
+        // Below ordinary text the caret goes to the end of that text, as in
+        // a note without blocks, and no line is added.
+        if !self.structure_now(&source).is_some_and(|structure| structure.ends_hidden(&source)) {
+            return false;
+        }
+        let mut rows = ((point.y - last.origin.y) / NOTE_ROW_PITCH).floor() as usize;
         // Imported blocks and the keyboard fence shortcut can end the document
         // without a terminating newline. Add the Markdown boundary before typing.
         if !source.ends_with('\n') {
@@ -126,7 +132,7 @@ impl MarkdownEditor {
                 .last()
                 .is_some_and(|t| t.bytes.end == source.len())
             {
-                rows = 2 + ((point.y - bottom) / NOTE_LINE_HEIGHT).floor() as usize;
+                rows = 2 + ((point.y - bottom) / NOTE_ROW_PITCH).floor() as usize;
             } else if code_blocks(&source)
                 .last()
                 .is_some_and(|b| !b.close.is_empty() && b.bytes.end == source.len())
@@ -135,7 +141,7 @@ impl MarkdownEditor {
                     .is_some_and(|i| i.bytes.end == source.len())
             {
                 rows = 1
-                    + ((point.y - last.origin.y - last.size.height).max(0.) / NOTE_LINE_HEIGHT)
+                    + ((point.y - last.origin.y - last.size.height).max(0.) / NOTE_ROW_PITCH)
                         .floor() as usize;
             } else if rows == 0 {
                 // The final line contains ordinary text. Let AppKit choose its column.

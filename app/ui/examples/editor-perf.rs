@@ -189,5 +189,67 @@ fn main() {
             println!("{:>8} {:>7} {:>6} | {:>8.2}ms {:>8.2}ms | {:>8.2}ms {:>8.2}ms | {:>8.2}ms | {:>8.3}ms | {:>12.3}ms",
                 source.len(), source.chars().count(), extras, style50, style95, type50, type95, mid50, plain50, median(repeat).0);
         }
+
+        // P-2. Twenty code blocks of forty lines: a key in one of them
+        // highlights that block again and takes the others as they were.
+        let mut source = note(8_000, false);
+        for block in 0..20 {
+            source.push_str("\n\n```python\n");
+            for line in 0..40 {
+                source.push_str(&format!("def step_{block}_{line}(value, scale=2):\n    return [value * scale for _ in range({line})]  # 단계 {line}\n"));
+            }
+            source.push_str("```\n");
+        }
+        text.setString(&NSString::from_str(&source));
+        clear_undo(&text);
+        let inside = source[..source.find("def step_3_7").unwrap()].encode_utf16().count();
+        text.setSelectedRange(NSRange::new(inside, 0));
+        editor::style(&text);
+        let _ = editor::take_highlight_runs();
+        let mut code = Vec::new();
+        for _ in 0..40 {
+            let at = Instant::now();
+            insert(&text, "x");
+            code.push(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        let runs = editor::take_highlight_runs();
+        clear_undo(&text);
+        assert!(runs <= 41, "a key in one code block highlighted {runs} blocks over 40 keys");
+        println!("code 20x40 lines ({} bytes): type p50 {:.2}ms, blocks highlighted per key {:.2}", source.len(), median(code).0, runs as f64 / 40.0);
+        // The same note with every block new to the cache, then with every
+        // block known: what a key cost before, and what it costs now.
+        let variant = source.replace("scale=2", "scale=3");
+        let mut pass = |source: &str| {
+            text.setString(&NSString::from_str(source));
+            clear_undo(&text);
+            text.setSelectedRange(NSRange::new(inside, 0));
+            let _ = editor::take_highlight_runs();
+            let at = Instant::now();
+            editor::style(&text);
+            (at.elapsed().as_secs_f64() * 1000.0, editor::take_highlight_runs())
+        };
+        let (fresh, fresh_runs) = pass(&variant);
+        let (known, known_runs) = pass(&source);
+        assert_eq!((fresh_runs, known_runs), (20, 0), "blocks highlighted: new text, known text");
+        println!("code 20x40 lines: first pass {fresh:.2}ms with 20 blocks highlighted, {known:.2}ms with all 20 known");
+
+        // P-4. Moving the caret through ordinary text asks for no pass.
+        let source = note(60_000, true);
+        text.setString(&NSString::from_str(&source));
+        clear_undo(&text);
+        let paragraph = source[..source.find("미토콘드리아 내막").unwrap()].encode_utf16().count();
+        text.setSelectedRange(NSRange::new(paragraph, 0));
+        editor::style(&text);
+        let _ = editor::take_restyled_lines();
+        let mut moves = Vec::new();
+        for step in 1..=60 {
+            let at = Instant::now();
+            text.setSelectedRange(NSRange::new(paragraph + step % 20, 0));
+            editor::style_if_changed(&text, None);
+            moves.push(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        let restyled = editor::take_restyled_lines();
+        assert_eq!(restyled, 0, "caret moves re-applied {restyled} lines");
+        println!("caret move in 60KB: p50 {:.3}ms, lines re-applied 0", median(moves).0);
     }
 }

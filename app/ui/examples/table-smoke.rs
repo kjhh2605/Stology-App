@@ -172,7 +172,9 @@ unsafe fn check_after_table_caret(text: &NSTextView, window: &NSWindow) {
     let typed = caret_top("본문");
     let extra_blank = caret_top("\n본문");
     assert!((empty - typed).abs() < 1.0, "typing after the table shifted the caret vertically: empty={empty}, typed={typed}");
-    assert!((typed - extra_blank - 24.0).abs() < 1.0, "an extra blank line should remain visible: typed={typed}, extra={extra_blank}");
+    // A blank line takes the room of a line of text: 18pt, its 6pt line
+    // spacing and the 10pt after a paragraph.
+    assert!((typed - extra_blank - 34.0).abs() < 1.0, "an extra blank line should remain visible: typed={typed}, extra={extra_blank}");
 }
 
 unsafe fn check_block_clicks(text: &NSTextView, window: &NSWindow) {
@@ -219,7 +221,9 @@ unsafe fn check_block_clicks(text: &NSTextView, window: &NSWindow) {
         click(below);
         insert("아래 본문");
         let caret = caret_rect();
-        assert!((below.y - caret.origin.y).abs() < 26.,
+        // The caret lands on the blank line under the pointer, and a blank
+        // line takes the room of a line of text with its paragraph spacing.
+        assert!((below.y - caret.origin.y).abs() < 36.,
             "below click {below:?} placed text at {caret:?} for {:?}", text.string().to_string());
         assert!(text.string().to_string().ends_with("\n아래 본문"));
     }

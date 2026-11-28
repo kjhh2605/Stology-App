@@ -75,10 +75,14 @@ pub(crate) fn connect(root: &Path) -> Result<Connection> {
       CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL REFERENCES workspaces(id),title TEXT NOT NULL,path TEXT,kind TEXT NOT NULL,version INTEGER NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL DEFAULT '',deleted INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
       CREATE UNIQUE INDEX IF NOT EXISTS live_paths ON documents(workspace_id,path) WHERE deleted=0 AND path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS source_versions(document_id TEXT NOT NULL,hash TEXT NOT NULL,path TEXT NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(document_id,hash));")?;
-    let has_origin = c.prepare("PRAGMA table_info(documents)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|n| n == "origin_kind");
-    if !has_origin {
+    let columns = c.prepare("PRAGMA table_info(documents)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|n| n == "origin_kind") {
         // A note made from a study-assistant conversation remembers its suggestion.
         c.execute_batch("ALTER TABLE documents ADD COLUMN origin_suggestion TEXT; ALTER TABLE documents ADD COLUMN origin_kind TEXT;")?;
+    }
+    if !columns.iter().any(|n| n == "file_dev") {
+        // Filesystem identity of a note file, used to follow renames made outside the app.
+        c.execute_batch("ALTER TABLE documents ADD COLUMN file_dev INTEGER; ALTER TABLE documents ADD COLUMN file_ino INTEGER;")?;
     }
     crate::pdf_recovery::init_schema(&c)?;
     crate::generated_pdf::init_schema(&c)?;
@@ -260,7 +264,9 @@ fn expected(request: &Value, d: &Doc) -> Result<()> {
 }
 fn refresh(root: &Path, c: &Connection, mut d: Doc) -> Result<Doc> {
     if d.path.is_some() {
-        let bytes = read_bytes(&file_path(root, c, &d)?)?;
+        d = relink_missing(root, c, d, &mut None)?;
+        let p = file_path(root, c, &d)?;
+        let bytes = read_bytes(&p)?;
         let h = digest(&bytes);
         if h != d.hash {
             if d.kind == "pdf" { crate::pdf_recovery::check_external_change(root,c,&d.id,&h)?; }
@@ -274,7 +280,126 @@ fn refresh(root: &Path, c: &Connection, mut d: Doc) -> Result<Doc> {
                 params![d.id, d.hash, d.version],
             )?;
         }
+        if d.kind == "md" {
+            remember_identity(c, &d.id, &p)?;
+        }
     }
+    Ok(d)
+}
+/// Store the filesystem identity of a document file; unreadable metadata is ignored.
+fn remember_identity(c: &Connection, id: &str, path: &Path) -> Result<()> {
+    if let Ok(m) = fs::metadata(path) {
+        c.execute(
+            "UPDATE documents SET file_dev=?2,file_ino=?3 WHERE id=?1",
+            params![id, m.dev() as i64, m.ino() as i64],
+        )?;
+    }
+    Ok(())
+}
+/// A Markdown file in the workspace that no live document points at.
+struct Unindexed {
+    relative: String,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    hash: Option<String>,
+}
+fn unindexed_notes(root: &Path, c: &Connection, workspace_id: &str) -> Result<Vec<Unindexed>> {
+    let b = base(root, c, workspace_id)?;
+    let live = c
+        .prepare("SELECT path FROM documents WHERE workspace_id=?1 AND deleted=0 AND path IS NOT NULL")?
+        .query_map([workspace_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let mut found = Vec::new();
+    let mut pending = vec![b.clone()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_dir() {
+                if !e.file_name().to_string_lossy().starts_with('.') {
+                    pending.push(p);
+                }
+            } else if ft.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+                let Some(rel) = p.strip_prefix(&b).ok().and_then(Path::to_str) else { continue };
+                if live.contains(rel) || relative(rel).is_err() {
+                    continue;
+                }
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                found.push(Unindexed { relative: rel.to_owned(), path: p.clone(), dev: m.dev(), ino: m.ino(), hash: None });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok(found)
+}
+fn folder_of(path: &str) -> String {
+    Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+/// Follow a Markdown note whose file was renamed or moved inside its workspace
+/// outside the app: same file identity first, else the only file with its hash.
+/// `scan` caches the workspace walk across documents of one request.
+fn relink_missing(root: &Path, c: &Connection, mut d: Doc, scan: &mut Option<Vec<Unindexed>>) -> Result<Doc> {
+    if d.kind != "md" || d.path.is_none() || file_path(root, c, &d)?.is_file() {
+        return Ok(d);
+    }
+    if scan.is_none() {
+        *scan = Some(unindexed_notes(root, c, &d.workspace_id)?);
+    }
+    let candidates = scan.as_mut().unwrap();
+    let (dev, ino): (Option<i64>, Option<i64>) = c.query_row(
+        "SELECT file_dev,file_ino FROM documents WHERE id=?1",
+        [&d.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut pick = match (dev, ino) {
+        (Some(dev), Some(ino)) => candidates.iter().position(|f| f.dev as i64 == dev && f.ino as i64 == ino),
+        _ => None,
+    };
+    if pick.is_none() {
+        let mut hits = Vec::new();
+        for (i, f) in candidates.iter_mut().enumerate() {
+            // A blank file says nothing about which note it was: every empty
+            // note has its hash. It keeps no hash and matches none.
+            let hash = f.hash.get_or_insert_with(|| {
+                read_bytes(&f.path)
+                    .ok()
+                    .filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace))
+                    .map(|bytes| digest(&bytes))
+                    .unwrap_or_default()
+            });
+            if !hash.is_empty() && *hash == d.hash {
+                hits.push(i);
+            }
+        }
+        if hits.len() == 1 {
+            pick = Some(hits[0]);
+        }
+    }
+    let Some(i) = pick else { return Ok(d) };
+    let found = candidates.remove(i);
+    let old_folder = folder_of(d.path.as_deref().unwrap());
+    let new_folder = folder_of(&found.relative);
+    d.title = found.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    d.path = Some(found.relative);
+    d.version += 1;
+    let p = file_path(root, c, &d)?;
+    if old_folder != new_folder {
+        // Same rewrite as the app's own note.move, applied to the moved file.
+        if let Ok(body) = String::from_utf8(read_bytes(&p)?) {
+            let rewritten = image_markdown::rebase(&body, &old_folder, &new_folder);
+            if rewritten != body {
+                atomic_write(&p, rewritten.as_bytes(), true)?;
+                d.hash = digest(rewritten.as_bytes());
+            }
+        }
+    }
+    c.execute(
+        "UPDATE documents SET path=?2,title=?3,version=?4,hash=?5,updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+        params![d.id, d.path, d.title, d.version, d.hash],
+    )?;
+    remember_identity(c, &d.id, &p)?;
     Ok(d)
 }
 fn folder_path(root: &Path, c: &Connection, w: &str, folder: &str) -> Result<PathBuf> {
@@ -810,7 +935,9 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
             let b = base(root, &tx, w)?;
             let docs = list_docs(&tx, w, op == "draft.list")?;
             let mut a = Vec::new();
+            let mut scan = None;
             for d in docs {
+                let d = if op == "tree" { relink_missing(root, &tx, d, &mut scan)? } else { d };
                 if op == "tree" && d.path.as_deref().map(|p| inside_hidden_folder(&b, p)).transpose()?.unwrap_or(false) {
                     continue;
                 }
@@ -999,6 +1126,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
             };
             insert(&tx, &d)?;
             atomic_write(&path, b"", false)?;
+            remember_identity(&tx, &d.id, &path)?;
             value(root, &tx, &d)?
         }
         "note.save" => {
@@ -1034,6 +1162,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
                 d.title = title;
                 d.version += 1;
                 tx.execute("UPDATE documents SET title=?2,path=?3,kind='md',body='',version=?4,hash=?5,origin_suggestion=?6,origin_kind=?7,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![d.id,d.title,d.path,d.version,d.hash,request["origin_suggestion"].as_str(),request["origin_kind"].as_str()])?;
+                remember_identity(&tx, &d.id, &path)?;
                 value(root, &tx, &d)?
             }
         }
@@ -1047,23 +1176,73 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
             if d.kind != "md" {
                 bail!("Markdown 문서만 편집할 수 있습니다");
             }
-            expected(request, &d)?;
-            let p = file_path(root, &tx, &d)?;
-            let old = read_bytes(&p)?;
-            if digest(&old) != d.hash {
-                bail!("파일이 외부에서 변경되었습니다. 다시 열어 변경 내용을 확인해 주세요");
+            if let Some(base_text) = request.get("base").and_then(Value::as_str) {
+                // Merge mode: the file on disk is canonical. Outside changes since
+                // `base` are merged with the app's edit instead of rejecting it.
+                let body = required(request, "body")?;
+                if body.len() as u64 > MAX_FILE_BYTES {
+                    bail!("문서가 크기 제한을 초과합니다");
+                }
+                let (mut merged, mut conflicts, mut recreated) = (false, 0, false);
+                d = relink_missing(root, &tx, d, &mut None)?;
+                let p = file_path(root, &tx, &d)?;
+                let written = if !p.is_file() {
+                    let b = base(root, &tx, &d.workspace_id)?;
+                    fs::create_dir_all(p.parent().ok_or_else(|| anyhow!("잘못된 파일 경로"))?)?;
+                    ensure_no_symlink(&b, &p)?;
+                    atomic_write(&p, body.as_bytes(), false)?;
+                    recreated = true;
+                    body.to_owned()
+                } else {
+                    let theirs = String::from_utf8(read_bytes(&p)?)
+                        .context("Markdown이 올바른 UTF-8이 아닙니다")?;
+                    if theirs == body {
+                        theirs
+                    } else if theirs == base_text {
+                        atomic_write(&p, body.as_bytes(), true)?;
+                        body.to_owned()
+                    } else {
+                        let m = crate::merge::merge3(base_text, body, &theirs);
+                        if m.text != theirs {
+                            atomic_write(&p, m.text.as_bytes(), true)?;
+                        }
+                        merged = m.text != body;
+                        conflicts = m.conflicts;
+                        m.text
+                    }
+                };
+                let h = digest(written.as_bytes());
+                if h != d.hash {
+                    d.hash = h;
+                    d.version += 1;
+                    tx.execute("UPDATE documents SET hash=?2,version=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![d.id,d.hash,d.version])?;
+                }
+                remember_identity(&tx, &d.id, &p)?;
+                let mut v = value(root, &tx, &d)?;
+                v["merged"] = json!(merged);
+                v["conflicts"] = json!(conflicts);
+                v["recreated"] = json!(recreated);
+                v
+            } else {
+                expected(request, &d)?;
+                let p = file_path(root, &tx, &d)?;
+                let old = read_bytes(&p)?;
+                if digest(&old) != d.hash {
+                    bail!("파일이 외부에서 변경되었습니다. 다시 열어 변경 내용을 확인해 주세요");
+                }
+                let body = required(request, "body")?;
+                if body.len() as u64 > MAX_FILE_BYTES {
+                    bail!("문서가 크기 제한을 초과합니다");
+                }
+                if digest(body.as_bytes()) != d.hash {
+                    atomic_write(&p, body.as_bytes(), true)?;
+                    d.hash = digest(body.as_bytes());
+                    d.version += 1;
+                    tx.execute("UPDATE documents SET hash=?2,version=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![d.id,d.hash,d.version])?;
+                }
+                remember_identity(&tx, &d.id, &p)?;
+                value(root, &tx, &d)?
             }
-            let body = required(request, "body")?;
-            if body.len() as u64 > MAX_FILE_BYTES {
-                bail!("문서가 크기 제한을 초과합니다");
-            }
-            if digest(body.as_bytes()) != d.hash {
-                atomic_write(&p, body.as_bytes(), true)?;
-                d.hash = digest(body.as_bytes());
-                d.version += 1;
-                tx.execute("UPDATE documents SET hash=?2,version=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![d.id,d.hash,d.version])?;
-            }
-            value(root, &tx, &d)?
         }
         "material.import" | "material.copy" => {
             let copy = required(request, "op")? == "material.copy";
@@ -1661,6 +1840,134 @@ mod tests {
         fs::remove_file(n["absolute_path"].as_str().unwrap()).unwrap();
         let tree = call(t.path(), json!({"op":"tree","workspace_id":w}));
         assert_eq!(tree["entries"][0]["missing"], true);
+    }
+    fn merge_update(root: &Path, n: &Value, body: &str, base: &str) -> Value {
+        call(root, json!({"op":"note.update","id":n["id"],"body":body,"base":base,"expected_version":n["version"]}))
+    }
+    fn tree_entry(root: &Path, w: &str, id: &Value) -> Value {
+        let tree = call(root, json!({"op":"tree","workspace_id":w}));
+        tree["entries"].as_array().unwrap().iter().find(|e| &e["id"] == id).unwrap().clone()
+    }
+    #[test]
+    fn update_without_base_still_rejects_outside_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let n = save(t.path(), &draft(t.path(), &w, "1\n2\n"), "strict");
+        let p = PathBuf::from(n["absolute_path"].as_str().unwrap());
+        fs::write(&p, "1\nOUT\n").unwrap();
+        let error = handle(t.path(), &json!({"op":"note.update","id":n["id"],"body":"APP\n2\n","expected_version":n["version"]})).unwrap_err();
+        assert_eq!(error.to_string(), "파일이 외부에서 변경되었습니다. 다시 열어 변경 내용을 확인해 주세요");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "1\nOUT\n");
+    }
+    #[test]
+    fn update_with_base_merges_outside_edits() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let base_text = "1\n2\n3\n4\n";
+        let n = save(t.path(), &draft(t.path(), &w, base_text), "merge");
+        let p = PathBuf::from(n["absolute_path"].as_str().unwrap());
+        fs::write(&p, "1\n2\n3\nOUT\n").unwrap();
+        let r = merge_update(t.path(), &n, "APP\n2\n3\n4\n", base_text);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "APP\n2\n3\nOUT\n");
+        assert_eq!((r["merged"].clone(), r["conflicts"].clone(), r["recreated"].clone()), (json!(true), json!(0), json!(false)));
+        assert_eq!(r["body"], "APP\n2\n3\nOUT\n");
+        assert_eq!(r["hash"], json!(digest(b"APP\n2\n3\nOUT\n")));
+        // Same line on both sides: the app line wins and is counted.
+        fs::write(&p, "APP\nTHEIRS\n3\nOUT\n").unwrap();
+        let r = merge_update(t.path(), &r, "APP\nMINE\n3\nOUT\n", "APP\n2\n3\nOUT\n");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "APP\nMINE\n3\nOUT\n");
+        assert_eq!((r["merged"].clone(), r["conflicts"].clone()), (json!(false), json!(1)));
+        // A stale expected_version no longer rejects a save that carries its base.
+        let r = merge_update(t.path(), &n, "fresh\n", "APP\nMINE\n3\nOUT\n");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "fresh\n");
+        assert_eq!(r["merged"], false);
+    }
+    #[test]
+    fn update_with_unchanged_body_keeps_outside_text() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let n = save(t.path(), &draft(t.path(), &w, "앱 본문\n"), "keep");
+        let p = PathBuf::from(n["absolute_path"].as_str().unwrap());
+        fs::write(&p, "바깥 수정\n").unwrap();
+        let r = merge_update(t.path(), &n, "앱 본문\n", "앱 본문\n");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "바깥 수정\n");
+        assert_eq!(r["body"], "바깥 수정\n");
+        assert_eq!(r["merged"], true);
+        assert_eq!(r["conflicts"], 0);
+    }
+    #[test]
+    fn update_with_base_recreates_deleted_file() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let n = save(t.path(), &draft(t.path(), &w, "before"), "gone");
+        let p = PathBuf::from(n["absolute_path"].as_str().unwrap());
+        fs::remove_file(&p).unwrap();
+        let r = merge_update(t.path(), &n, "after", "before");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "after");
+        assert_eq!(r["recreated"], true);
+        assert_eq!(r["merged"], false);
+        assert_eq!(r["id"], n["id"]);
+        assert_eq!(tree_entry(t.path(), &w, &n["id"])["missing"], false);
+    }
+    #[test]
+    fn renamed_file_is_followed_by_read_and_tree() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let a = save(t.path(), &draft(t.path(), &w, "first"), "원래");
+        let b = save(t.path(), &draft(t.path(), &w, "second"), "other");
+        let dir = PathBuf::from(a["absolute_path"].as_str().unwrap()).parent().unwrap().to_owned();
+        fs::rename(dir.join("원래.md"), dir.join("새 이름.md")).unwrap();
+        fs::rename(dir.join("other.md"), dir.join("moved.md")).unwrap();
+        let read = call(t.path(), json!({"op":"note.read","id":a["id"]}));
+        assert_eq!((read["id"].clone(), read["path"].clone(), read["title"].clone(), read["body"].clone()), (a["id"].clone(), json!("새 이름.md"), json!("새 이름"), json!("first")));
+        let entry = tree_entry(t.path(), &w, &a["id"]);
+        assert_eq!((entry["path"].clone(), entry["missing"].clone()), (json!("새 이름.md"), json!(false)));
+        // The tree alone also relinks.
+        let entry = tree_entry(t.path(), &w, &b["id"]);
+        assert_eq!((entry["path"].clone(), entry["title"].clone(), entry["missing"].clone()), (json!("moved.md"), json!("moved"), json!(false)));
+    }
+    #[test]
+    fn moved_file_rebases_image_links_like_note_move() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let body = format!("앞\n![x](.images/{}.png)\n", "a".repeat(64));
+        let outside = save(t.path(), &draft(t.path(), &w, &body), "outside");
+        let inside = save(t.path(), &draft(t.path(), &w, &body), "inside");
+        call(t.path(), json!({"op":"folder.create","workspace_id":w,"name":"sub"}));
+        let moved = call(t.path(), json!({"op":"note.move","id":inside["id"],"folder":"sub"}));
+        assert!(moved["body"].as_str().unwrap().contains("../.images/"));
+        let dir = PathBuf::from(outside["absolute_path"].as_str().unwrap()).parent().unwrap().to_owned();
+        fs::rename(dir.join("outside.md"), dir.join("sub/outside.md")).unwrap();
+        let read = call(t.path(), json!({"op":"note.read","id":outside["id"]}));
+        assert_eq!(read["path"], "sub/outside.md");
+        assert_eq!(read["body"], moved["body"]);
+        assert_eq!(fs::read_to_string(dir.join("sub/outside.md")).unwrap(), moved["body"].as_str().unwrap());
+        assert_eq!(read["hash"], moved["hash"]);
+    }
+    #[test]
+    fn renamed_and_edited_file_is_found_by_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let n = save(t.path(), &draft(t.path(), &w, "original"), "note");
+        let dir = PathBuf::from(n["absolute_path"].as_str().unwrap()).parent().unwrap().to_owned();
+        fs::rename(dir.join("note.md"), dir.join("renamed.md")).unwrap();
+        fs::write(dir.join("renamed.md"), "edited outside").unwrap();
+        fs::write(dir.join("decoy.md"), "original").unwrap();
+        let read = call(t.path(), json!({"op":"note.read","id":n["id"]}));
+        assert_eq!((read["path"].clone(), read["body"].clone()), (json!("renamed.md"), json!("edited outside")));
+    }
+    #[test]
+    fn blank_note_is_not_relinked_to_another_blank_file() {
+        let t = tempfile::tempdir().unwrap();
+        let w = ws(t.path());
+        let n = call(t.path(), json!({"op":"note.create","workspace_id":w}));
+        let file = PathBuf::from(n["absolute_path"].as_str().unwrap());
+        // Someone else's empty file, there before the note's own goes.
+        fs::write(file.with_file_name("남의 빈 파일.md"), "").unwrap();
+        fs::remove_file(&file).unwrap();
+        let entry = tree_entry(t.path(), &w, &n["id"]);
+        assert_eq!((entry["path"].clone(), entry["missing"].clone()), (n["path"].clone(), json!(true)));
+        assert_eq!(fs::read(file.with_file_name("남의 빈 파일.md")).unwrap(), b"");
     }
     #[test]
     fn concurrent_delete_and_save_never_resurrect() {

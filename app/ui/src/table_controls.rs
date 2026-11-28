@@ -28,7 +28,7 @@ unsafe fn table_shortcut(text: &NSTextView, event: &NSEvent) -> bool {
     }
     block.push_str(EMPTY_NOTE_TABLE);
     text.breakUndoCoalescing();
-    let _: () = msg_send![text, insertText:&*NSString::from_str(&block), replacementRange:utf16_range(&source,start..end)];
+    own_insert(text, &block, utf16_range(&source,start..end));
     text.breakUndoCoalescing();
     style_with_base(text, None);
     true
@@ -283,8 +283,7 @@ unsafe fn track_table_size(handle: &TableHandle, event: &NSEvent) {
         };
         let selection: NSRange = msg_send![&*text, selectedRange];
         text.breakUndoCoalescing();
-        let _: () =
-            msg_send![&*text, insertText:&*NSString::from_str(&result), replacementRange:range];
+        own_insert(&text, &result, range);
         text.breakUndoCoalescing();
         let offset = if selection.location >= range.location + range.length {
             selection.location - range.length + result.encode_utf16().count()
@@ -314,23 +313,7 @@ fn resize_table_source(
     }
     if columns {
         for (index, line) in lines.iter_mut().enumerate() {
-            let mut parts = Vec::new();
-            let mut start = 0;
-            let mut escaped = false;
-            for (at, ch) in line.char_indices() {
-                if ch == '|' && !escaped {
-                    parts.push(&line[start..at]);
-                    start = at + 1;
-                }
-                escaped = ch == '\\' && !escaped;
-            }
-            parts.push(&line[start..]);
-            if parts.first().is_some_and(|s| s.trim().is_empty()) {
-                parts.remove(0);
-            }
-            if parts.last().is_some_and(|s| s.trim().is_empty()) {
-                parts.pop();
-            }
+            let mut parts = table_line_cells(line);
             parts.resize(count, if index == 1 { " --- " } else { "  " });
             *line = format!("|{}|", parts.join("|"));
         }
@@ -339,6 +322,174 @@ fn resize_table_source(
         lines.resize(count + 1, blank);
     }
     let mut result = lines.join(newline);
+    if raw.ends_with('\n') {
+        result.push_str(newline);
+    }
+    Some(result)
+}
+
+/// The cells of one table line as written, padding included, without the
+/// outer pipes. An escaped pipe belongs to its cell.
+fn table_line_cells(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (at, ch) in line.char_indices() {
+        if ch == '|' && !escaped {
+            parts.push(&line[start..at]);
+            start = at + 1;
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    parts.push(&line[start..]);
+    if parts.first().is_some_and(|s| s.trim().is_empty()) {
+        parts.remove(0);
+    }
+    if parts.last().is_some_and(|s| s.trim().is_empty()) {
+        parts.pop();
+    }
+    parts
+}
+
+/// One change to the shape of a table. Rows count the header as row 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TableChange {
+    InsertRow(usize),
+    DeleteRow(usize),
+    MoveRow(usize, usize),
+    InsertColumn(usize),
+    DeleteColumn(usize),
+    MoveColumn(usize, usize),
+}
+
+impl TableChange {
+    /// Where an index is after one was put in at `at`, taken out, or moved.
+    fn shifted(index: usize, inserted: Option<usize>, deleted: Option<usize>, carried: Option<(usize, usize)>) -> Option<usize> {
+        if let Some(at) = inserted {
+            return Some(if index >= at { index + 1 } else { index });
+        }
+        if let Some(at) = deleted {
+            return match index.cmp(&at) {
+                std::cmp::Ordering::Less => Some(index),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(index - 1),
+            };
+        }
+        let Some((from, to)) = carried else { return Some(index) };
+        Some(if index == from {
+            to
+        } else if from < index && index <= to {
+            index - 1
+        } else if to <= index && index < from {
+            index + 1
+        } else {
+            index
+        })
+    }
+    /// Where row `index` is afterwards; `None` for the one taken out.
+    fn row(self, index: usize) -> Option<usize> {
+        match self {
+            TableChange::InsertRow(at) => Self::shifted(index, Some(at), None, None),
+            TableChange::DeleteRow(at) => Self::shifted(index, None, Some(at), None),
+            TableChange::MoveRow(from, to) => Self::shifted(index, None, None, Some((from, to))),
+            _ => Some(index),
+        }
+    }
+    /// The same for column `index`.
+    fn column(self, index: usize) -> Option<usize> {
+        match self {
+            TableChange::InsertColumn(at) => Self::shifted(index, Some(at), None, None),
+            TableChange::DeleteColumn(at) => Self::shifted(index, None, Some(at), None),
+            TableChange::MoveColumn(from, to) => Self::shifted(index, None, None, Some((from, to))),
+            _ => Some(index),
+        }
+    }
+}
+
+/// The table with a row or a column put in, taken out or moved. Every cell
+/// keeps its source as written; the header is whichever row comes first, and
+/// the widths, heights and alignments the grid remembers follow their rows
+/// and columns. `None` when the table cannot change that way: it keeps at
+/// least one row and one column.
+fn reshape_table_source(source: &str, spec: &InlineTableSpec, change: TableChange) -> Option<String> {
+    let raw = &source[spec.bytes.clone()];
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<Vec<String>> = raw.lines()
+        .map(|line| table_line_cells(line).into_iter().map(str::to_owned).collect())
+        .collect();
+    if lines.len() != spec.rows.len() + 1 {
+        return None;
+    }
+    let columns = lines.iter().map(Vec::len).max()?;
+    for (index, line) in lines.iter_mut().enumerate() {
+        line.resize(columns, if index == 1 { " --- " } else { "  " }.to_owned());
+    }
+    // The grid's own comment stays in the first cell, whichever cell that
+    // is afterwards.
+    let marker = spec.marker.as_ref().map(|range| &source[range.clone()]);
+    if let Some(marker) = marker {
+        lines[0][0] = lines[0][0].replacen(marker, "", 1);
+        if lines[0][0].is_empty() {
+            lines[0][0] = "  ".to_owned();
+        }
+    }
+    let mut delimiter = lines.remove(1);
+    let rows = lines.len();
+    let blank = || "  ".to_owned();
+    match change {
+        TableChange::InsertRow(at) if at <= rows => lines.insert(at, vec![blank(); columns]),
+        TableChange::DeleteRow(at) if at < rows && rows > 1 => {
+            lines.remove(at);
+        }
+        TableChange::MoveRow(from, to) if from < rows && to < rows && from != to => {
+            let line = lines.remove(from);
+            lines.insert(to, line);
+        }
+        TableChange::InsertColumn(at) if at <= columns => {
+            for line in &mut lines {
+                line.insert(at, blank());
+            }
+            delimiter.insert(at, " --- ".to_owned());
+        }
+        TableChange::DeleteColumn(at) if at < columns && columns > 1 => {
+            for line in lines.iter_mut().chain(std::iter::once(&mut delimiter)) {
+                line.remove(at);
+            }
+        }
+        TableChange::MoveColumn(from, to) if from < columns && to < columns && from != to => {
+            for line in lines.iter_mut().chain(std::iter::once(&mut delimiter)) {
+                let cell = line.remove(from);
+                line.insert(to, cell);
+            }
+        }
+        _ => return None,
+    }
+    if marker.is_some() {
+        let mut layout = serde_json::Map::new();
+        for (key, value) in spec.layout.as_object().into_iter().flatten() {
+            let number = |text: &str| text.parse::<usize>().ok();
+            let moved = if let Some(column) = key.strip_prefix('w').and_then(number) {
+                change.column(column).map(|column| format!("w{column}"))
+            } else if let Some(row) = key.strip_prefix('h').and_then(number) {
+                change.row(row).map(|row| format!("h{row}"))
+            } else if let Some((row, column)) = key.strip_prefix('a')
+                .and_then(|cell| cell.split_once(','))
+                .and_then(|(row, column)| Some((number(row)?, number(column)?)))
+            {
+                change.row(row).zip(change.column(column)).map(|(row, column)| format!("a{row},{column}"))
+            } else {
+                Some(key.clone())
+            };
+            if let Some(key) = moved {
+                layout.insert(key, value.clone());
+            }
+        }
+        let first = &mut lines[0][0];
+        let at = if first.trim().is_empty() { first.len().min(1) } else { first.len() - first.trim_start().len() };
+        first.insert_str(at, &format!("<!--stology-grid {}-->", serde_json::Value::Object(layout)));
+    }
+    lines.insert(1, delimiter);
+    let mut result = lines.iter().map(|line| format!("|{}|", line.join("|"))).collect::<Vec<_>>().join(newline);
     if raw.ends_with('\n') {
         result.push_str(newline);
     }
@@ -365,4 +516,56 @@ fn resize_preserves_markdown_and_edits_empty_grid() {
         resize_table_source(&one_row, &table_previews(&one_row)[0], false, 2).unwrap(),
         empty
     );
+}
+
+#[cfg(test)]
+#[test]
+fn rows_and_columns_go_in_come_out_and_move() {
+    let raw = "| <!--stology-grid {\"a1,0\":2,\"h1\":60.0,\"w0\":90.0,\"w1\":200.0}-->이름 | 값 |\n| :--- | ---: |\n| 가\\|나 | 1 |\n| 다 | 2 |\n";
+    let shaped = |source: &str, change| reshape_table_source(source, &table_previews(source)[0], change);
+    let rows = |source: &str| table_previews(source)[0].rows.clone();
+    let layout = |source: &str| table_previews(source)[0].layout.clone();
+
+    // A row in the middle: the rows below keep their heights and alignments.
+    let wider = shaped(raw, TableChange::InsertRow(1)).unwrap();
+    assert_eq!(rows(&wider), [vec!["이름", "값"], vec!["", ""], vec!["가|나", "1"], vec!["다", "2"]]);
+    assert_eq!(layout(&wider), serde_json::json!({"a2,0": 2, "h2": 60.0, "w0": 90.0, "w1": 200.0}));
+    // Taking it out again gives the table back, source and all.
+    assert_eq!(shaped(&wider, TableChange::DeleteRow(1)).unwrap(), raw);
+
+    // The first row is the header: a row above it becomes the header, and
+    // the grid's comment moves to the new first cell.
+    let headed = shaped(raw, TableChange::InsertRow(0)).unwrap();
+    assert!(headed.starts_with("| <!--stology-grid "), "{headed}");
+    assert_eq!(rows(&headed), [vec!["", ""], vec!["이름", "값"], vec!["가|나", "1"], vec!["다", "2"]]);
+    assert_eq!(layout(&headed)["a2,0"], 2);
+    // Without the header the next row takes its place.
+    let beheaded = shaped(raw, TableChange::DeleteRow(0)).unwrap();
+    assert_eq!(rows(&beheaded), [vec!["가|나", "1"], vec!["다", "2"]]);
+    assert_eq!(layout(&beheaded), serde_json::json!({"a0,0": 2, "h0": 60.0, "w0": 90.0, "w1": 200.0}));
+
+    let moved = shaped(raw, TableChange::MoveRow(2, 1)).unwrap();
+    assert_eq!(rows(&moved), [vec!["이름", "값"], vec!["다", "2"], vec!["가|나", "1"]]);
+    assert_eq!(layout(&moved), serde_json::json!({"a2,0": 2, "h2": 60.0, "w0": 90.0, "w1": 200.0}));
+
+    // Columns take their width and their side of the delimiter row along.
+    let left = shaped(raw, TableChange::InsertColumn(0)).unwrap();
+    assert_eq!(rows(&left), [vec!["", "이름", "값"], vec!["", "가|나", "1"], vec!["", "다", "2"]]);
+    assert_eq!(layout(&left), serde_json::json!({"a1,1": 2, "h1": 60.0, "w1": 90.0, "w2": 200.0}));
+    assert_eq!(left.lines().nth(1), Some("| --- | :--- | ---: |"));
+    let swapped = shaped(raw, TableChange::MoveColumn(0, 1)).unwrap();
+    assert_eq!(rows(&swapped), [vec!["값", "이름"], vec!["1", "가|나"], vec!["2", "다"]]);
+    assert_eq!(swapped.lines().nth(1), Some("| ---: | :--- |"));
+    assert_eq!(layout(&swapped), serde_json::json!({"a1,1": 2, "h1": 60.0, "w0": 200.0, "w1": 90.0}));
+    let narrow = shaped(raw, TableChange::DeleteColumn(0)).unwrap();
+    assert_eq!(rows(&narrow), [vec!["값"], vec!["1"], vec!["2"]]);
+    assert_eq!(layout(&narrow), serde_json::json!({"h1": 60.0, "w0": 200.0}));
+
+    // A table keeps one row and one column, and nothing happens out of range.
+    assert_eq!(shaped(&narrow, TableChange::DeleteColumn(0)), None);
+    let single = "| 하나 |\n| --- |\n";
+    assert_eq!(shaped(single, TableChange::DeleteRow(0)), None);
+    assert_eq!(shaped(raw, TableChange::MoveRow(2, 3)), None);
+    // A plain table gets no comment of the grid.
+    assert_eq!(shaped(single, TableChange::InsertRow(1)).unwrap(), "| 하나 |\n| --- |\n|  |\n");
 }

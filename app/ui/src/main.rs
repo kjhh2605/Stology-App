@@ -31,6 +31,7 @@ mod graph;
 mod graph_controls;
 mod ontology_cleanup;
 mod hand_cursor;
+mod note_sync;
 mod provider_dialog;
 mod pdf_annotations;
 mod pdf_save;
@@ -88,7 +89,7 @@ define_class!(
                     if !s.discard_diagram(){return Err("다이어그램 편집을 계속합니다".to_owned());}
                     s.poll_pdf_sessions();
                     if !s.chat.prepare_quit()? { return Ok(false); }
-                    if !s.flush_body() || !s.finish_new_title(true) { return Err("현재 노트를 저장하지 못했습니다".to_owned()); }
+                    if !(s.flush_body() || s.rescue_unsaved()) || !s.finish_new_title(true) { return Err("현재 노트를 저장하지 못했습니다".to_owned()); }
                     pdf_session::request_flush_all();
                     if s.annotation_publish.is_some() { Ok(false) } else { pdf_session::flush_state() }
                 }).unwrap_or(Ok(true)))
@@ -248,7 +249,7 @@ define_class!(
         #[unsafe(method(action:))]
         fn action(&self,sender:&AnyObject) { let tag:isize=unsafe{msg_send![sender,tag]}; STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{s.action(tag)}}}); }
         #[unsafe(method(newDocument:))]
-        fn new_document(&self,_sender:Option<&AnyObject>) {STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{if s.flush(){if s.map.is_some(){s.close_map();}s.show_blank();s.refresh_right();s._window.makeFirstResponder(Some(&s.text));}}}});}
+        fn new_document(&self,_sender:Option<&AnyObject>) {STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{if s.leave_note(){if s.map.is_some(){s.close_map();}s.show_blank();s.refresh_right();s._window.makeFirstResponder(Some(&s.text));}}}});}
         #[unsafe(method(saveDocument:))]
         fn save_document(&self,_sender:Option<&AnyObject>) {STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{s.save()}}});}
         #[unsafe(method(shareDocument:))]
@@ -265,6 +266,26 @@ define_class!(
             })));
             if text.as_ref().is_some_and(|text| editor::add_link(text)) { return; }
             STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){if let Some(field)=&s.search{s._window.makeFirstResponder(Some(field));field.selectText(None);}}});
+        }}
+        /// 편집 메뉴의 찾기 항목. 노트 편집기의 찾기 막대가 받는다.
+        /// 메뉴 항목의 태그가 NSTextFinderAction 값이다.
+        #[unsafe(method(findInNote:))]
+        fn find_in_note(&self, sender: &AnyObject) { unsafe {
+            let Some(text) = STATE.with(|state| state.try_borrow().ok().and_then(|s| s.as_ref().map(|s| s.text.clone()))) else { return };
+            if text.isHiddenOrHasHiddenAncestor() { return; }
+            let _: () = msg_send![&*text, performTextFinderAction: sender];
+        }}
+        /// ⌥⌘U: 노트를 마크다운 원문으로 보거나 다시 그려서 본다.
+        /// 표 셀을 쓰던 중이면 편집기가 먼저 반영하므로 STATE를 잡지 않고 부른다.
+        #[unsafe(method(toggleRawView:))]
+        fn toggle_raw_view(&self, sender: &AnyObject) { unsafe {
+            let Some(text) = STATE.with(|state| state.try_borrow().ok().and_then(|s| s.as_ref().map(|s| s.text.clone()))) else { return };
+            if text.isHiddenOrHasHiddenAncestor() { return; }
+            let raw = !editor::raw_view(&text);
+            editor::set_raw_view(&text, raw);
+            if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
+                item.setState(if raw { 1 } else { 0 });
+            }
         }}
         /// ⌘L·블록 우클릭 메뉴: 보고 있는 노트를 학습도우미 질문에 붙인다.
         #[unsafe(method(askAssistant:))]
@@ -487,6 +508,8 @@ struct State {
     last_editor_focus: bool,
     dirty: bool,
     edited_at: Instant,
+    /// The open note's file and the saves under way; see `note_sync`.
+    file: note_sync::NoteFile,
     actions: Vec<Option<Action>>,
     open_folders: HashSet<String>,
     document_tree: Option<Retained<document_tree::DocumentTree>>,
@@ -2444,6 +2467,7 @@ impl State {
         self.blank_title = "제목 없음".into();
         self.last_text.clear();
         self.dirty = false;
+        self.note_loaded();
         self.text.setString(&NSString::from_str(""));
         editor::style(&self.text);
         self.clear_undo();
@@ -2484,24 +2508,27 @@ impl State {
         }
         self.editor_scroll.setHidden(false);
     }
+    /// Notice what was typed. A syllable still being composed counts: it is
+    /// on screen, and the timed save stores it without committing it.
     unsafe fn capture_change(&mut self) {
         if self.snapshot || self.map.is_some() || self.preview.is_some() {
             return;
         }
-        let marked: bool = msg_send![&self.text, hasMarkedText];
-        if marked {
+        let current = self.text.string().to_string();
+        if current == self.last_text {
             return;
         }
-        let current = self.text.string().to_string();
-        if current != self.last_text {
-            self.last_text = current;
-            self.dirty = true;
-            self.edited_at = Instant::now();
+        self.last_text = current;
+        self.dirty = true;
+        self.edited_at = Instant::now();
+        self.file.changed(self.edited_at);
+        let marked: bool = msg_send![&self.text, hasMarkedText];
+        if !marked {
             // Typing has already styled this text; only an edit made elsewhere needs it.
             editor::style_if_changed(&self.text, self.document.as_ref().and_then(document_base));
-            self.set_status("작성 중…");
-            self.update_header();
         }
+        self.writing_status("작성 중…");
+        self.update_header();
     }
     unsafe fn flush(&mut self) -> bool {
         if !self.discard_diagram(){return false;}
@@ -2619,6 +2646,8 @@ impl State {
             self.update_header();
             return true;
         }
+        // A rename carries the note's version: a save still running lands first.
+        self.finish_save(true);
         let Some(doc) = self.document.clone() else {
             if commit { self.blank_title = title; }
             self.editing_new_title = false;
@@ -2664,6 +2693,8 @@ impl State {
         self.refresh_right();
         true
     }
+    /// Save before leaving the note or acting on its file. Unlike the timed
+    /// save this ends a cell edit and a composition, and waits for the answer.
     unsafe fn flush_body(&mut self) -> bool {
         if editor::table_cell_is_editing(&self.text) {
             self._window.endEditingFor(None);
@@ -2672,75 +2703,15 @@ impl State {
         if marked {
             let _: () = msg_send![&self.text, unmarkText];
         }
+        self.finish_save(true);
         self.capture_change();
         if !self.dirty {
             return true;
         }
-        if self.workspace.is_none() {
-            return false;
-        }
-        let body = self.last_text.clone();
-        let ws = self.workspace.clone().unwrap();
-        if body.trim().is_empty() && self.document.is_none() {
-            self.dirty = false;
-            return true;
-        }
-        if let Some(doc) = self.editing_suggestion() {
-            if body.trim().is_empty() {
-                self.set_status("저장 실패 · 초안 내용을 입력해 주세요");
-                return false;
-            }
-            match rpc(json!({"op":"distill.update","id":doc["id"],"title":doc["title"],"body":body})) {
-                Ok(_) => {
-                    self.dirty = false;
-                    self.set_status("정리 제안 초안에 저장됨");
-                    return true;
-                }
-                Err(e) => {
-                    self.set_status(&format!("저장 실패 · {e}"));
-                    return false;
-                }
-            }
-        }
-        let request = if let Some(d) = &self.document {
-            let kind = strv(d, "kind");
-            json!({"op":if kind=="draft"{"draft.update"}else{"note.update"},"workspace_id":ws,"id":d["id"],"body":body,"expected_version":d["version"]})
-        } else {
-            json!({"op":"draft.create","workspace_id":ws,"body":body})
-        };
-        let refresh_drafts = self.document.as_ref().is_none_or(|d| d["kind"] == "draft");
-        let state_before = self.document.as_ref().map(|d| strv(d, "analysis_state"));
-        match rpc(request) {
-            Ok(mut d) => {
-                // 자료 트리의 상태와 과목 정리 줄의 `정리 필요` 수는 이 노트의 상태를 센다.
-                let state_turned = d["id"].is_string() && state_before.as_deref() != Some(d["analysis_state"].as_str().unwrap_or(""));
-                if d["id"].is_string() {
-                    if self.document.is_none() && self.blank_title != "제목 없음" {
-                        match rpc(json!({"op":"draft.rename","id":d["id"],"title":self.blank_title,"expected_version":d["version"]})) {
-                            Ok(renamed) => d = renamed,
-                            Err(e) => { self.document = Some(d); self.set_status(&e); return false; }
-                        }
-                    }
-                    self.document = Some(d);
-                } else if body.trim().is_empty() {
-                    self.document = None;
-                }
-                self.dirty = false;
-                self.set_status("이 Mac에 저장됨");
-                self.update_header();
-                if refresh_drafts || state_turned {
-                    self.refresh_right();
-                }
-                true
-            }
-            Err(e) => {
-                self.set_status(&format!("저장 실패 · {e}"));
-                false
-            }
-        }
+        self.save_now()
     }
     unsafe fn open_doc(&mut self, d: Value) -> bool {
-        if !self.flush() {
+        if !self.leave_note() {
             return false;
         }
         if self.map.is_some() {
@@ -2836,6 +2807,7 @@ impl State {
                 }
                 self.document = Some(doc);
                 self.dirty = false;
+                self.note_loaded();
                 self.sync_tree_selection();
                 self.update_header();
                 if let Some(error) = recovery_error {
@@ -3155,10 +3127,13 @@ impl State {
                 opened["id"] == current["id"] && opened["hash"] != current["hash"]
             })
         {
-            // note.read can discover an external edit. Never pair its new hash/version
-            // with the old editor text: the next autosave would overwrite that edit.
-            self.file_change_error(&doc, rename_title.as_deref(), "원본이 외부에서 변경되었습니다. 자료를 다시 연 뒤 제목이나 위치를 변경해 주세요. 현재 편집 내용은 유지됩니다.");
-            return;
+            if current["kind"] != "md" {
+                self.file_change_error(&doc, rename_title.as_deref(), "원본이 외부에서 변경되었습니다. 자료를 다시 연 뒤 제목이나 위치를 변경해 주세요. 현재 편집 내용은 유지됩니다.");
+                return;
+            }
+            // The note's file changed outside since it was read. Take that in
+            // first, so its new version is never paired with the old text.
+            self.take_in(current.clone());
         }
         let request = if let Some(ref folder) = folder {
             json!({"op":"note.move","id":id,"folder":folder,"expected_version":current["version"]})
@@ -3194,6 +3169,7 @@ impl State {
                             self.dirty = false;
                             self.clear_undo();
                         }
+                        self.note_loaded();
                         // Resolve images from the new document folder.
                         editor::style_with_base(
                             &self.text,
@@ -3414,6 +3390,7 @@ impl State {
                         self.clear_undo();
                     }
                     self.document = Some(saved);
+                    self.note_loaded();
                     editor::style_with_base(
                         &self.text,
                         self.document.as_ref().and_then(document_base),
@@ -4641,6 +4618,7 @@ impl State {
         self.snapshot = true;
         self.current_evidence = Some(e.clone());
         self.dirty = false;
+        self.note_loaded();
         let loc = &e["locator"];
         self.preview_locator = Some(loc.clone());
         if loc["kind"] == "paragraph" {
@@ -4780,7 +4758,7 @@ impl State {
                 self._window.makeFirstResponder(Some(&self.text));
             },
             Action::NewWorkspace => {
-                if !self.flush() {
+                if !self.leave_note() {
                     return;
                 }
                 if let Some(name) = input(
@@ -4848,7 +4826,7 @@ impl State {
                 }
             }
             Action::Workspace(id) => {
-                if self.workspace.as_ref() == Some(&id) || !self.flush() { return; }
+                if self.workspace.as_ref() == Some(&id) || !self.leave_note() { return; }
                 self.remember_screen();
                 if self.map.is_some() { self.close_map(); }
                 let _ = document_tree::drain();
@@ -5187,6 +5165,7 @@ impl State {
     }
     unsafe fn tick(&mut self) {
         self.update_ai_spinner();
+        self.say_editor_notice();
         if let Some(scroll) = self.pending_scroll.take() {
             if self.preview.is_none() && self.map.is_none() { self.scroll_note_to(scroll); }
         }
@@ -5366,12 +5345,8 @@ impl State {
                 }
             }
         }
-        if self.dirty
-            && self.edited_at.elapsed() > Duration::from_millis(750)
-            && !editor::table_cell_is_editing(&self.text)
-        {
-            self.flush();
-        }
+        self.autosave();
+        self.follow_file();
         if self.map.is_some() {
             let responder: Option<Retained<AnyObject>> = msg_send![&self._window, firstResponder];
             let window_only = responder
@@ -5853,6 +5828,37 @@ unsafe fn menu(app: &NSApplication, target: &Delegate, updater: Option<&AnyObjec
         );
         em.addItem(&i);
     }
+    // 노트 안 찾기. 태그는 NSTextFinderAction: 1 찾기 막대, 2 다음, 3 이전, 12 바꾸기.
+    em.addItem(&NSMenuItem::separatorItem(mtm()));
+    for (title, key, option, tag) in [
+        ("노트에서 찾기…", "f", false, 1),
+        ("다음 찾기", "g", false, 2),
+        ("이전 찾기", "G", false, 3),
+        ("찾아 바꾸기…", "f", true, 12),
+    ] {
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm()),
+            &NSString::from_str(title),
+            Some(sel!(findInNote:)),
+            &NSString::from_str(key),
+        );
+        if option {
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+        }
+        item.setTarget(Some(target));
+        item.setTag(tag);
+        em.addItem(&item);
+    }
+    em.addItem(&NSMenuItem::separatorItem(mtm()));
+    let raw = NSMenuItem::initWithTitle_action_keyEquivalent(
+        NSMenuItem::alloc(mtm()),
+        &NSString::from_str("마크다운 원문 보기"),
+        Some(sel!(toggleRawView:)),
+        &NSString::from_str("u"),
+    );
+    raw.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    raw.setTarget(Some(target));
+    em.addItem(&raw);
     edit.setSubmenu(Some(&em));
     main.addItem(&edit);
     let mapitem = NSMenuItem::new(mtm());
@@ -6081,6 +6087,7 @@ fn main() {
             last_editor_focus: false,
             dirty: false,
             edited_at: Instant::now(),
+            file: note_sync::NoteFile::new(),
             actions: vec![],
             open_folders: HashSet::new(),
             document_tree: None,

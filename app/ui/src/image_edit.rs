@@ -29,7 +29,7 @@ pub fn text_selection_ranges(source: &str) -> Option<Vec<NSRange>> {
         return None;
     }
     let mut protected: Vec<Range<usize>> = images.iter().map(|image| image.bytes.clone()).collect();
-    let parser = Parser::new_ext(source, Options::all());
+    let parser = parse(source);
     for (_, definition) in parser.reference_definitions().iter() {
         if images
             .iter()
@@ -282,11 +282,17 @@ pub unsafe fn load_image(path: &Path, metadata: &std::fs::Metadata) -> Option<Re
     IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let modified = metadata.modified().ok();
-        if let Some((_, _, _, image)) = cache
+        // The picture used last goes to the back and the least used one is
+        // dropped first: a note with more pictures than the cache holds
+        // would otherwise miss on every one of them, on every pass.
+        if let Some(index) = cache
             .iter()
-            .find(|(p, size, time, _)| p == path && *size == metadata.len() && *time == modified)
+            .position(|(p, size, time, _)| p == path && *size == metadata.len() && *time == modified)
         {
-            return Some(image.clone());
+            let entry = cache.remove(index);
+            let image = entry.3.clone();
+            cache.push(entry);
+            return Some(image);
         }
         cache.retain(|(p, _, _, _)| p != path);
         let owned = path.parent().and_then(Path::file_name).is_some_and(|name|name==".diagram")
@@ -300,7 +306,7 @@ pub unsafe fn load_image(path: &Path, metadata: &std::fs::Metadata) -> Option<Re
                     image
                 })
         } else {None}.or_else(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?)))?;
-        if cache.len() >= 32 {
+        if cache.len() >= 256 {
             cache.remove(0);
         }
         cache.push((path.to_owned(), metadata.len(), modified, image.clone()));
@@ -334,22 +340,7 @@ pub unsafe fn paste(text: &NSTextView) -> bool {
         .stringForType(&file_url_type)
         .and_then(|s| NSURL::URLWithString(&s))
     {
-        if url.isFileURL() {
-            if let Some(path) = url.path() {
-                let path = PathBuf::from(path.to_string());
-                if std::fs::metadata(&path)
-                    .is_ok_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024)
-                {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                            encoded = Some((bytes, "png"));
-                        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-                            encoded = Some((bytes, "jpg"));
-                        }
-                    }
-                }
-            }
-        }
+        encoded = file_path(&url).and_then(|path| picture_file(&path));
         if encoded.is_none() {
             return false;
         }
@@ -379,35 +370,123 @@ pub unsafe fn paste(text: &NSTextView) -> bool {
     let Some((bytes, extension)) = encoded else {
         return false;
     };
-    if bytes.len() > 20 * 1024 * 1024 {
-        show_error("이미지는 20 MiB 이하로 붙여넣어 주세요");
-        return true;
+    let range: NSRange = msg_send![text, selectedRange];
+    import_picture(text, range, &bytes, extension, &|message| unsafe { show_error(message) });
+    true
+}
+
+/// The file a pasteboard URL names.
+unsafe fn file_path(url: &NSURL) -> Option<PathBuf> {
+    if !url.isFileURL() {
+        return None;
     }
-    let data = NSData::with_bytes(&bytes);
+    Some(PathBuf::from(url.path()?.to_string()))
+}
+
+/// A PNG or JPEG file of a size a note takes, as its bytes and extension.
+fn picture_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024) {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some((bytes, "png"))
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some((bytes, "jpg"))
+    } else {
+        None
+    }
+}
+
+/// The files a drag names that are pictures by their names. Nothing is read
+/// while the pointer is still moving.
+pub unsafe fn picture_paths(board: &NSPasteboard) -> Vec<PathBuf> {
+    let file_url_type = NSString::from_str("public.file-url");
+    let Some(items) = board.pasteboardItems() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.stringForType(&file_url_type))
+        .filter_map(|url| NSURL::URLWithString(&url))
+        .filter_map(|url| file_path(&url))
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| ["png", "jpg", "jpeg"].contains(&extension.to_ascii_lowercase().as_str()))
+        })
+        .collect()
+}
+
+/// Picture files dropped on the note at character `index`. Each becomes a
+/// block of its own after the block it was dropped on, as one undo step each.
+/// Why one is not taken goes to the status line: an alert here would hold up
+/// the drag in the app it came from.
+pub unsafe fn drop_pictures(text: &NSTextView, board: &NSPasteboard, index: usize) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if !text.isEditable() || marked {
+        return false;
+    }
+    let say = |message: &str| super::notice(&format!("이미지를 넣지 못했습니다 · {message}"));
+    let files: Vec<_> = picture_paths(board).iter().filter_map(|path| picture_file(path)).collect();
+    if files.is_empty() {
+        say("PNG·JPEG 그림 파일(20 MiB 이하)만 넣을 수 있습니다");
+        return false;
+    }
+    let source = text.string().to_string();
+    let at = byte_for_utf16(&source, index.min(text.string().length()));
+    let end = note_structure(&source)
+        .into_iter()
+        .find(|block| block.bytes.start <= at && at < block.bytes.end)
+        .map_or_else(|| source[at..].find('\n').map_or(source.len(), |n| at + n), |block| block.bytes.end);
+    let at = source[..end].trim_end_matches(['\r', '\n']).len();
+    let mut range = NSRange::new(utf16_offset(&source, at), 0);
+    for (bytes, extension) in &files {
+        if !import_picture(text, range, bytes, extension, &say) {
+            break;
+        }
+        range = msg_send![text, selectedRange];
+    }
+    if let Some(window) = text.window() {
+        window.makeFirstResponder(Some(text));
+    }
+    true
+}
+
+/// Put one encoded picture into the note's storage and its Markdown at
+/// `range`. Says why when it cannot.
+unsafe fn import_picture(text: &NSTextView, range: NSRange, bytes: &[u8], extension: &str, say: &dyn Fn(&str)) -> bool {
+    if bytes.len() > 20 * 1024 * 1024 {
+        say("이미지는 20 MiB 이하만 넣을 수 있습니다");
+        return false;
+    }
+    let data = NSData::with_bytes(bytes);
     let Some(bitmap) = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data) else {
-        show_error("이미지를 읽을 수 없습니다");
-        return true;
+        say("이미지를 읽을 수 없습니다");
+        return false;
     };
     if bitmap.pixelsWide() <= 0
         || bitmap.pixelsHigh() <= 0
         || bitmap.pixelsWide().saturating_mul(bitmap.pixelsHigh()) > 40_000_000
     {
-        show_error("이미지 크기가 지원 범위를 벗어났습니다");
-        return true;
+        say("이미지 크기가 지원 범위를 벗어났습니다");
+        return false;
     }
     let result = IMPORTER.with(|v| {
         v.get()
             .ok_or_else(|| "이미지 저장소가 연결되지 않았습니다".to_owned())
-            .and_then(|f| f(&bytes, extension))
+            .and_then(|f| f(bytes, extension))
     });
     match result {
         Ok((destination, base)) => {
-            let range: NSRange = msg_send![text, selectedRange];
             insert_attachment(text,range,"이미지",&destination,&base,280.);
+            true
         }
-        Err(message) => show_error(&message),
+        Err(message) => {
+            say(&message);
+            false
+        }
     }
-    true
 }
 pub(super) fn is_diagram_link(destination: &str) -> bool {
     destination.trim_start_matches("../").strip_prefix(".diagram/").is_some_and(markdown::diagram_filename)
@@ -443,14 +522,14 @@ pub(super) unsafe fn insert_attachment(text:&NSTextView, range:NSRange, alt:&str
     let prefix=if start>0 && !source[..start].ends_with('\n'){"\n\n"}else{""};
     let markup = format!("{prefix}{}", attachment_markup(alt, destination, width));
     text.breakUndoCoalescing();
-    let _:()=msg_send![text,insertText:&*NSString::from_str(&markup),replacementRange:range];
+    super::own_insert(text, &markup, range);
     text.breakUndoCoalescing();
     style_with_base(text,Some(base));
 }
 
 unsafe fn show_error(message: &str) {
     let alert = NSAlert::new(MainThreadMarker::new().unwrap());
-    alert.setMessageText(&NSString::from_str("이미지를 붙여넣지 못했습니다"));
+    alert.setMessageText(&NSString::from_str("이미지를 넣지 못했습니다"));
     alert.setInformativeText(&NSString::from_str(message));
     alert.runModal();
 }
@@ -837,7 +916,7 @@ impl InlineImage {
         let delta = replacement.encode_utf16().count() as isize - old.length as isize;
         INTERACTING.with(|v| v.set(false));
         text.breakUndoCoalescing();
-        let _: () = msg_send![&*text,insertText:&*NSString::from_str(replacement),replacementRange:old];
+        super::own_insert(&text, replacement, old);
         text.breakUndoCoalescing();
         let restored = if selection.location >= old.location + old.length {
             NSRange::new(

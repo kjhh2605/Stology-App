@@ -5,7 +5,8 @@ edition = "2021"
 
 [dependencies]
 stology-core = { path = "../core" }
-objc2 = "0.6"
+# "exception": the editor's guard stops Objective-C exceptions as well as panics.
+objc2 = { version = "0.6", features = ["exception"] }
 block2 = { version = "0.6", default-features = false, features = ["alloc"] }
 objc2-foundation = { version = "0.3", features = ["NSTimer", "NSRunLoop", "NSString", "NSArray", "NSDictionary", "NSGeometry", "NSNotification", "NSThread", "NSValue"] }
 objc2-app-kit = "0.3"

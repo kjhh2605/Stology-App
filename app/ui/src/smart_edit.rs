@@ -1,5 +1,5 @@
 //! Source-based arrow shortcuts and structural selection. All offsets are UTF-8.
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::ops::Range;
 
 /// Complete an isolated arrow token on Space. Never rewrite pasted text, code,
@@ -23,7 +23,7 @@ pub fn arrow(source: &str, caret: usize) -> Option<(Range<usize>, &'static str)>
     if line.contains('`') || line.contains("](") || line.contains("<!--") {
         return None;
     }
-    if Parser::new_ext(source, Options::ENABLE_TABLES)
+    if super::parse(source)
         .into_offset_iter()
         .any(|(event, range)| {
             matches!(
@@ -156,12 +156,7 @@ pub fn expand(source: &str, selection: Range<usize>, word: Range<usize>) -> Opti
         candidates.push(trimmed(source, sentence..end));
         start = end;
     }
-    for (event, range) in Parser::new_ext(
-        source,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    )
-    .into_offset_iter()
-    {
+    for (event, range) in super::parse(source).into_offset_iter() {
         if matches!(event, Event::Code(_)) {
             let raw = &source[range.clone()];
             let ticks = raw.bytes().take_while(|b| *b == b'`').count();
