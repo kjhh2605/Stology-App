@@ -1750,7 +1750,7 @@ fn inline_format(event: &NSEvent) -> Option<Treatment> {
     match (event.keyCode(),flags.contains(NSEventModifierFlags::Shift)) {
         (11,false) => Some(Treatment::Bold), (34,false) => Some(Treatment::Italic),
         (32,false) => Some(Treatment::Underline), (1,true) => Some(Treatment::Strike),
-        (14,false) => Some(Treatment::Code), _ => None,
+        (14,true) => Some(Treatment::Code), _ => None,
     }
 }
 

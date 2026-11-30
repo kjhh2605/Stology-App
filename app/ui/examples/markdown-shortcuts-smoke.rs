@@ -135,7 +135,7 @@ fn main() {
                 "~~",
                 NSStrikethroughStyleAttributeName,
             ),
-            (14, command, "`", "`", NSFontAttributeName),
+            (14, command | NSEventModifierFlags::Shift, "`", "`", NSFontAttributeName),
         ] {
             reset(&text, "한글 😀");
             text.setSelectedRange(NSRange::new(0, 5));

@@ -42,6 +42,7 @@ mod save_dialog;
 mod screen_state;
 mod scrollbar;
 mod shortcut_panel;
+mod speech;
 mod sidebar_layout;
 mod sidebar_resize;
 mod sidebar_hide;
@@ -5859,6 +5860,7 @@ unsafe fn menu(app: &NSApplication, target: &Delegate, updater: Option<&AnyObjec
     raw.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     raw.setTarget(Some(target));
     em.addItem(&raw);
+    speech::add_menu(&em);
     edit.setSubmenu(Some(&em));
     main.addItem(&edit);
     let mapitem = NSMenuItem::new(mtm());

@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-// The helper content spans y=10..690 before its symmetric vertical inset.
+const SPEECH_CARD_HEIGHT: f64 = 162.;
 const HELPER_VERTICAL_PADDING: f64 = 24.;
-const HELPER_DOCUMENT_HEIGHT: f64 = 680. + HELPER_VERTICAL_PADDING * 2.;
+const HELPER_DOCUMENT_HEIGHT: f64 = 680. + SPEECH_CARD_HEIGHT + HELPER_VERTICAL_PADDING * 2.;
 
 const MODES: [&str; 3] = ["auto", "fast", "thorough"];
 const DISTILL: [&str; 3] = ["off", "ask", "auto"];
@@ -262,9 +262,19 @@ impl SettingsWindow {
         helpers.setHidden(true);
         let advanced = view(rect(0., 0., 500., HELPER_DOCUMENT_HEIGHT));
         helpers.setDocumentView(Some(&advanced));
-        let provider = popup(&advanced, &target, 4, "추천 프리셋", rect(20., 662., 230., 28.), &["직접 선택", "Codex / Plus", "Codex / Pro", "Claude / Pro", "Claude / Max", "Claude / Ultra"]);
-        let load = button(&advanced, &target, 7, "모델 목록 불러오기", rect(260., 662., 220., 28.));
-        let tiers_status = label(&advanced, "모델 목록을 불러오면 직접 고를 수 있어요", rect(20., 633., 460., 24.), 11., false);
+        let provider = popup(&advanced, &target, 4, "추천 프리셋", rect(20., 662. + SPEECH_CARD_HEIGHT, 230., 28.), &["직접 선택", "Codex / Plus", "Codex / Pro", "Claude / Pro", "Claude / Max", "Claude / Ultra"]);
+        let load = button(&advanced, &target, 7, "모델 목록 불러오기", rect(260., 662. + SPEECH_CARD_HEIGHT, 220., 28.));
+        let tiers_status = label(&advanced, "모델 목록을 불러오면 직접 고를 수 있어요", rect(20., 633. + SPEECH_CARD_HEIGHT, 460., 24.), 11., false);
+        advanced.addSubview(&theme::chat_tab_group(rect(10., 620., 480., 158.)).0);
+        let portrait = NSData::with_bytes(include_bytes!("../../assets/helpers/transcribe.png"));
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &portrait) {
+            let icon = NSImageView::imageViewWithImage(&image, mtm());
+            icon.setFrame(rect(18., 660., 76., 76.));
+            advanced.addSubview(&icon);
+        }
+        label(&advanced, "음성 전사 도우미", rect(104., 744., 376., 22.), 14., true);
+        label(&advanced, "⌘E로 녹음하고 다시 누르면 OpenAI로 보내 글로 옮겨요.", rect(104., 715., 378., 25.), 12., false);
+        crate::speech::add_settings(&advanced);
         let roles: [(&str, &str, &[u8]); 5] = [
             ("자료 읽기 도우미", "자료에서 핵심 개념과 근거를 찾아요.", include_bytes!("../../assets/helpers/extract.png")),
             ("개념 정리 도우미", "이름이 비슷한 개념을 비교해 합칠 후보를 골라요.", include_bytes!("../../assets/helpers/align.png")),
@@ -677,6 +687,7 @@ pub unsafe fn open() {
     window.makeKeyAndOrderFront(None);
     NSApplication::sharedApplication(mtm()).runModalForWindow(&window);
     timer.invalidate();
+    crate::speech::STSpeechCloseSettings();
     window.orderOut(None);
 }
 

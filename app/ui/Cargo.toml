@@ -22,3 +22,6 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-oni
 opt-level = 3
 lto = "thin"
 strip = true
+
+[build-dependencies]
+cc = "1"

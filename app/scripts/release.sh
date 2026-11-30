@@ -43,7 +43,7 @@ sign "$FW/Versions/B/Autoupdate"
 sign "$FW/Versions/B/Updater.app"
 sign "$FW"
 for binary in stology-core stology-extract stology-local; do sign "$APP/Contents/MacOS/$binary"; done
-sign "$APP"
+sign --entitlements "$ROOT/native/speech/microphone.entitlements" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 mkdir -p "$UPDATES"
