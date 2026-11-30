@@ -157,9 +157,8 @@ const NOTE_LINE_HEIGHT: f64 = 26.0;
 const NOTE_PARAGRAPH_SPACING: f64 = 10.0;
 const NOTE_ROW_PITCH: f64 = NOTE_LINE_HEIGHT + NOTE_PARAGRAPH_SPACING;
 const NOTE_LIST_SPACING: f64 = 4.0;
-/// The size of body text and the spacing between its letters.
+/// The size of body text in points.
 const NOTE_FONT_SIZE: f64 = 16.0;
-const NOTE_LETTER_SPACING: f64 = 0.2;
 /// Typing resumed after a pause this long starts a new undo step.
 const UNDO_PAUSE: std::time::Duration = std::time::Duration::from_millis(600);
 
@@ -1003,7 +1002,6 @@ impl MarkdownEditor {
             if !composing {
                 self.restore_end_room();
                 self.restore_end_blank();
-                self.space_before_composition();
             }
             let outer = self.ivars().composing.replace(true);
             let _: () = msg_send![super(self), setMarkedText:value, selectedRange:selected, replacementRange:range];
@@ -1060,29 +1058,6 @@ impl MarkdownEditor {
         settle_lone_blank(self, &string, &of_text, false);
         let _pause = UndoPause::new(self);
         settle_end_blank(&storage, &string, &of_text, false);
-    }
-
-    /// The last character of a line has no spacing after it (see
-    /// `line_tail_ranges`). Text an input method composes behind it would be
-    /// drawn that much closer, and move over when the styling pass adds the
-    /// spacing on commit. The character gets its spacing as composing starts.
-    unsafe fn space_before_composition(&self) {
-        let selection: NSRange = msg_send![self, selectedRange];
-        let Some(storage) = self.textStorage() else { return };
-        if selection.location == 0 || selection.location > storage.length() {
-            return;
-        }
-        let string = self.string();
-        let before = string.rangeOfComposedCharacterSequenceAtIndex(selection.location - 1);
-        if matches!(string.characterAtIndex(before.location), 0x0A | 0x0D) {
-            return;
-        }
-        let font: Option<Retained<NSFont>> = msg_send![&*storage, attribute:NSFontAttributeName, atIndex:before.location, effectiveRange:std::ptr::null_mut::<NSRange>()];
-        let kern: Option<Retained<AnyObject>> = msg_send![&*storage, attribute:NSKernAttributeName, atIndex:before.location, effectiveRange:std::ptr::null_mut::<NSRange>()];
-        // Hidden syntax has no spacing to give.
-        if kern.is_none() && font.is_some_and(|font| font.pointSize() >= 1.0) {
-            storage.addAttribute_value_range(NSKernAttributeName, &objc2_foundation::NSNumber::new_f64(NOTE_LETTER_SPACING), before);
-        }
     }
 
     unsafe fn on_key_equivalent(&self, event: &NSEvent) -> bool {
@@ -2566,8 +2541,7 @@ unsafe fn conceal(storage: &objc2_foundation::NSMutableAttributedString, range: 
         range,
     );
     storage.removeAttribute_range(NSBackgroundColorAttributeName, range);
-    // Letter spacing is a width of its own: left on a hidden address it
-    // stands as a gap behind the link, a fifth of a point for each character.
+    // Hidden syntax contributes no tracking to the visible text.
     storage.removeAttribute_range(NSKernAttributeName, range);
     if collapse_lines {
         let paragraph = NSMutableParagraphStyle::new();
@@ -2645,22 +2619,6 @@ fn trailing_blank_start(source: &str) -> usize {
     }
     start
 }
-/// Byte range of each line's last character through its line ending.
-fn line_tail_ranges(source: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
-        if let Some((last, _)) = body.char_indices().next_back() {
-            ranges.push(offset + last..offset + line.len());
-        } else if !line.is_empty() {
-            ranges.push(offset..offset + line.len());
-        }
-        offset += line.len();
-    }
-    ranges
-}
-
 /// What the lines of a note hide inside themselves. The prefixes of list and
 /// quote lines come from `markdown_shortcuts::blocks`, and whole hidden lines
 /// from the code, table, image and rule parsers.
@@ -3328,10 +3286,8 @@ unsafe fn apply_styles(live: &NSTextStorage, styled: &objc2_foundation::NSMutabl
             live.beginEditing();
         }
         RESTYLED_LINES.with(|lines| lines.set(lines.get() + 1));
-        // Everything this editor manages goes before the wanted values come
-        // in. A value the new style does not set, such as kern on a line's
-        // last character or a link, must not survive from what the line held
-        // before, or the line would differ on every pass and be laid out again.
+        // Clear old presentation, including links and the negative spacing
+        // on hidden heading markers that have become ordinary text.
         for key in keys {
             live.removeAttribute_range(key, range);
         }
@@ -3765,8 +3721,8 @@ unsafe fn follow_typing_attributes(text: &NSTextView) {
             }
         }
     }
-    keys.push(NSKernAttributeName);
-    values.push(Retained::into_super(Retained::into_super(Retained::into_super(objc2_foundation::NSNumber::new_f64(NOTE_LETTER_SPACING)))));
+    // Use the font’s native spacing for both marked and committed text. Extra
+    // tracking offsets the first jamo from the preceding insertion point.
     // The paragraph is that of the line; the first character of a line
     // decides it, and typed text may become that character. The empty last
     // line has none (see `end_row_attributes`).
@@ -3777,7 +3733,12 @@ unsafe fn follow_typing_attributes(text: &NSTextView) {
         None => Retained::into_super(Retained::into_super(Retained::into_super(body_paragraph()))),
     }));
     let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
-    text.setTypingAttributes(&NSDictionary::from_slices(&keys, &values));
+    // A single Korean keystroke can replace the last syllable and insert
+    // the next. Keep the insertion point's attributes when they still fit.
+    let attributes = NSDictionary::from_slices(&keys, &values);
+    if !text.typingAttributes().isEqualToDictionary(&attributes) {
+        text.setTypingAttributes(&attributes);
+    }
     if last_line {
         lay_out_last_line(text, start);
     }
@@ -3864,12 +3825,6 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
             storage.addAttribute_value_range(NSParagraphStyleAttributeName, &blank, utf16_range(&source, offset..offset + line.len()));
         }
         offset += line.len();
-    }
-    storage.addAttribute_value_range(NSKernAttributeName, &objc2_foundation::NSNumber::new_f64(NOTE_LETTER_SPACING), all);
-    // Spacing after a line's last character leaves a hairline gap between the
-    // text's selection highlight and the highlight that runs to the line end.
-    for range in line_tail_ranges(&source) {
-        storage.removeAttribute_range(NSKernAttributeName, utf16_range(&source, range));
     }
     storage.addAttribute_value_range(NSForegroundColorAttributeName, &ink, all);
     let blocks = markdown_shortcuts::blocks(&source);
@@ -5433,12 +5388,6 @@ mod tests {
         assert_eq!(trailing_blank_start("본문\r\n  \r\n"), "본문\r\n".len());
         assert_eq!(trailing_blank_start("본문"), "본문".len());
         assert_eq!(trailing_blank_start("\n\n"), 0);
-    }
-    #[test]
-    fn line_tails_cover_last_character_and_line_ending() {
-        let source = "가나\r\n\nROE 😀\n끝";
-        let tails: Vec<&str> = line_tail_ranges(source).into_iter().map(|r| &source[r]).collect();
-        assert_eq!(tails, ["나\r\n", "\n", "😀\n", "끝"]);
     }
     #[test]
     fn whole_selection_keeps_formatting_hidden() {

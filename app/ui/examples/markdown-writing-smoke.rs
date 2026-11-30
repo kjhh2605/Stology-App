@@ -228,13 +228,14 @@ unsafe fn single_tilde(h: &H) {
     key_equivalent(h, 1, NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
 }
 
-/// P-1. One typed character re-applies the attributes of its own line, also
-/// in a note opened over another one.
+/// P-1. Typing changes at most the affected lines, also after switching notes.
 unsafe fn restyled_lines(h: &H) {
     let note: String = (0..200).map(|i| format!("{}번째 줄입니다. 본문 문장을 조금 길게 적어 둔다.\n", i + 1)).collect::<String>() + "마지막 줄";
     show(h, &note, u16len(&note));
     insert(h, "가");
     let first = editor::take_restyled_lines();
+    assert!(string(h).ends_with("마지막 줄가"));
+    assert_eq!(font_at(h, u16len(&note)), font_at(h, u16len(&note) - 1));
     let other = note.replace("번째", "번");
     show(h, &other, u16len(&other));
     insert(h, "가");
@@ -244,9 +245,9 @@ unsafe fn restyled_lines(h: &H) {
     select(h, 0, 0);
     editor::style_if_changed(&h.text, None);
     let moved = editor::take_restyled_lines();
-    assert!((1..=2).contains(&first) && over <= 2 && next <= 2 && moved <= 2, "of 201 lines a key re-applied {first}, then {over} and {next} in a note opened over it; a caret move {moved}");
+    assert!(first <= 2 && over <= 2 && next <= 2 && moved <= 2, "of 201 lines a key re-applied {first}, then {over} and {next} in a note opened over it; a caret move {moved}");
     println!("    lines re-applied of 201: first key {first}, in a note opened over another {over} then {next}, caret move {moved}");
-    // A character that became the last of its line keeps no kern from before.
+    // Deleting at a line end leaves the other lines alone.
     let small = "첫 줄입니다\n둘째 줄입니다\n셋째 줄입니다\n넷째 줄입니다";
     show(h, small, u16end(small, "첫 줄입니다"));
     cmd(h, sel!(deleteBackward:));
@@ -841,15 +842,40 @@ unsafe fn typing_feel(h: &H) {
     assert!((caret.origin.x - committed.origin.x).abs() < 0.5 && (composing.origin.x - committed.origin.x).abs() < 0.5, "F-10 caret {caret:?}, composing {composing:?}, committed {committed:?}");
     assert!(same(caret.size.height, line), "F-10 the caret of an empty item {caret:?}");
 
-    // F-11. The syllable before the one being composed does not move over
-    // when that one is committed.
+    // Check both ends of each syllable, starting *before* the first jamo.
+    // Comparing only marked and committed text misses a shift on first input.
+    show(h, "가다", 2);
+    for steps in [["ㅎ", "하", "한"], ["ㄱ", "그", "글"]] {
+        let at = selection(h).location;
+        let before = caret_rect(h);
+        let previous = rect_of(h, at - 1, 1);
+        for step in steps {
+            mark(h, step);
+            let glyph = rect_of(h, at, 1);
+            assert!((glyph.origin.x - before.origin.x).abs() < 0.01 && same(glyph.origin.y, before.origin.y),
+                "F-11 {step} started at {glyph:?}, caret was {before:?}");
+        }
+        let marked = caret_rect(h);
+        commit(h, steps[2]);
+        let after = caret_rect(h);
+        assert!((after.origin.x - marked.origin.x).abs() < 0.01 && same(after.origin.y, marked.origin.y),
+            "F-11 committing {} moved the caret from {marked:?} to {after:?}", steps[2]);
+        assert!(same(rect_of(h, at - 1, 1).size.width, previous.size.width));
+    }
+
+    // The macOS two-set input source can also compose via explicit
+    // replacements: the last vowel in ㄱㅏㄴㅏ changes 간 to 가, then appends 나.
     show(h, "", 0);
-    mark(h, "ㄱ");
-    commit(h, "가");
-    mark(h, "ㄴ");
-    let (first, second) = (rect_of(h, 0, 1), rect_of(h, 1, 1));
-    commit(h, "나");
-    assert!(same(rect_of(h, 0, 1).size.width, first.size.width) && same(rect_of(h, 1, 1).origin.x, second.origin.x), "F-11 committing moved the syllable: {first:?} {second:?}");
+    insert(h, "ㄱ");
+    let right = caret_rect(h).origin.x;
+    for syllable in ["가", "간", "가"] {
+        let _: () = msg_send![&*h.text, insertText:&*NSString::from_str(syllable), replacementRange:NSRange::new(0, 1)];
+        assert_eq!(string(h), syllable);
+        assert!((caret_rect(h).origin.x - right).abs() < 0.01);
+    }
+    insert(h, "나");
+    assert_eq!(string(h), "가나");
+    assert!((rect_of(h, 1, 1).origin.x - right).abs() < 0.01);
 }
 
 /// The character at the end of `source` is drawn where the caret stood
