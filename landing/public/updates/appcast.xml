@@ -1,0 +1,33 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Stology Local</title>
+        <item>
+            <title>0.2.0</title>
+            <pubDate>Sun, 06 Dec 2026 02:24:15 +0900</pubDate>
+            <sparkle:version>8</sparkle:version>
+            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.2.0/Stology-Local-0.2.0-arm64.dmg" length="13523920" type="application/octet-stream" sparkle:edSignature="eCOEZpcdUhA8ek9PJUbpK1oRSsyDAhg54I0oYpK3+LkstKw/JOsv4jCQDF0C60/9fOyEPb4NpYr8AKLbCjrVCw=="/>
+        </item>
+        <item>
+            <title>0.1.6</title>
+            <pubDate>Tue, 01 Dec 2026 14:15:46 +0900</pubDate>
+            <sparkle:version>7</sparkle:version>
+            <sparkle:shortVersionString>0.1.6</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.1.6/Stology-Local-0.1.6-arm64.dmg" length="12589787" type="application/octet-stream" sparkle:edSignature="meK1l3ekyko2YMqqd0OtGqJc6pmEGK86EtkZga7lIabv/Pn5RhW+pkjnynkT8M8UBbm3rMMmHv6t265JboadCQ=="/>
+        </item>
+        <item>
+            <title>0.1.5</title>
+            <pubDate>Fri, 27 Nov 2026 22:09:05 +0900</pubDate>
+            <sparkle:version>6</sparkle:version>
+            <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.1.5/Stology-Local-0.1.5-arm64.dmg" length="13034986" type="application/octet-stream" sparkle:edSignature="AUypJAh2ZBDfZE+M1mDSKCFTXXRQ4yXmdtueEjjeFSY3scVza6SFdjuu4qt0sKuWayC6cvq8dCZb+1jTOmZGCw=="/>
+        </item>
+    </channel>
+</rss>

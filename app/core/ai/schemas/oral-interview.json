@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["question", "concept", "kind", "done"],
+  "properties": {
+    "question": {"type": "string"},
+    "concept": {"type": "string"},
+    "kind": {"type": "string", "enum": ["new", "follow_up"]},
+    "done": {"type": "boolean"}
+  }
+}

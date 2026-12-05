@@ -1,0 +1,5882 @@
+//! TextKit 2 Markdown editor and in-window macOS source previews.
+//!
+//! Styling changes attributes only. It never replaces the string, selects a new
+//! range, or touches marked text, so Korean composition and native undo survive.
+use objc2::{
+    class, define_class, msg_send,
+    rc::{Allocated, Retained, Weak},
+    runtime::AnyObject,
+    sel, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+};
+use objc2_app_kit::*;
+use objc2_foundation::{NSAffineTransform, NSAffineTransformStruct, NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+#[path = "hidden_atoms.rs"]
+mod hidden_atoms;
+#[path = "code_highlight.rs"]
+mod code_highlight;
+use code_highlight::CODE_LANGUAGES;
+#[path = "image_edit.rs"]
+mod image_edit;
+#[path = "markdown_input.rs"]
+mod markdown_input;
+#[path = "markdown_shortcuts.rs"]
+mod markdown_shortcuts;
+#[path = "note_blocks.rs"]
+mod note_blocks;
+#[path = "note_context.rs"]
+pub mod note_context;
+use note_blocks::Placement;
+#[path = "smart_edit.rs"]
+mod smart_edit;
+#[path = "diagram_paint.rs"]
+pub mod diagram_paint;
+pub use image_edit::{set_image_importer, set_diagram_opener};
+use image_edit::{ImageState, InlineImage};
+
+/// Every parse of note text. One dialect decides what is drawn, what the keys
+/// do and where images are; see `image_markdown::OPTIONS`.
+fn parse(source: &str) -> Parser<'_> {
+    image_edit::markdown::parser(source)
+}
+
+/// How many Objective-C exceptions `guarded` has stopped. A regression
+/// example that passed while one was swallowed has not passed.
+pub static EXCEPTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run one key, pointer or drawing action. A defect in it must not take the
+/// app and the note being written down with it: the action is dropped and the
+/// editor keeps running. Objective-C exceptions stop here as well, before
+/// they reach `catch_unwind`, which aborts on them.
+pub fn guarded<R>(fallback: R, action: impl FnOnce() -> R) -> R {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(|| objc2::exception::catch(AssertUnwindSafe(action)))) {
+        Ok(Ok(value)) => value,
+        Ok(Err(exception)) => {
+            EXCEPTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("stology: 편집 동작이 예외로 중단되었습니다: {exception:?}");
+            fallback
+        }
+        // The panic hook has already reported the message and the location.
+        Err(_) => fallback,
+    }
+}
+
+thread_local! {
+    /// How many changes by the editor's own commands are under way.
+    static OWN_EDITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// While this lives, a change to the note is the editor's own: a command that
+/// writes Markdown on purpose and puts the caret where it belongs. The typing
+/// shortcuts and the gates that keep hidden syntax whole are for what the
+/// writer does, and let these through.
+struct OwnEdit;
+impl OwnEdit {
+    fn begin() -> Self {
+        OWN_EDITS.with(|edits| edits.set(edits.get() + 1));
+        Self
+    }
+    fn active() -> bool {
+        OWN_EDITS.with(|edits| edits.get() > 0)
+    }
+}
+impl Drop for OwnEdit {
+    fn drop(&mut self) {
+        OWN_EDITS.with(|edits| edits.set(edits.get().saturating_sub(1)));
+    }
+}
+/// One undoable edit by a command of the editor.
+unsafe fn own_insert(text: &NSTextView, replacement: &str, range: NSRange) {
+    let _own = OwnEdit::begin();
+    let _: () = msg_send![text, insertText:&*NSString::from_str(replacement), replacementRange:range];
+}
+/// While this lives, `on_select` knows how the caret is being moved. A key
+/// says so in `doCommandBySelector:`; a command sent to the editor directly
+/// says so itself.
+struct Moving<'a> {
+    motion: &'a std::cell::Cell<Option<hidden_atoms::Motion>>,
+    outer: Option<hidden_atoms::Motion>,
+}
+impl<'a> Moving<'a> {
+    fn begin(motion: &'a std::cell::Cell<Option<hidden_atoms::Motion>>, by: hidden_atoms::Motion) -> Self {
+        Self { outer: motion.replace(Some(by)), motion }
+    }
+}
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.motion.set(self.outer);
+    }
+}
+
+thread_local! {
+    static RESTYLED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Lines whose attributes styling has re-applied since the last call. Typing
+/// one character costs about one line, whatever note was open before. Read by
+/// the performance and regression examples.
+#[allow(dead_code)]
+pub fn take_restyled_lines() -> usize {
+    RESTYLED_LINES.with(|lines| lines.replace(0))
+}
+/// Code blocks highlighted from scratch since the last call: a key in one
+/// block costs that block. Read by the performance example.
+#[allow(dead_code)]
+pub fn take_highlight_runs() -> usize {
+    code_highlight::take_highlight_runs()
+}
+
+/// Presentation changes are not undoable edits. Registration comes back on
+/// every way out of a styling pass, or undo would stay off for the session.
+struct UndoPause(Option<Retained<AnyObject>>);
+impl UndoPause {
+    unsafe fn new(text: &NSTextView) -> Self {
+        let undo: Option<Retained<AnyObject>> = msg_send![text, undoManager];
+        if let Some(undo) = &undo {
+            let _: () = msg_send![undo, disableUndoRegistration];
+        }
+        Self(undo)
+    }
+}
+impl Drop for UndoPause {
+    fn drop(&mut self) {
+        if let Some(undo) = &self.0 {
+            let _: () = unsafe { msg_send![undo, enableUndoRegistration] };
+        }
+    }
+}
+
+// The height of a line of body text with its line spacing, the room after a
+// paragraph, and the two together: what a blank line takes.
+const NOTE_LINE_HEIGHT: f64 = 26.0;
+const NOTE_PARAGRAPH_SPACING: f64 = 10.0;
+const NOTE_ROW_PITCH: f64 = NOTE_LINE_HEIGHT + NOTE_PARAGRAPH_SPACING;
+const NOTE_LIST_SPACING: f64 = 4.0;
+/// The size of body text in points.
+const NOTE_FONT_SIZE: f64 = 16.0;
+/// Typing resumed after a pause this long starts a new undo step.
+const UNDO_PAUSE: std::time::Duration = std::time::Duration::from_millis(600);
+
+unsafe fn input_command(text: &NSTextView, command: markdown_input::Command) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || !text.isEditable() {
+        return false;
+    }
+    let _own = OwnEdit::begin();
+    let selection: NSRange = msg_send![text, selectedRange];
+    if selection.length != 0 {
+        if !matches!(command, markdown_input::Command::Tab | markdown_input::Command::BackTab) {
+            return false;
+        }
+        // Tab over a selection never reaches AppKit, which would replace the
+        // selected text with a tab character.
+        if text.selectedRanges().count() == 1 {
+            let source = text.string().to_string();
+            let start = byte_for_utf16(&source, selection.location);
+            let end = byte_for_utf16(&source, selection.location.saturating_add(selection.length));
+            let edit = markdown_input::indent_selected_lines(
+                &source, start..end, command == markdown_input::Command::BackTab,
+            );
+            if let Some(edit) = edit.filter(|edit| !edit.range.is_empty() || !edit.replacement.is_empty()) {
+                apply_source_edit(text, edit);
+            }
+        }
+        return true;
+    }
+    let source = text.string().to_string();
+    let at = byte_for_utf16(&source, selection.location);
+    let Some(edit) = markdown_input::command(&source, at, command) else {
+        return false;
+    };
+    let mut result = source.clone();
+    result.replace_range(edit.range.clone(), &edit.replacement);
+    // An edit that changes nothing only claims the key.
+    if !edit.range.is_empty() || !edit.replacement.is_empty() {
+        own_insert(text, &edit.replacement, utf16_range(&source, edit.range));
+    }
+    text.setSelectedRange(NSRange::new(result[..edit.caret].encode_utf16().count(), 0));
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    if let Some(native) = is_native.then(|| &*(text as *const NSTextView as *const MarkdownEditor))
+    {
+        let base = native.ivars().base_directory.borrow().clone();
+        style_with_base(text, base.as_deref());
+    }
+    true
+}
+
+#[derive(Debug)]
+struct CodeBlock {
+    bytes: Range<usize>,
+    open: Range<usize>,
+    close: Range<usize>,
+    language: String,
+    fence: String,
+}
+fn code_blocks(source: &str) -> Vec<CodeBlock> {
+    parse(source)
+        .into_offset_iter()
+        .filter_map(|(event, bytes)| {
+            let Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info))) = event
+            else {
+                return None;
+            };
+            let raw = &source[bytes.clone()];
+            // An unfinished fence line is ordinary input until Enter commits it.
+            let first_end = raw.find('\n')? + 1;
+            let indent = raw.bytes().take_while(|b| *b == b' ').count();
+            if indent > 3 {
+                return None;
+            }
+            let fence: String = raw[indent..]
+                .chars()
+                .take_while(|c| *c == '`' || *c == '~')
+                .collect();
+            if fence.len() < 3 {
+                return None;
+            }
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            let last = trimmed.rfind('\n').map(|i| i + 1).unwrap_or(trimmed.len());
+            let closing = &trimmed[last..];
+            let is_closed = closing.trim().len() >= fence.len()
+                && closing
+                    .trim()
+                    .chars()
+                    .all(|c| Some(c) == fence.chars().next());
+            let close = if is_closed {
+                bytes.start + last..bytes.end
+            } else {
+                bytes.end..bytes.end
+            };
+            let language = code_highlight::effective_language(
+                &info,
+                &source[bytes.start + first_end..close.start],
+            );
+            Some(CodeBlock {
+                open: bytes.start..bytes.start + first_end,
+                close,
+                language,
+                fence: format!("{}{}", " ".repeat(indent), fence),
+                bytes,
+            })
+        })
+        .collect()
+}
+
+/// Select editable code only: delimiters and the newline before a closing fence
+/// belong to the Markdown structure, not to the code the user can replace.
+fn code_selection(source: &str, selection: NSRange) -> Option<NSRange> {
+    code_blocks(source).into_iter().find_map(|block| {
+        let start = block.open.end;
+        let mut end = block.close.start;
+        if !block.close.is_empty() && end > start && source[..end].ends_with('\n') {
+            end -= 1;
+            if end > start && source[..end].ends_with('\r') {
+                end -= 1;
+            }
+        }
+        let body = utf16_range(source, start..end);
+        // Native line selection may include its terminating newline. It still
+        // belongs to this block; Cmd+A trims that structural newline away.
+        let content_line_end = source[..block.close.start].encode_utf16().count();
+        (body.location <= selection.location
+            && selection.location.checked_add(selection.length)? <= content_line_end)
+            .then_some(body)
+    })
+}
+
+define_class!(
+    /// Transparent layer above the note's selection highlight that draws list
+    /// numbers, bullets and quote bars from the editor's last styling pass.
+    #[unsafe(super(NSView, NSResponder))]
+    #[name = "StologyMarkOverlay"]
+    #[thread_kind = MainThreadOnly]
+    struct MarkOverlay;
+    impl MarkOverlay {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView { std::ptr::null_mut() }
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _rect: NSRect) { unsafe {
+            let Some(editor) = self.superview().and_then(|v| v.downcast::<MarkdownEditor>().ok()) else { return };
+            // Empty lines at the end of the note stay selected (Cmd+A still
+            // deletes them) but are not shown as highlighted below the content.
+            let selection: NSRange = msg_send![&*editor, selectedRange];
+            if selection.length > 0 {
+                let source = editor.string().to_string();
+                let tail = trailing_blank_start(&source);
+                let tail_utf16 = utf16_offset(&source, tail);
+                if tail < source.len() && selection.location < tail_utf16 && selection.location + selection.length > tail_utf16 {
+                    if let Some(frame) = layout_fragment_rect(&editor, tail_utf16) {
+                        let bounds = self.bounds();
+                        editor.backgroundColor().setFill();
+                        NSBezierPath::bezierPathWithRect(NSRect::new(
+                            NSPoint::new(0.0, frame.origin.y),
+                            NSSize::new(bounds.size.width, (bounds.size.height - frame.origin.y).max(0.0)),
+                        )).fill();
+                    }
+                }
+            }
+            NSColor::separatorColor().setFill();
+            for frame in editor.ivars().rule_bars.borrow().iter() {
+                NSBezierPath::bezierPathWithRect(*frame).fill();
+            }
+            let color = NSColor::secondaryLabelColor();
+            let mono = NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0);
+            let attrs = NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*mono as &AnyObject, &*color as &AnyObject]);
+            for (number, point) in editor.ivars().line_numbers.borrow().iter() {
+                NSString::from_str(number).drawAtPoint_withAttributes(*point, Some(&attrs));
+            }
+            for (label, point, size) in editor.ivars().list_labels.borrow().iter() {
+                let font = crate::font::regular(*size);
+                let attrs = NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*font as &AnyObject, &*color as &AnyObject]);
+                NSString::from_str(label).drawAtPoint_withAttributes(*point, Some(&attrs));
+            }
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.48, 0.49, 0.54, 1.0).setFill();
+            for bar in editor.ivars().quote_bars.borrow().iter() {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(*bar, 1.5, 1.5).fill();
+            }
+        }}
+    }
+);
+/// The editor's mark overlay, created on first use and kept covering the text.
+unsafe fn mark_overlay(text: &NSTextView) -> Retained<MarkOverlay> {
+    let existing = text.subviews().into_iter().find_map(|v| v.downcast::<MarkOverlay>().ok());
+    let overlay = existing.unwrap_or_else(|| {
+        let allocated = MarkOverlay::alloc(MainThreadMarker::new_unchecked());
+        let view: Retained<MarkOverlay> = msg_send![allocated, initWithFrame: text.bounds()];
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        text.addSubview(&view);
+        view
+    });
+    overlay.setFrame(text.bounds());
+    overlay
+}
+define_class!(
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder))]
+    #[name = "StologyHeadingPlaceholder"]
+    #[thread_kind = MainThreadOnly]
+    struct HeadingPlaceholder;
+    impl HeadingPlaceholder {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView { std::ptr::null_mut() }
+    }
+);
+struct CodeLanguageState {
+    text: Weak<NSTextView>,
+    range: std::cell::Cell<NSRange>,
+    fingerprint: std::cell::Cell<u64>,
+    fence: RefCell<String>,
+    language: String,
+}
+struct CodeCopyState {
+    code: RefCell<String>,
+}
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder))]
+    #[name = "StologyCodeCopyButton"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CodeCopyState]
+    struct CodeCopyButton;
+    impl CodeCopyButton {
+        #[unsafe(method(copyCode:))]
+        fn copy_code(&self, _sender: Option<&AnyObject>) { unsafe {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            pasteboard.setString_forType(&NSString::from_str(&self.ivars().code.borrow()), NSPasteboardTypeString);
+            self.setTitle(&NSString::from_str("복사됨"));
+        }}
+    }
+);
+define_class!(
+    #[unsafe(super(NSPopUpButton, NSButton, NSControl, NSView, NSResponder))]
+    #[name = "StologyCodeLanguageButton"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CodeLanguageState]
+    struct CodeLanguageButton;
+    impl CodeLanguageButton {
+        #[unsafe(method(changeLanguage:))]
+        fn change_language(&self, _sender: Option<&AnyObject>) { unsafe {
+            let _keep_alive = Retained::retain(self as *const Self as *mut Self).unwrap();
+            let state = self.ivars();
+            let Some(text) = state.text.load() else { return; };
+            let marked: bool = msg_send![&*text, hasMarkedText];
+            if !text.isEditable() || marked { return; }
+            let source = text.string().to_string();
+            if fingerprint(&source) != state.fingerprint.get() { return; }
+            let index = self.indexOfSelectedItem() as usize;
+            let language = CODE_LANGUAGES.get(index).map(|(id, _)| *id).unwrap_or(&state.language);
+            let replacement = format!("{}{}\n", state.fence.borrow(), language);
+            let selection: NSRange = msg_send![&*text, selectedRange];
+            let range = state.range.get();
+            let delta = replacement.encode_utf16().count() as isize - range.length as isize;
+            own_insert(&text, &replacement, range);
+            if selection.location >= range.location + range.length {
+                text.setSelectedRange(NSRange::new(selection.location.saturating_add_signed(delta), selection.length));
+            }
+            if let Some(window) = text.window() { window.makeFirstResponder(Some(&text)); }
+        }}
+    }
+);
+
+include!("note_insert_menu.rs");
+
+#[derive(Default)]
+struct EditorState {
+    create_diagram: std::cell::Cell<Option<fn()>>,
+    selected_image: std::cell::Cell<Option<usize>>,
+    pasting: std::cell::Cell<bool>,
+    empty_text_selection: std::cell::Cell<Option<u64>>,
+    base_directory: RefCell<Option<PathBuf>>,
+    code_panels: RefCell<Vec<NSRect>>,
+    line_numbers: RefCell<Vec<(String, NSPoint)>>,
+    list_labels: RefCell<Vec<(String, NSPoint, f64)>>,
+    quote_bars: RefCell<Vec<NSRect>>,
+    image_drop_line: std::cell::Cell<Option<f64>>,
+    rule_bars: RefCell<Vec<NSRect>>,
+    sides: RefCell<Vec<SideText>>,
+    /// Blocks and outlines for the current layout, measured on first use.
+    block_cache: RefCell<Option<(u64, Vec<note_blocks::Block>, Vec<Option<BlockBox>>)>>,
+    /// Source fingerprint and byte ranges of the selected blocks.
+    selected_blocks: RefCell<(u64, Vec<Range<usize>>)>,
+    block_marks: RefCell<Vec<NSRect>>,
+    block_marquee: std::cell::Cell<Option<NSRect>>,
+    marquee: RefCell<Option<BlockMarquee>>,
+    block_drop: std::cell::Cell<Option<NSRect>>,
+    /// What the last finished styling pass saw.
+    rendered: std::cell::Cell<Option<RenderKey>>,
+    /// When text was last inserted, to start a new undo step after a pause.
+    typed_at: std::cell::Cell<Option<std::time::Instant>>,
+    /// The hidden syntax the last styling pass found, with the fingerprint
+    /// and length of the text it belongs to.
+    structure: RefCell<Option<(u64, usize, std::rc::Rc<hidden_atoms::Structure>)>>,
+    /// What is moving the caret right now: a key command or the pointer.
+    motion: std::cell::Cell<Option<hidden_atoms::Motion>>,
+    /// A composition is being started or continued by the input method.
+    composing: std::cell::Cell<bool>,
+    /// The pass is looking again because a gate asked it to.
+    refreshing: std::cell::Cell<bool>,
+    /// The attachment that ends the note and the room below it, when the
+    /// last pass took the height of the empty caret line out of that room.
+    end_room: std::cell::Cell<Option<(NSRange, f64)>>,
+    /// A format asked for with only a caret, for the text typed next.
+    pending_format: RefCell<Option<PendingFormat>>,
+    /// The note is shown as its Markdown source: nothing hidden, nothing
+    /// drawn over it, and the writing commands stand aside.
+    raw: std::cell::Cell<bool>,
+    /// The inline links the last pass found, with the fingerprint and the
+    /// length of the text they belong to.
+    links: RefCell<(u64, usize, Vec<LinkSource>)>,
+}
+/// Everything a polling caller can change between two styling passes.
+#[derive(Clone, Copy, PartialEq)]
+struct RenderKey {
+    text: u64,
+    length: usize,
+    selection: (usize, usize),
+    focused: bool,
+    editable: bool,
+    windowed: bool,
+    width: f64,
+    raw: bool,
+}
+define_class!(
+    #[unsafe(super(NSTextView, NSText, NSView, NSResponder))]
+    #[name = "StologyMarkdownEditor"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = EditorState]
+    struct MarkdownEditor;
+    // Each entry point runs under `guarded`: AppKit calls these straight from
+    // its event loop, and a panic that unwound into it would end the app.
+    impl MarkdownEditor {
+        #[unsafe(method(setString:))]
+        fn set_document_text(&self, value: &NSString) { guarded((), || unsafe {
+            self.ivars().selected_image.set(None);
+            let _: () = msg_send![super(self), setString:value];
+        })}
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, value: &AnyObject, range: NSRange) {
+            guarded((), || unsafe { self.on_insert_text(value, range) })
+        }
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_image_safe_marked_text(&self, value: &AnyObject, selected: NSRange, range: NSRange) {
+            guarded((), || unsafe { self.on_marked_text(value, selected, range) })
+        }
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            guarded(false, || unsafe { self.on_key_equivalent(event) })
+        }
+        #[unsafe(method(expandSelection:))]
+        fn expand_selection(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe {
+            expand_selection(self);
+        })}
+        #[unsafe(method(validateUserInterfaceItem:))]
+        fn validate_image_paste(&self, item: &AnyObject) -> bool {
+            guarded(false, || unsafe { self.on_validate(item) })
+        }
+        #[unsafe(method(paste:))]
+        fn paste(&self, sender: Option<&AnyObject>) {
+            self.ivars().pasting.set(true);
+            guarded((), || unsafe {
+                if !image_edit::paste(self) { let _: () = msg_send![super(self), paste:sender]; }
+            });
+            self.ivars().pasting.set(false);
+        }
+        #[unsafe(method(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> *mut NSMenu { guarded(std::ptr::null_mut(), || unsafe {
+            self.note_insert_menu().map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        })}
+        #[unsafe(method(rightMouseDown:))]
+        fn note_right_mouse_down(&self, event: &NSEvent) { guarded((), || unsafe {
+            // NSTextView can select the word under a secondary click. Keep the writing caret.
+            if let Some(menu) = self.note_insert_menu() {
+                NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
+            }
+        })}
+        #[unsafe(method(insertNoteCode:))]
+        fn insert_note_code(&self, _: Option<&AnyObject>) { guarded((), || unsafe {
+            let selection: NSRange = msg_send![self, selectedRange];
+            insert_note_block(self, selection, "```text\n\n```\n", "```text\n".len());
+        })}
+        #[unsafe(method(insertNoteTable:))]
+        fn insert_note_table(&self, _: Option<&AnyObject>) { guarded((), || unsafe {
+            let selection: NSRange = msg_send![self, selectedRange];
+            insert_note_block(self, selection, EMPTY_NOTE_TABLE, EMPTY_NOTE_TABLE.len());
+        })}
+        #[unsafe(method(createNoteDiagram:))]
+        fn create_note_diagram(&self, _: Option<&AnyObject>) {
+            if let Some(create) = self.ivars().create_diagram.get() { create(); }
+        }
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, sender: Option<&AnyObject>) {
+            guarded((), || unsafe {
+                if self.raw() { let _: () = msg_send![super(self), selectAll:sender]; } else { self.on_select_all(sender) }
+            })
+        }
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            guarded((), || unsafe {
+                if self.raw() { let _: () = msg_send![super(self), keyDown:event]; } else { self.on_key_down(event) }
+            })
+        }
+        #[unsafe(method(accessibilityChildren))]
+        fn accessibility_children(&self) -> *mut objc2_foundation::NSArray<NSView> {
+            // The link box stays among the views while it is put away; it is not read out then.
+            let read_out: Vec<Retained<NSView>> = self.subviews().into_iter().filter(|view| !put_away_box(view)).collect();
+            Retained::autorelease_return(objc2_foundation::NSArray::from_retained_slice(&read_out))
+        }
+        // Where the caret stops is decided in `on_select`, for every key
+        // alike. Only this is left to the arrows: collapsing a selection
+        // puts the caret outside the marks at that end.
+        #[unsafe(method(moveLeft:))]
+        fn move_left(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            let before: NSRange = msg_send![self, selectedRange];
+            {
+                let _moving = Moving::begin(&self.ivars().motion, hidden_atoms::Motion::Char);
+                let _: () = msg_send![super(self), moveLeft:sender];
+            }
+            if !self.raw() { settle_inline_selection(self, before, true); }
+        })}
+        #[unsafe(method(moveRight:))]
+        fn move_right(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            let before: NSRange = msg_send![self, selectedRange];
+            {
+                let _moving = Moving::begin(&self.ivars().motion, hidden_atoms::Motion::Char);
+                let _: () = msg_send![super(self), moveRight:sender];
+            }
+            if !self.raw() { settle_inline_selection(self, before, false); }
+        })}
+        #[unsafe(method(setSelectedRanges:affinity:stillSelecting:))]
+        fn set_selected_ranges(&self, ranges: &objc2_foundation::NSArray<objc2_foundation::NSValue>, affinity: NSSelectionAffinity, selecting: bool) {
+            guarded((), || unsafe {
+                self.on_select(ranges, affinity, selecting);
+                // What is typed next looks like the place the caret came to,
+                // from this moment and not from the next styling pass on.
+                let marked: bool = msg_send![self, hasMarkedText];
+                if marked {
+                    return;
+                }
+                if self.raw() {
+                    follow_raw_typing_attributes(self);
+                } else {
+                    self.keep_pending_format();
+                    follow_typing_attributes(self);
+                    self.follow_link();
+                }
+            })
+        }
+        #[unsafe(method(shouldChangeTextInRanges:replacementStrings:))]
+        fn should_change_text(&self, ranges: Option<&objc2_foundation::NSArray<objc2_foundation::NSValue>>, texts: Option<&objc2_foundation::NSArray<NSString>>) -> bool {
+            guarded(false, || unsafe { self.on_change(ranges, texts) })
+        }
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command(&self, command: objc2::runtime::Sel) { guarded((), || unsafe {
+            let _moving = motion_of(command).map(|by| Moving::begin(&self.ivars().motion, by));
+            let _: () = msg_send![super(self), doCommandBySelector:command];
+        })}
+        #[unsafe(method(moveToEndOfDocument:))]
+        fn move_document_end(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            let attachment = !self.raw() && self.ends_with_rendered_attachment();
+            let _: () = msg_send![super(self), moveToEndOfDocument:sender];
+            if attachment {
+                self.open_writing_line_after_attachment();
+            }
+        })}
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guarded((), || unsafe {
+                if self.raw() { let _: () = msg_send![super(self), mouseDown:event]; } else { self.on_mouse_down(event) }
+            })
+        }
+        // Picture files dragged in from outside the app.
+        #[unsafe(method(acceptableDragTypes))]
+        fn drag_types(&self) -> *mut objc2_foundation::NSArray<NSString> { guarded(std::ptr::null_mut(), || unsafe {
+            let known: Retained<objc2_foundation::NSArray<NSString>> = msg_send![super(self), acceptableDragTypes];
+            let mut types = known.to_vec();
+            types.push(NSString::from_str("public.file-url"));
+            Retained::autorelease_return(objc2_foundation::NSArray::from_retained_slice(&types))
+        })}
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &AnyObject) -> NSDragOperation { guarded(NSDragOperation::None, || unsafe {
+            match self.dragged_files(sender) {
+                Some(pictures) => if pictures { NSDragOperation::Copy } else { NSDragOperation::None },
+                None => msg_send![super(self), draggingEntered:sender],
+            }
+        })}
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &AnyObject) -> NSDragOperation { guarded(NSDragOperation::None, || unsafe {
+            match self.dragged_files(sender) {
+                Some(pictures) => if pictures { NSDragOperation::Copy } else { NSDragOperation::None },
+                None => msg_send![super(self), draggingUpdated:sender],
+            }
+        })}
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag(&self, sender: &AnyObject) -> bool { guarded(false, || unsafe {
+            match self.dragged_files(sender) {
+                Some(true) => {
+                    let board: Retained<NSPasteboard> = msg_send![sender, draggingPasteboard];
+                    let point: NSPoint = msg_send![sender, draggingLocation];
+                    let index: usize = msg_send![self, characterIndexForInsertionAtPoint: self.convertPoint_fromView(point, None)];
+                    image_edit::drop_pictures(self, &board, index)
+                }
+                Some(false) => false,
+                None => msg_send![super(self), performDragOperation:sender],
+            }
+        })}
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) { guarded((), || unsafe {
+            if !self.continue_block_marquee(event) { let _: () = msg_send![super(self), mouseDragged:event]; }
+        })}
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) { guarded((), || unsafe {
+            match self.finish_block_marquee() {
+                // The pointer never moved: replay the press as an ordinary
+                // click, with this release for the text view's own tracking.
+                Some(Some(down)) => {
+                    if let Some(window) = self.window() { window.postEvent_atStart(event, true); }
+                    self.click(&down);
+                }
+                Some(None) => {}
+                None => { let _: () = msg_send![super(self), mouseUp:event]; }
+            }
+        })}
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) { guarded((), || unsafe {
+            let _: () = msg_send![super(self), mouseMoved:event];
+            if !self.raw() { self.hover_block(Some(self.convertPoint_fromView(event.locationInWindow(), None))); }
+        })}
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) { guarded((), || unsafe {
+            let _: () = msg_send![super(self), mouseExited:event];
+            self.hover_block(None);
+        })}
+        #[unsafe(method(copy:))]
+        fn copy_blocks(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if !self.copy_selected_blocks() { let _: () = msg_send![super(self), copy:sender]; }
+        })}
+        #[unsafe(method(cut:))]
+        fn cut_blocks(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.copy_selected_blocks() { self.delete_selected_blocks(); } else { let _: () = msg_send![super(self), cut:sender]; }
+        })}
+        #[unsafe(method(deleteSelectedBlocks:))]
+        fn delete_blocks(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe { self.delete_selected_blocks(); }) }
+        #[unsafe(method(drawViewBackgroundInRect:))]
+        fn draw_background(&self, rect: NSRect) { guarded((), || unsafe {
+            let _: () = msg_send![super(self), drawViewBackgroundInRect:rect];
+            self.draw_block_marks();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.957, 0.961, 0.980, 1.0).setFill();
+            for frame in self.ivars().code_panels.borrow().iter() {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(*frame, 10.0, 10.0).fill();
+            }
+            if let Some(y) = self.ivars().image_drop_line.get() {
+                NSColor::controlAccentColor().setFill();
+                NSBezierPath::bezierPathWithRect(NSRect::new(NSPoint::new(EDITOR_INSET, y), NSSize::new(self.bounds().size.width - 2. * EDITOR_INSET, 2.))).fill();
+            }
+            // Rules, code line numbers, list labels and quote bars are drawn by
+            // MarkOverlay so the selection highlight, painted above this
+            // background, cannot hide them.
+        })}
+        #[unsafe(method(didChangeText))]
+        fn did_change_text(&self) { guarded((), || unsafe {
+            self.ivars().selected_image.set(None);
+            // Writing puts the handle away until the pointer moves again.
+            if let Some(handle) = self.subviews().into_iter().find_map(|v| v.downcast::<BlockHandle>().ok()) { handle.setHidden(true); }
+            let _: () = msg_send![super(self), didChangeText];
+            let base = self.ivars().base_directory.borrow().clone();
+            style_with_base(self, base.as_deref());
+            if !self.raw() { self.settle_caret(); }
+        })}
+        // Undo and redo replace text without didChangeText, so overlays drawn
+        // from the last styling pass (rules, panels) would otherwise stay stale.
+        #[unsafe(method(stologyUndoChanged:))]
+        fn undo_changed(&self, notification: &objc2_foundation::NSNotification) {
+            guarded((), || unsafe { self.on_undo_changed(notification) })
+        }
+        #[unsafe(method(stologySettleRule:))]
+        fn settle_rule(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() { return; }
+            if settle_rule_selection(self) {
+                let base = self.ivars().base_directory.borrow().clone();
+                style_with_base(self, base.as_deref());
+            }
+            self.settle_caret();
+        })}
+        #[unsafe(method(deleteForward:))]
+        fn delete_forward(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() { let _: () = msg_send![super(self), deleteForward:sender]; return; }
+            if image_edit::delete_selected_image(self) { return; }
+            let selection:NSRange=msg_send![self,selectedRange];
+            if selection==NSRange::new(0,0) && self.ivars().empty_text_selection.get()==Some(fingerprint(&self.string().to_string())) {return;}
+            let _: ()=msg_send![super(self),deleteForward:sender];
+        })}
+        #[unsafe(method(deleteBackward:))]
+        fn delete_backward(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() { let _: () = msg_send![super(self), deleteBackward:sender]; return; }
+            if image_edit::delete_selected_image(self) { return; }
+            if !input_command(self, markdown_input::Command::Backspace) && !self.delete_drawn_above() && !heading_backspace(self) && !inline_backspace(self,inline_syntax) {
+                let _: () = msg_send![super(self), deleteBackward:sender];
+            }
+        })}
+        #[unsafe(method(insertNewline:))]
+        fn insert_newline(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            // Each paragraph is its own undo step.
+            let marked: bool = msg_send![self, hasMarkedText];
+            if !marked { self.breakUndoCoalescing(); }
+            if self.raw() || !(empty_heading_enter(self) || input_command(self, markdown_input::Command::Enter)) {
+                let _: () = msg_send![super(self), insertNewline:sender];
+            }
+        })}
+        #[unsafe(method(insertLineBreak:))]
+        fn insert_line_break(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() || !input_command(self, markdown_input::Command::ShiftEnter) {
+                let _: () = msg_send![super(self), insertLineBreak:sender];
+            }
+        })}
+        #[unsafe(method(insertTab:))]
+        fn insert_tab(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() || !input_command(self, markdown_input::Command::Tab) {
+                let _: () = msg_send![super(self), insertTab:sender];
+            }
+        })}
+        #[unsafe(method(insertBacktab:))]
+        fn insert_backtab(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if self.raw() || !input_command(self, markdown_input::Command::BackTab) {
+                let _: () = msg_send![super(self), insertBacktab:sender];
+            }
+        })}
+    }
+);
+
+impl MarkdownEditor {
+    /// The note is shown as its Markdown source.
+    fn raw(&self) -> bool {
+        self.ivars().raw.get()
+    }
+
+    /// A drag of files from outside the app: `Some(true)` when they are
+    /// pictures a note that can be written in takes, `Some(false)` for other
+    /// files, which a note does not take, and `None` for a drag of text.
+    unsafe fn dragged_files(&self, sender: &AnyObject) -> Option<bool> {
+        let board: Retained<NSPasteboard> = msg_send![sender, draggingPasteboard];
+        let files = objc2_foundation::NSArray::from_retained_slice(&[NSString::from_str("public.file-url")]);
+        board.availableTypeFromArray(&files)?;
+        Some(self.isEditable() && !image_edit::picture_paths(&board).is_empty())
+    }
+
+    unsafe fn click(&self, event: &NSEvent) {
+        if self.place_block_caret(event) { return; }
+        let _moving = Moving::begin(&self.ivars().motion, hidden_atoms::Motion::Point);
+        let _: () = msg_send![super(self), mouseDown:event];
+    }
+
+    /// Undo follows the writing. A pause, the end of a sentence and Enter
+    /// each start a new step, so one ⌘Z takes back the last thought and not
+    /// everything written since the caret last moved. A composition is never
+    /// split: its steps and its commit are one edit.
+    unsafe fn typing_resumes(&self, composing: bool) {
+        let now = std::time::Instant::now();
+        let paused = self.ivars().typed_at.replace(Some(now)).is_some_and(|at| now.duration_since(at) > UNDO_PAUSE);
+        if paused && !composing {
+            self.breakUndoCoalescing();
+        }
+    }
+
+    unsafe fn on_insert_text(&self, value: &AnyObject, range: NSRange) {
+        self.ivars().empty_text_selection.set(None);
+        // A command of the editor writes complete Markdown: nothing typed.
+        if OwnEdit::active() {
+            let _: () = msg_send![super(self), insertText:value, replacementRange:range];
+            return;
+        }
+        let is_string: bool = msg_send![value, isKindOfClass:NSString::class()];
+        let marked: bool = msg_send![self, hasMarkedText];
+        self.typing_resumes(marked);
+        // The source is written as it is typed.
+        if self.raw() {
+            let _: () = msg_send![super(self), insertText:value, replacementRange:range];
+            return;
+        }
+        if is_string && self.isEditable() {
+            if let Some(formats) = self.take_pending_format() {
+                let typed = (*(value as *const AnyObject as *const NSString)).to_string();
+                if self.insert_formatted(&typed, range, marked, &formats) {
+                    return;
+                }
+            }
+        }
+        if is_string && !marked && self.isEditable() {
+            let value_string = &*(value as *const AnyObject as *const NSString);
+            if let Some((replacement,caret))=image_edit::replacing_selected_text(self,&value_string.to_string(),range) {
+                self.breakUndoCoalescing();
+                let _own = OwnEdit::begin();
+                let _: ()=msg_send![super(self),insertText:&*NSString::from_str(&replacement),replacementRange:NSRange::new(0,self.string().length())];
+                self.setSelectedRange(NSRange::new(caret,0));
+                self.breakUndoCoalescing();
+                return;
+            }
+            let selection: NSRange = msg_send![self, selectedRange];
+            let effective = if range.location > self.string().length() { selection } else { range };
+            if effective.length == 0 && !value_string.to_string().starts_with(['\n','\r','|']) {
+                let source = self.string().to_string();
+                let at = byte_for_utf16(&source,effective.location);
+                if after_grid_line(&source, at) {
+                    let replacement = format!("\n{}", value_string);
+                    let _own = OwnEdit::begin();
+                    let _: () = msg_send![super(self), insertText:&*NSString::from_str(&replacement), replacementRange:effective];
+                    return;
+                }
+            }
+            if effective.length == 0 && !self.ivars().pasting.get() {
+                let source = self.string().to_string();
+                let caret = byte_for_utf16(&source, effective.location);
+                if let Some(edit) = markdown_input::typed_fence(&source, caret, &value_string.to_string()) {
+                    self.breakUndoCoalescing();
+                    let _own = OwnEdit::begin();
+                    let _: () = msg_send![super(self), insertText:&*NSString::from_str(&edit.replacement), replacementRange:utf16_range(&source, edit.range)];
+                    let written = self.string().to_string();
+                    self.setSelectedRange(NSRange::new(written[..edit.caret.min(written.len())].encode_utf16().count(), 0));
+                    self.breakUndoCoalescing();
+                    return;
+                }
+                if let Some(replacement) = smart_edit::typed_rule(&source, caret, &value_string.to_string()) {
+                    self.breakUndoCoalescing();
+                    let _own = OwnEdit::begin();
+                    let _: () = msg_send![super(self), insertText:&*NSString::from_str(replacement), replacementRange:effective];
+                    self.breakUndoCoalescing();
+                    return;
+                }
+                if let Some((replace, replacement)) = smart_edit::typed_arrow(&source, caret, &value_string.to_string()) {
+                    self.breakUndoCoalescing();
+                    let _own = OwnEdit::begin();
+                    let _: () = msg_send![super(self), insertText:&*NSString::from_str(replacement), replacementRange:utf16_range(&source, replace)];
+                    self.breakUndoCoalescing();
+                    return;
+                }
+            }
+            if value_string.to_string() == " " && effective.length == 0 {
+                let source = self.string().to_string();
+                let caret = byte_for_utf16(&source, effective.location);
+                if !self.ivars().pasting.get() {
+                    if let Some((range, replacement)) = smart_edit::arrow(&source, caret) {
+                        self.breakUndoCoalescing();
+                        let _own = OwnEdit::begin();
+                        let _: () = msg_send![super(self), insertText:&*NSString::from_str(replacement), replacementRange:utf16_range(&source, range)];
+                        self.breakUndoCoalescing();
+                        return;
+                    }
+                }
+                // `"` and a space start a quote. A lone `|` does not: it is
+                // how a table row begins.
+                let start = source[..caret].rfind('\n').map_or(0, |n| n+1);
+                if &source[start..caret] == "\""
+                    && !spans(&source).iter().any(|s| matches!(s.treatment, Treatment::CodeBlock | Treatment::Table) && s.bytes.start <= start && start < s.bytes.end) {
+                    let _own = OwnEdit::begin();
+                    let _: () = msg_send![super(self), insertText:&*NSString::from_str("> "), replacementRange:utf16_range(&source, start..caret)];
+                    return;
+                }
+                if source[..caret].ends_with(['.', '!', '?', '。', '…']) {
+                    let _: () = msg_send![super(self), insertText:value, replacementRange:range];
+                    self.breakUndoCoalescing();
+                    return;
+                }
+            }
+        }
+        let _: () = msg_send![super(self), insertText:value, replacementRange:range];
+    }
+
+    /// The formats waiting for text typed at this caret, if the caret and
+    /// the note are still as they were when the formats were asked for. A
+    /// syllable being composed there does not count as a change.
+    unsafe fn pending_formats(&self) -> Option<Vec<Treatment>> {
+        let pending = self.ivars().pending_format.borrow();
+        let pending = pending.as_ref()?;
+        let composing: bool = msg_send![self, hasMarkedText];
+        let (at, length) = if composing {
+            let marked: NSRange = msg_send![self, markedRange];
+            (marked.location, self.string().length().saturating_sub(marked.length))
+        } else {
+            let selection: NSRange = msg_send![self, selectedRange];
+            if selection.length != 0 {
+                return None;
+            }
+            (selection.location, self.string().length())
+        };
+        (pending.at == at && pending.length == length).then(|| pending.formats.clone())
+    }
+    unsafe fn take_pending_format(&self) -> Option<Vec<Treatment>> {
+        let formats = self.pending_formats();
+        self.ivars().pending_format.replace(None);
+        formats
+    }
+    /// The caret went elsewhere: the formats do not follow it.
+    unsafe fn keep_pending_format(&self) {
+        if self.pending_formats().is_none() {
+            self.ivars().pending_format.replace(None);
+        }
+    }
+
+    /// Text typed or committed by an input method where formats wait is
+    /// written between their marks, and the caret stays inside them: what
+    /// is typed after it goes on in the same formats.
+    unsafe fn insert_formatted(&self, typed: &str, range: NSRange, composing: bool, formats: &[Treatment]) -> bool {
+        if typed.is_empty() || typed.contains(['\n', '\r']) {
+            return false;
+        }
+        let marks: Vec<(&str, &str)> = formats.iter().filter_map(format_marks).map(|marks| marks[0]).collect();
+        let open: String = marks.iter().map(|(open, _)| *open).collect();
+        let close: String = marks.iter().rev().map(|(_, close)| *close).collect();
+        let start = if composing {
+            let marked: NSRange = msg_send![self, markedRange];
+            marked.location
+        } else if range.location > self.string().length() {
+            let selection: NSRange = msg_send![self, selectedRange];
+            selection.location
+        } else {
+            range.location
+        };
+        let _own = OwnEdit::begin();
+        self.breakUndoCoalescing();
+        let _: () = msg_send![super(self), insertText:&*NSString::from_str(&format!("{open}{typed}{close}")), replacementRange:range];
+        self.setSelectedRange(NSRange::new(start + open.encode_utf16().count() + typed.encode_utf16().count(), 0));
+        true
+    }
+
+    unsafe fn on_marked_text(&self, value: &AnyObject, selected: NSRange, range: NSRange) {
+        let composing: bool = msg_send![self, hasMarkedText];
+        self.typing_resumes(composing);
+        if self.raw() {
+            if !composing {
+                self.restore_end_blank();
+            }
+            let _: () = msg_send![super(self), setMarkedText:value, selectedRange:selected, replacementRange:range];
+            return;
+        }
+        // The text of a composition is not the writer's yet. The gate looks
+        // at where it starts and lets every step of it through.
+        let compose = |range: NSRange| {
+            if !composing {
+                self.restore_end_room();
+                self.restore_end_blank();
+            }
+            let outer = self.ivars().composing.replace(true);
+            let _: () = msg_send![super(self), setMarkedText:value, selectedRange:selected, replacementRange:range];
+            self.ivars().composing.set(outer);
+        };
+        let at_caret = NSRange::new(usize::MAX, 0);
+        if self.isEditable() && !composing {
+            let selection: NSRange = msg_send![self, selectedRange];
+            let effective = if range.location > self.string().length() { selection } else { range };
+            let source = self.string().to_string();
+            if effective.length == 0 && after_grid_line(&source, byte_for_utf16(&source, effective.location)) {
+                self.insert_block_text(&NSString::from_str("\n"), effective);
+                return compose(at_caret);
+            }
+            if let Some((replacement, caret)) = image_edit::replacing_selected_text(self, "", range) {
+                self.breakUndoCoalescing();
+                {
+                    let _own = OwnEdit::begin();
+                    self.insert_block_text(&NSString::from_str(&replacement), NSRange::new(0, self.string().length()));
+                    self.setSelectedRange(NSRange::new(caret, 0));
+                }
+                return compose(at_caret);
+            }
+            if self.settle_composition(effective) {
+                return compose(at_caret);
+            }
+        }
+        compose(range);
+    }
+
+    /// The room below an attachment that ends the note is shortened by the
+    /// height of the empty caret line (see `render_markdown`). Text an input
+    /// method composes there is a line of its own, below the full room.
+    unsafe fn restore_end_room(&self) {
+        let Some((anchor, spacing)) = self.ivars().end_room.take() else { return };
+        let Some(storage) = self.textStorage() else { return };
+        let selection: NSRange = msg_send![self, selectedRange];
+        if selection.location != storage.length() || anchor.location + anchor.length > storage.length() {
+            return;
+        }
+        let _pause = UndoPause::new(self);
+        style_anchor(&storage, anchor, spacing);
+    }
+
+    /// The blank line that ends the note stands lower for a caret on the
+    /// empty line below it (see `settle_end_blank` and `settle_lone_blank`).
+    /// Text an input method composes on that last line is a paragraph of
+    /// its own: the blank line takes its row again first, and the text
+    /// stands a row below it, where the caret was.
+    unsafe fn restore_end_blank(&self) {
+        let Some(storage) = self.textStorage() else { return };
+        let string = self.string();
+        let of_text = if self.raw() { raw_paragraph() } else { body_paragraph() };
+        settle_lone_blank(self, &string, &of_text, false);
+        let _pause = UndoPause::new(self);
+        settle_end_blank(&storage, &string, &of_text, false);
+    }
+
+    unsafe fn on_key_equivalent(&self, event: &NSEvent) -> bool {
+        let flags = event.modifierFlags();
+        if event.keyCode() == 2 && flags.contains(NSEventModifierFlags::Command | NSEventModifierFlags::Shift)
+            && !flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
+            && self.ivars().create_diagram.get().is_some() {
+            if let Some(create) = self.ivars().create_diagram.get() { create(); }
+            return true;
+        }
+        // A key equivalent is offered to every view in the window. Shortcuts
+        // that edit the note act only while the note has the keyboard, so ⌘B
+        // in the question box or a table cell cannot change the body.
+        if editor_focused(self) && !self.raw() && (table_shortcut(self, event) || selection_shortcut(self, event) || formatting_shortcut(self, event)) {
+            return true;
+        }
+        msg_send![super(self), performKeyEquivalent:event]
+    }
+
+    unsafe fn on_validate(&self, item: &AnyObject) -> bool {
+        let action: Option<objc2::runtime::Sel>=msg_send![item,action];
+        if action==Some(sel!(expandSelection:)) {
+            let marked: bool = msg_send![self, hasMarkedText];
+            self.isSelectable() && !marked
+        } else if action==Some(sel!(paste:)) && image_edit::has_clipboard_image() {
+            self.isEditable()
+        } else if (action==Some(sel!(copy:)) || action==Some(sel!(cut:))) && !self.ivars().selected_blocks.borrow().1.is_empty() {
+            true
+        } else { msg_send![super(self),validateUserInterfaceItem:item] }
+    }
+
+    unsafe fn on_select_all(&self, sender: Option<&AnyObject>) {
+        self.ivars().empty_text_selection.set(None);
+        let marked: bool = msg_send![self, hasMarkedText];
+        let selection: NSRange = msg_send![self, selectedRange];
+        if !marked && self.selectedRanges().count() == 1 {
+            if let Some(body) = code_selection(&self.string().to_string(), selection) {
+                self.setSelectedRange(body);
+                return;
+            }
+        }
+        if !marked && image_edit::select_text(self) {
+            let selected: NSRange=msg_send![self,selectedRange];
+            if selected.length==0 {self.ivars().empty_text_selection.set(Some(fingerprint(&self.string().to_string())));}
+            return;
+        }
+        let _: () = msg_send![super(self), selectAll:sender];
+    }
+
+    unsafe fn on_key_down(&self, event: &NSEvent) {
+        if !self.ivars().selected_blocks.borrow().1.is_empty() {
+            let flags = event.modifierFlags();
+            let plain = !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control);
+            if plain && matches!(event.keyCode(), 51 | 117) { self.delete_selected_blocks(); return; }
+            // Escape only lets go of the blocks; any other key goes back to writing.
+            if !flags.contains(NSEventModifierFlags::Command) && self.clear_block_selection() && event.keyCode() == 53 { return; }
+        }
+        if matches!(event.keyCode(), 51 | 117)
+            && !event.modifierFlags().intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control)
+            && image_edit::delete_selected_image(self) { return; }
+        image_edit::select_image(self, None);
+        if table_shortcut(self, event) || selection_shortcut(self, event) || formatting_shortcut(self, event) { return; }
+        if matches!(event.keyCode(), 36 | 76)
+            && event.modifierFlags().contains(NSEventModifierFlags::Shift)
+            && input_command(self, markdown_input::Command::ShiftEnter) { return; }
+        let _: () = msg_send![super(self), keyDown:event];
+    }
+
+    unsafe fn on_mouse_down(&self, event: &NSEvent) {
+        // A click in the note first ends a table cell edit, so the click lands
+        // in the text as it is once that cell has been written back.
+        if table_cell_is_editing(self) {
+            if let Some(window) = self.window() { window.makeFirstResponder(Some(self)); }
+        }
+        if table_cells_need_layout(self) {
+            let base = self.ivars().base_directory.borrow().clone();
+            style_with_base(self, base.as_deref());
+        }
+        image_edit::select_image(self, None);
+        self.ivars().empty_text_selection.set(None);
+        if self.begin_block_marquee(event) {
+            // A Shift drag keeps the selection; it is redrawn as the drag grows.
+            if !event.modifierFlags().contains(NSEventModifierFlags::Shift) { self.clear_block_selection(); }
+            return;
+        }
+        self.clear_block_selection();
+        self.click(event);
+    }
+
+    unsafe fn on_undo_changed(&self, notification: &objc2_foundation::NSNotification) {
+        let manager: Option<Retained<AnyObject>> = msg_send![self, undoManager];
+        let same = match (notification.object(), manager) {
+            (Some(sender), Some(manager)) => Retained::as_ptr(&sender) == Retained::as_ptr(&manager),
+            _ => false,
+        };
+        let marked: bool = msg_send![self, hasMarkedText];
+        if !same || marked { return; }
+        if !self.raw() {
+            settle_rule_selection(self);
+            // AppKit may select the restored text only after this notification.
+            let _: () = msg_send![self, performSelector:sel!(stologySettleRule:), withObject:std::ptr::null::<AnyObject>(), afterDelay:0.0f64];
+        }
+        let base = self.ivars().base_directory.borrow().clone();
+        style_with_base(self, base.as_deref());
+    }
+
+    /// The hidden structure of the note, when the last styling pass saw this
+    /// very text. While an edit is under way there is none, and the gates
+    /// stand aside until the pass has looked again.
+    unsafe fn structure(&self, source: &str) -> Option<std::rc::Rc<hidden_atoms::Structure>> {
+        let cached = self.ivars().structure.borrow();
+        let (mark, length, structure) = cached.as_ref()?;
+        (*length == source.len() && *mark == fingerprint(source) && !structure.is_empty()).then(|| structure.clone())
+    }
+
+    /// The same for what the writer does. A key or a click can come before
+    /// the pass has looked at the last change, right after a command of the
+    /// editor. The pass then looks first: the gates never stand aside for a
+    /// writer's key.
+    unsafe fn structure_now(&self, source: &str) -> Option<std::rc::Rc<hidden_atoms::Structure>> {
+        if let Some(structure) = self.structure(source) {
+            return Some(structure);
+        }
+        let seen = self.ivars().structure.borrow().as_ref()
+            .is_some_and(|(mark, length, _)| *length == source.len() && *mark == fingerprint(source));
+        if seen || self.ivars().refreshing.replace(true) {
+            return None;
+        }
+        struct Done<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _done = Done(&self.ivars().refreshing);
+        let base = self.ivars().base_directory.borrow().clone();
+        style_with_base(self, base.as_deref());
+        self.structure(source)
+    }
+
+    /// The gate every change of selection passes: a caret or a selection end
+    /// never comes to rest inside hidden syntax, whatever asked for the move.
+    unsafe fn on_select(&self, ranges: &objc2_foundation::NSArray<objc2_foundation::NSValue>, affinity: NSSelectionAffinity, selecting: bool) {
+        use objc2_foundation::{NSArray, NSValue};
+        let pass = |ranges: &NSArray<NSValue>| {
+            let _: () = msg_send![super(self), setSelectedRanges:ranges, affinity:affinity, stillSelecting:selecting];
+        };
+        let marked: bool = msg_send![self, hasMarkedText];
+        if marked || !self.isEditable() {
+            return pass(ranges);
+        }
+        let source = self.string().to_string();
+        // Only a key or the pointer makes the pass look again: what a
+        // command of the editor or a program selects waits for the next pass.
+        let acting = !OwnEdit::active() && self.ivars().motion.get().is_some();
+        let structure = if acting { self.structure_now(&source) } else { self.structure(&source) };
+        let Some(structure) = structure else { return pass(ranges) };
+        let units = self.string().length();
+        let asked: Vec<NSRange> = ranges.iter().map(|value| value.rangeValue()).collect();
+        if asked.iter().any(|range| range.location.saturating_add(range.length) > units) {
+            return pass(ranges);
+        }
+        let bytes = |range: &NSRange| byte_for_utf16(&source, range.location)..byte_for_utf16(&source, range.location + range.length);
+        if OwnEdit::active() {
+            // A command put the caret where it wants it. If the last pass
+            // hid that place, the pass looks again before the gates speak.
+            if asked.iter().any(|range| !structure.rests(bytes(range).start) || !structure.rests(bytes(range).end)) {
+                self.ivars().structure.replace(None);
+                self.ivars().rendered.set(None);
+            }
+            return pass(ranges);
+        }
+        let old: NSRange = msg_send![self, selectedRange];
+        let old = bytes(&old);
+        let motion = self.ivars().motion.get().unwrap_or(hidden_atoms::Motion::Jump);
+        let step = composed_step(&source);
+        let settled: Vec<Range<usize>> = asked.iter()
+            .map(|range| structure.select(&source, old.clone(), bytes(range), motion, &step))
+            .collect();
+        let same = settled.iter().zip(&asked).all(|(settled, asked)| *settled == bytes(asked));
+        // AppKit takes its ranges in order and apart.
+        if same || settled.windows(2).any(|pair| pair[1].start < pair[0].end) {
+            return pass(ranges);
+        }
+        let values: Vec<_> = settled.into_iter().map(|range| NSValue::valueWithRange(utf16_range(&source, range))).collect();
+        pass(&NSArray::from_retained_slice(&values));
+    }
+
+    /// The gate every edit passes that the editor did not write itself: a
+    /// key, a paste, a drop or a correction never removes part of an atom.
+    /// The change the structure allows is made in place of the one asked for.
+    unsafe fn on_change(&self, ranges: Option<&objc2_foundation::NSArray<objc2_foundation::NSValue>>, texts: Option<&objc2_foundation::NSArray<NSString>>) -> bool {
+        use hidden_atoms::Guarded;
+        let pass = || -> bool { msg_send![super(self), shouldChangeTextInRanges:ranges, replacementStrings:texts] };
+        // A change of attributes carries no text.
+        let (Some(asked), Some(wanted)) = (ranges, texts) else { return pass() };
+        let marked: bool = msg_send![self, hasMarkedText];
+        if OwnEdit::active() || marked || self.ivars().composing.get() || !self.isEditable() || asked.count() != wanted.count() {
+            return pass();
+        }
+        let source = self.string().to_string();
+        let Some(structure) = self.structure_now(&source) else { return pass() };
+        let units = self.string().length();
+        let selected = self.selectedRanges();
+        let caret = (selected.count() == 1)
+            .then(|| selected.objectAtIndex(0).rangeValue())
+            .filter(|range| range.length == 0)
+            .map(|range| byte_for_utf16(&source, range.location));
+        let step = composed_step(&source);
+        let mut edits = Vec::new();
+        for (range, text) in asked.iter().zip(wanted.iter()) {
+            let range = range.rangeValue();
+            if range.location.saturating_add(range.length) > units {
+                return pass();
+            }
+            let bytes = byte_for_utf16(&source, range.location)..byte_for_utf16(&source, range.location + range.length);
+            let text = text.to_string();
+            let guarded = structure.guard(&source, bytes.clone(), &text, caret, &step);
+            edits.push((bytes, text, guarded));
+        }
+        if edits.iter().all(|(_, _, guarded)| *guarded == Guarded::Same) {
+            return pass();
+        }
+        // Last range first, so the offsets before it stay true.
+        let _own = OwnEdit::begin();
+        let mut after = None;
+        for (bytes, text, guarded) in edits.into_iter().rev() {
+            let (range, replacement, caret) = match guarded {
+                Guarded::Same => (bytes.clone(), text.clone(), bytes.start + text.len()),
+                Guarded::Edit { range, replacement, caret } => (range, replacement, caret),
+                Guarded::Refuse => continue,
+            };
+            let _: () = msg_send![super(self), insertText:&*NSString::from_str(&replacement), replacementRange:utf16_range(&source, range)];
+            after = Some(caret);
+        }
+        if let Some(caret) = after {
+            let now = self.string().to_string();
+            if now.is_char_boundary(caret) {
+                self.setSelectedRange(NSRange::new(now[..caret].encode_utf16().count(), 0));
+            }
+        }
+        false
+    }
+
+    /// A composition starts where typed text would: the selection it replaces
+    /// and the place it begins go through the same gate first. Returns whether
+    /// the gate changed anything; the composition then belongs at the caret.
+    unsafe fn settle_composition(&self, effective: NSRange) -> bool {
+        use hidden_atoms::Guarded;
+        // Stands in for the text to come.
+        const TYPED: &str = "\u{fffc}";
+        let source = self.string().to_string();
+        let Some(structure) = self.structure_now(&source) else { return false };
+        if effective.location.saturating_add(effective.length) > self.string().length() {
+            return false;
+        }
+        let bytes = byte_for_utf16(&source, effective.location)..byte_for_utf16(&source, effective.location + effective.length);
+        let step = composed_step(&source);
+        let Guarded::Edit { range, mut replacement, caret } = structure.guard(&source, bytes, TYPED, None, &step) else {
+            return false;
+        };
+        let caret = caret - TYPED.len();
+        let at = caret - range.start;
+        if replacement.get(at..at + TYPED.len()) != Some(TYPED) {
+            return false;
+        }
+        replacement.replace_range(at..at + TYPED.len(), "");
+        let _own = OwnEdit::begin();
+        self.breakUndoCoalescing();
+        if !range.is_empty() || !replacement.is_empty() {
+            let _: () = msg_send![super(self), insertText:&*NSString::from_str(&replacement), replacementRange:utf16_range(&source, range)];
+        }
+        let now = self.string().to_string();
+        self.setSelectedRange(NSRange::new(now[..caret.min(now.len())].encode_utf16().count(), 0));
+        true
+    }
+
+    /// An edit can leave the caret where the new text hides syntax: a line
+    /// break deleted above a table leaves it where the table starts. It goes
+    /// back to the nearest place a caret may stand.
+    unsafe fn settle_caret(&self) {
+        let marked: bool = msg_send![self, hasMarkedText];
+        let selection: NSRange = msg_send![self, selectedRange];
+        if marked || OwnEdit::active() || !self.isEditable() || selection.length != 0 || self.selectedRanges().count() != 1 {
+            return;
+        }
+        let source = self.string().to_string();
+        let Some(structure) = self.structure(&source) else { return };
+        let at = byte_for_utf16(&source, selection.location);
+        if structure.rests(at) {
+            return;
+        }
+        let to = structure.rest(&source, source.len().min(at + 1), at, hidden_atoms::Motion::Jump, &composed_step(&source));
+        self.setSelectedRange(NSRange::new(source[..to].encode_utf16().count(), 0));
+    }
+
+    /// Backspace on the line below a drawn image takes the image, as it
+    /// takes a table, a code block or a rule: one press, one undo.
+    unsafe fn delete_drawn_above(&self) -> bool {
+        let marked: bool = msg_send![self, hasMarkedText];
+        let selection: NSRange = msg_send![self, selectedRange];
+        if marked || !self.isEditable() || selection.length != 0 {
+            return false;
+        }
+        let source = self.string().to_string();
+        let Some(structure) = self.structure_now(&source) else { return false };
+        let Some(block) = structure.drawn_before(byte_for_utf16(&source, selection.location)) else { return false };
+        self.breakUndoCoalescing();
+        own_insert(self, "", utf16_range(&source, block));
+        self.breakUndoCoalescing();
+        true
+    }
+}
+
+/// How a key command moves the caret, for the gate in `on_select`. `None`
+/// for a command that moves nothing: it writes or deletes.
+fn motion_of(command: objc2::runtime::Sel) -> Option<hidden_atoms::Motion> {
+    use hidden_atoms::Motion;
+    let by_character = [
+        sel!(moveLeft:), sel!(moveRight:), sel!(moveForward:), sel!(moveBackward:),
+        sel!(moveLeftAndModifySelection:), sel!(moveRightAndModifySelection:),
+        sel!(moveForwardAndModifySelection:), sel!(moveBackwardAndModifySelection:),
+    ];
+    let by_line = [
+        sel!(moveUp:), sel!(moveDown:), sel!(moveUpAndModifySelection:), sel!(moveDownAndModifySelection:),
+        sel!(pageUp:), sel!(pageDown:), sel!(pageUpAndModifySelection:), sel!(pageDownAndModifySelection:),
+    ];
+    let name = command.name().to_str().unwrap_or_default();
+    if by_character.contains(&command) {
+        Some(Motion::Char)
+    } else if by_line.contains(&command) {
+        Some(Motion::Line)
+    } else {
+        ["move", "page", "select", "scroll", "center"].iter().any(|start| name.starts_with(start)).then_some(Motion::Jump)
+    }
+}
+
+/// One composed character forwards or backwards from a byte offset, counted
+/// as the arrow keys count them.
+fn composed_step(source: &str) -> impl Fn(usize, bool) -> usize + '_ {
+    move |at, forward| {
+        let native = NSString::from_str(source);
+        let units = source[..at].encode_utf16().count();
+        if forward {
+            if at >= source.len() {
+                return source.len();
+            }
+            let range = native.rangeOfComposedCharacterSequenceAtIndex(units);
+            byte_for_utf16(source, range.location + range.length)
+        } else if units == 0 {
+            0
+        } else {
+            byte_for_utf16(source, native.rangeOfComposedCharacterSequenceAtIndex(units - 1).location)
+        }
+    }
+}
+
+unsafe fn expand_selection(text: &NSTextView) {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || !text.isSelectable() || text.selectedRanges().count() != 1 { return; }
+    let source = text.string().to_string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    let word = text.selectionRangeForProposedRange_granularity(selection, NSSelectionGranularity::SelectByWord);
+    let bytes = |range: NSRange| byte_for_utf16(&source, range.location)
+        ..byte_for_utf16(&source, range.location.saturating_add(range.length));
+    if let Some(next) = smart_edit::expand(&source, bytes(selection), bytes(word)) {
+        let range = utf16_range(&source, next);
+        text.setSelectedRange(range);
+        text.scrollRangeToVisible(range);
+    }
+}
+
+unsafe fn selection_shortcut(text: &NSTextView, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if event.keyCode() != 2 || !flags.contains(NSEventModifierFlags::Command)
+        || flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift) {
+        return false;
+    }
+    // Consume the command during composition without changing marked text.
+    expand_selection(text);
+    true
+}
+
+fn heading_prefix(raw: &str) -> Option<(usize, u8)> {
+    let indent = raw.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let hashes = raw[indent..].bytes().take_while(|b| *b == b'#').count();
+    let end = indent + hashes;
+    if !(1..=6).contains(&hashes) || !matches!(raw.as_bytes().get(end), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let spaces = raw[end..]
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    Some((end + spaces, hashes as u8))
+}
+
+unsafe fn apply_source_edit(text: &NSTextView, edit: markdown_shortcuts::Edit) {
+    let _own = OwnEdit::begin();
+    let source = text.string().to_string();
+    let mut result = source.clone();
+    result.replace_range(edit.range.clone(), &edit.replacement);
+    own_insert(text, &edit.replacement, utf16_range(&source, edit.range));
+    text.setSelectedRange(utf16_range(&result, edit.selection));
+}
+
+thread_local! {
+    /// What the editor has to say on the status line, until it is taken.
+    static NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+/// A shortcut that does nothing looks broken: the status line says why.
+fn notice(reason: &str) {
+    if !reason.is_empty() {
+        NOTICE.with(|notice| notice.replace(Some(reason.to_string())));
+    }
+}
+/// What the editor has said since the last call, for the status line.
+pub fn take_notice() -> Option<String> {
+    NOTICE.with(|notice| notice.borrow_mut().take())
+}
+
+/// The marks an inline format is written with: Markdown first, then the HTML
+/// tags that stand in where Markdown marks cannot hug the text. A closing
+/// `**` behind punctuation needs a space after it, and Korean puts a particle
+/// there: `**중요(필수)**는` is no bold in Markdown.
+fn format_marks(kind: &Treatment) -> Option<[(&'static str, &'static str); 2]> {
+    Some(match kind {
+        Treatment::Bold => [("**", "**"), ("<b>", "</b>")],
+        Treatment::Italic => [("*", "*"), ("<i>", "</i>")],
+        Treatment::Strike => [("~~", "~~"), ("<s>", "</s>")],
+        Treatment::Underline => [("<u>", "</u>"); 2],
+        Treatment::Code => [("`", "`"); 2],
+        _ => return None,
+    })
+}
+fn format_name(kind: &Treatment) -> &'static str {
+    match kind {
+        Treatment::Bold => "굵게",
+        Treatment::Italic => "기울임",
+        Treatment::Strike => "취소선",
+        Treatment::Underline => "밑줄",
+        Treatment::Code => "코드",
+        _ => "서식",
+    }
+}
+
+/// One stretch of text a format command rewrites.
+struct Piece {
+    /// What it replaces in the source and what takes its place.
+    range: Range<usize>,
+    text: String,
+    /// The part of `text` that stays selected.
+    content: Range<usize>,
+    /// The selected range it belongs to.
+    owner: usize,
+    /// The stretch gains the format here: its place among the stretches.
+    added: Option<usize>,
+}
+
+/// What a format command makes of the selected ranges: one replacement and
+/// the ranges selected after it, or why nothing can be done.
+///
+/// Every selected line is formatted by itself, without what marks its block
+/// and without the spaces at its ends: marks have to hug their text. When
+/// all of the selection has the format already it is taken off, from just
+/// the selected part of a longer formatted stretch too.
+fn format_edit(source: &str, selections: &[Range<usize>], kind: &Treatment) -> Result<(Range<usize>, String, Vec<Range<usize>>), &'static str> {
+    let marks = format_marks(kind).ok_or("")?;
+    let all = spans(source);
+    let inline: Vec<Span> = all.iter()
+        .filter(|s| matches!(s.treatment, Treatment::Bold | Treatment::Italic | Treatment::Strike | Treatment::Underline | Treatment::Code | Treatment::Link(_)))
+        .cloned()
+        .collect();
+    let nested = inline_syntax_in(source, &inline);
+    let of_kind = |spans: &[Span]| spans.iter().filter(|s| s.treatment == *kind).cloned().collect::<Vec<_>>();
+    let same = inline_syntax_in(source, &of_kind(&inline));
+    let blocks = markdown_shortcuts::blocks(source);
+    let hidden = hidden_syntax(source);
+    let concealed = |range: Range<usize>| range.into_iter().all(|i| hidden.iter().any(|r| r.contains(&i)));
+    let mut reason = "서식을 적용할 글자를 선택하세요";
+    let mut segments: Vec<(Range<usize>, usize)> = Vec::new();
+    for (owner, selection) in selections.iter().enumerate() {
+        let mut line = source[..selection.start].rfind('\n').map_or(0, |n| n + 1);
+        loop {
+            let end = source[line..].find('\n').map_or(source.len(), |n| line + n);
+            let text_end = line + source[line..end].trim_end_matches('\r').len();
+            let text_start = blocks.iter().find(|b| b.bytes.start == line).map(|b| b.prefix.end)
+                .or_else(|| heading_prefix(&source[line..text_end]).map(|(length, _)| line + length))
+                .unwrap_or(line);
+            let mut segment = selection.start.max(text_start)..selection.end.min(text_end);
+            if segment.start < segment.end {
+                let raw = &source[segment.clone()];
+                let lead = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                segment = segment.start + lead..segment.start + lead + raw.trim_matches([' ', '\t']).len();
+            }
+            if segment.start < segment.end {
+                let fixed = |s: &&Span| matches!(s.treatment, Treatment::CodeBlock | Treatment::Table | Treatment::Rule | Treatment::Image);
+                if all.iter().filter(fixed).any(|s| s.bytes.start < segment.end && segment.start < s.bytes.end) {
+                    reason = "코드 블록·표·그림에는 글자 서식을 적용하지 않습니다";
+                } else {
+                    // A format the stretch cuts through is taken whole, so
+                    // marks nest and never cross; code is one piece.
+                    loop {
+                        let before = segment.clone();
+                        for syntax in &nested {
+                            let (whole, inner) = (&syntax.bytes, &syntax.content);
+                            if whole.start >= segment.end || segment.start >= whole.end {
+                                continue;
+                            }
+                            let within = inner.start <= segment.start && segment.end <= inner.end;
+                            let around = segment.start <= whole.start && whole.end <= segment.end;
+                            if !within && !around {
+                                segment = segment.start.min(whole.start)..segment.end.max(whole.end);
+                            }
+                        }
+                        for code in inline.iter().filter(|s| s.treatment == Treatment::Code && *kind != Treatment::Code) {
+                            let whole = &code.bytes;
+                            if whole.start < segment.end && segment.start < whole.end && !(segment.start <= whole.start && whole.end <= segment.end) {
+                                segment = segment.start.min(whole.start)..segment.end.max(whole.end);
+                            }
+                        }
+                        if segment == before {
+                            break;
+                        }
+                    }
+                    segments.push((segment, owner));
+                }
+            }
+            if end >= selection.end || end >= source.len() {
+                break;
+            }
+            line = end + 1;
+        }
+    }
+    segments.dedup_by(|later, earlier| later.0.start < earlier.0.end);
+    if segments.is_empty() {
+        return Err(reason);
+    }
+    // A selection that takes in the hidden marks of a format is the text
+    // between them.
+    let core = |segment: &Range<usize>| {
+        let (mut start, mut end) = (segment.start, segment.end);
+        while let Some(marks) = hidden.iter().find(|marks| marks.start <= start && start < marks.end && marks.end < end) {
+            start = marks.end;
+        }
+        while let Some(marks) = hidden.iter().find(|marks| marks.start < end && end <= marks.end && start < marks.start) {
+            end = marks.start;
+        }
+        start..end
+    };
+    let holder = |segment: &Range<usize>| {
+        let segment = core(segment);
+        same.iter()
+            .filter(|mark| mark.content.start <= segment.start && segment.end <= mark.content.end)
+            .min_by_key(|mark| mark.bytes.len())
+    };
+    let remove = segments.iter().all(|(segment, _)| holder(segment).is_some());
+    let build = |html: &[bool]| -> Vec<Piece> {
+        let mut pieces: Vec<Piece> = Vec::new();
+        for (index, (segment, owner)) in segments.iter().enumerate() {
+            let owner = *owner;
+            let piece = match holder(segment) {
+                Some(mark) if remove => {
+                    let segment = &core(segment);
+                    let (open, close) = (&source[mark.bytes.start..mark.content.start], &source[mark.content.end..mark.bytes.end]);
+                    if concealed(mark.content.start..segment.start) && concealed(segment.end..mark.content.end) {
+                        Piece {
+                            range: mark.bytes.clone(),
+                            text: source[mark.content.clone()].to_string(),
+                            content: segment.start - mark.content.start..segment.end - mark.content.start,
+                            owner,
+                            added: None,
+                        }
+                    } else {
+                        // A part of a longer stretch: the format ends before
+                        // it and begins again after it. Spaces at the cuts
+                        // stay outside the marks.
+                        let (before, after) = (&source[mark.content.start..segment.start], &source[segment.end..mark.content.end]);
+                        let (kept_before, kept_after) = (before.trim_end_matches([' ', '\t']), after.trim_start_matches([' ', '\t']));
+                        let mut text = String::new();
+                        if !kept_before.is_empty() {
+                            text.push_str(&format!("{open}{kept_before}{close}"));
+                        }
+                        text.push_str(&before[kept_before.len()..]);
+                        let start = text.len();
+                        text.push_str(&source[segment.clone()]);
+                        let content = start..text.len();
+                        text.push_str(&after[..after.len() - kept_after.len()]);
+                        if !kept_after.is_empty() {
+                            text.push_str(&format!("{open}{kept_after}{close}"));
+                        }
+                        Piece { range: mark.bytes.clone(), text, content, owner, added: None }
+                    }
+                }
+                // In the format already while other stretches are not.
+                Some(_) => Piece { range: segment.clone(), text: source[segment.clone()].to_string(), content: 0..segment.len(), owner, added: None },
+                None => {
+                    // Formats of the kind inside the stretch give way to
+                    // the one around all of it.
+                    let mut gone: Vec<Range<usize>> = same.iter()
+                        .filter(|mark| segment.start <= mark.bytes.start && mark.bytes.end <= segment.end)
+                        .flat_map(|mark| [mark.bytes.start..mark.content.start, mark.content.end..mark.bytes.end])
+                        .collect();
+                    gone.sort_by_key(|range| range.start);
+                    let mut inner = String::new();
+                    let mut at = segment.start;
+                    for range in gone {
+                        if range.start >= at {
+                            inner.push_str(&source[at..range.start]);
+                            at = range.end;
+                        }
+                    }
+                    inner.push_str(&source[at..segment.end]);
+                    let (open, close) = marks[html[index] as usize];
+                    Piece {
+                        range: segment.clone(),
+                        content: open.len()..open.len() + inner.len(),
+                        text: format!("{open}{inner}{close}"),
+                        owner,
+                        added: Some(index),
+                    }
+                }
+            };
+            // Two selected parts of one formatted stretch go with the first.
+            if pieces.last().is_none_or(|last| last.range.end <= piece.range.start) {
+                pieces.push(piece);
+            }
+        }
+        pieces
+    };
+    let mut html = vec![false; segments.len()];
+    let (pieces, result, contents) = loop {
+        let pieces = build(&html);
+        let mut result = String::with_capacity(source.len() + 16);
+        let mut contents: Vec<Range<usize>> = Vec::new();
+        let mut at = 0;
+        for piece in &pieces {
+            result.push_str(&source[at..piece.range.start]);
+            contents.push(result.len() + piece.content.start..result.len() + piece.content.end);
+            result.push_str(&piece.text);
+            at = piece.range.end;
+        }
+        result.push_str(&source[at..]);
+        // Marks that do not hug their text stay on screen as characters: the
+        // note is read again, and what did not take the format is written
+        // with tags.
+        let formatted = inline_syntax_in(&result, &of_kind(&spans(&result)));
+        let failed: Vec<usize> = pieces.iter().zip(&contents)
+            .filter_map(|(piece, content)| {
+                let index = piece.added?;
+                (!formatted.iter().any(|mark| mark.content.start <= content.start && content.end <= mark.content.end)).then_some(index)
+            })
+            .collect();
+        if failed.is_empty() {
+            break (pieces, result, contents);
+        }
+        if marks[0] == marks[1] || failed.iter().any(|&index| html[index]) {
+            return Err("이 글자에는 서식을 적용할 수 없습니다");
+        }
+        for index in failed {
+            html[index] = true;
+        }
+    };
+    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(reason) };
+    let range = first.range.start..last.range.end;
+    let grown = result.len() as isize - source.len() as isize;
+    let replacement = result[range.start..range.end.saturating_add_signed(grown)].to_string();
+    // Each selected range keeps the text it held.
+    let selected = selections.iter().enumerate()
+        .map(|(owner, selection)| {
+            let mut held = pieces.iter().zip(&contents).filter(|(piece, _)| piece.owner == owner).map(|(_, content)| content.clone());
+            match held.next() {
+                Some(first) => first.start..held.last().map_or(first.end, |last| last.end),
+                None => {
+                    let shift = |at: usize| pieces.iter().filter(|piece| piece.range.end <= at).map(|piece| piece.text.len() as isize - piece.range.len() as isize).sum::<isize>();
+                    selection.start.saturating_add_signed(shift(selection.start))..selection.end.saturating_add_signed(shift(selection.end))
+                }
+            }
+        })
+        .collect();
+    Ok((range, replacement, selected))
+}
+
+fn inline_format(event: &NSEvent) -> Option<Treatment> {
+    let flags = event.modifierFlags();
+    if !flags.contains(NSEventModifierFlags::Command) || flags.intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control) { return None; }
+    match (event.keyCode(),flags.contains(NSEventModifierFlags::Shift)) {
+        (11,false) => Some(Treatment::Bold), (34,false) => Some(Treatment::Italic),
+        (32,false) => Some(Treatment::Underline), (1,true) => Some(Treatment::Strike),
+        (14,true) => Some(Treatment::Code), _ => None,
+    }
+}
+
+/// A format asked for with nothing selected: what is typed next at this
+/// caret is written in it.
+struct PendingFormat {
+    /// The caret and the length of the note when it was asked for.
+    at: usize,
+    length: usize,
+    formats: Vec<Treatment>,
+}
+
+/// ⌘B and its kind with only a caret. At an end of text that has the format
+/// the caret steps outside its marks; elsewhere the format waits for the
+/// next text typed here.
+unsafe fn format_at_caret(text: &NSTextView, source: &str, caret: usize, kind: Treatment) {
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    if !is_native {
+        return;
+    }
+    let native = &*(text as *const NSTextView as *const MarkdownEditor);
+    let all = spans(source);
+    if all.iter().any(|s| matches!(s.treatment, Treatment::CodeBlock | Treatment::Table) && s.bytes.start <= caret && caret < s.bytes.end) {
+        return notice("코드 블록·표·그림에는 글자 서식을 적용하지 않습니다");
+    }
+    let own: Vec<Span> = all.into_iter().filter(|s| s.treatment == kind).collect();
+    let name = format_name(&kind);
+    let holder = inline_syntax_in(source, &own).into_iter()
+        .filter(|mark| mark.content.start <= caret && caret <= mark.content.end)
+        .min_by_key(|mark| mark.bytes.len());
+    if let Some(mark) = holder {
+        let outside = if caret == mark.content.end {
+            mark.bytes.end
+        } else if caret == mark.content.start {
+            mark.bytes.start
+        } else {
+            return notice(&format!("{name} 안입니다 · 풀 글자를 선택하고 다시 누르세요"));
+        };
+        let _own = OwnEdit::begin();
+        native.ivars().pending_format.replace(None);
+        text.setSelectedRange(NSRange::new(utf16_offset(source, outside), 0));
+        return notice(&format!("{name} 끔"));
+    }
+    let (at, length) = (utf16_offset(source, caret), text.string().length());
+    let mut formats = native.ivars().pending_format.take()
+        .filter(|pending| pending.at == at && pending.length == length)
+        .map_or_else(Vec::new, |pending| pending.formats);
+    let on = match formats.iter().position(|format| *format == kind) {
+        Some(index) => {
+            formats.remove(index);
+            false
+        }
+        None => {
+            formats.push(kind);
+            true
+        }
+    };
+    native.ivars().pending_format.replace((!formats.is_empty()).then_some(PendingFormat { at, length, formats }));
+    notice(&if on { format!("{name} 켬 · 이어서 쓰는 글자에 적용됩니다") } else { format!("{name} 끔") });
+    follow_typing_attributes(text);
+}
+
+/// Matches physical QWERTY keys as well as characters so Korean input sources
+/// use the same shortcuts. System cut/copy/paste remain native responder actions.
+unsafe fn formatting_shortcut(text: &NSTextView, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if !flags.contains(NSEventModifierFlags::Command)
+        || flags.contains(NSEventModifierFlags::Control)
+    {
+        return false;
+    }
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || !text.isEditable() {
+        return false;
+    }
+    let selection: NSRange = msg_send![text, selectedRange];
+    let option = flags.contains(NSEventModifierFlags::Option);
+    let shift = flags.contains(NSEventModifierFlags::Shift);
+    let key = event.keyCode();
+    let block = if option && !shift {
+        match key {
+            29 => Some(0),
+            18 => Some(1),
+            19 => Some(2),
+            20 => Some(3),
+            21 => Some(4),
+            23 => Some(5),
+            22 => Some(6),
+            28 => Some(8),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let format = inline_format(event);
+    let link = key == 40 && !option && !shift && selection.length > 0;
+    if block.is_none() && format.is_none() && !link {
+        return false;
+    }
+    if link {
+        return add_link(text);
+    }
+    let source = text.string().to_string();
+    // Every selected range is formatted: after ⌘A in a note with pictures
+    // the text around each picture is a range of its own.
+    let selections: Vec<Range<usize>> = text.selectedRanges().iter()
+        .map(|value| {
+            let range = value.rangeValue();
+            byte_for_utf16(&source, range.location)..byte_for_utf16(&source, range.location + range.length)
+        })
+        .collect();
+    let Some(first) = selections.first().cloned() else { return true };
+    if let Some(kind) = format {
+        if selections.iter().all(|selection| selection.is_empty()) {
+            format_at_caret(text, &source, first.start, kind);
+            return true;
+        }
+        match format_edit(&source, &selections, &kind) {
+            Ok((range, replacement, selected)) => {
+                let _own = OwnEdit::begin();
+                let mut result = source.clone();
+                result.replace_range(range.clone(), &replacement);
+                if result != source {
+                    own_insert(text, &replacement, utf16_range(&source, range));
+                }
+                let values: Vec<_> = selected.into_iter()
+                    .map(|range| objc2_foundation::NSValue::valueWithRange(utf16_range(&result, range)))
+                    .collect();
+                text.setSelectedRanges(&objc2_foundation::NSArray::from_retained_slice(&values));
+            }
+            Err(reason) => notice(reason),
+        }
+        return true;
+    }
+    let Some(kind) = block else { return true };
+    // The last range first: the ranges before it stay where they are.
+    let mut changed = false;
+    // Where the lines already changed begin: a picture inside a line
+    // splits the selection there, and a line is changed once.
+    let mut done_from = usize::MAX;
+    for selection in selections.iter().rev() {
+        let source = text.string().to_string();
+        let line_of = |at: usize| source[..at].rfind('\n').map_or(0, |n| n + 1);
+        let mut selection = selection.clone();
+        if line_of(selection.end) >= done_from {
+            if line_of(selection.start) >= done_from {
+                continue;
+            }
+            selection.end = done_from - 1;
+        }
+        // Code and tables are blocks already; only ⌘⌥0 in a code block
+        // does something, and makes its lines paragraphs again.
+        let fixed = spans(&source).iter().any(|s| {
+            matches!(s.treatment, Treatment::CodeBlock | Treatment::Table)
+                && s.bytes.start < selection.end.max(selection.start + 1)
+                && selection.start < s.bytes.end
+        });
+        let edit = if !fixed {
+            markdown_shortcuts::block_edit(&source, selection.clone(), kind)
+        } else if kind == 0 {
+            markdown_input::unfenced(&source, selection.start)
+        } else {
+            None
+        };
+        if let Some(edit) = edit {
+            done_from = edit.range.start;
+            apply_source_edit(text, edit);
+            changed = true;
+        }
+    }
+    if !changed {
+        notice("코드 블록과 표는 다른 블록으로 바꾸지 않습니다 · 코드 블록은 ⌘⌥0으로 본문으로 되돌립니다");
+    }
+    true
+}
+
+pub unsafe fn add_link(text: &NSTextView) -> bool {
+    let selection: NSRange = msg_send![text, selectedRange];
+    let marked: bool = msg_send![text, hasMarkedText];
+    if !text.isEditable() || marked || raw_editor(text) {
+        return false;
+    }
+    if selection.length == 0 {
+        // In a link the address is changed where it is shown.
+        return text.downcast_ref::<MarkdownEditor>().is_some_and(|editor| editor.edit_caret_link());
+    }
+    let source = text.string().to_string();
+    let bytes = byte_for_utf16(&source, selection.location)
+        ..byte_for_utf16(&source, selection.location + selection.length);
+    if source[bytes.clone()].contains(['\r', '\n']) {
+        return true;
+    }
+    if spans(&source).iter().any(|s| {
+        matches!(
+            s.treatment,
+            Treatment::CodeBlock | Treatment::Code | Treatment::Table
+        ) && s.bytes.start < bytes.end
+            && bytes.start < s.bytes.end
+    }) {
+        return true;
+    }
+    // A box that closed without a word looked broken: an address that
+    // cannot be a link is said so, and the box asks again.
+    let mtm = MainThreadMarker::new().unwrap();
+    let mut hint = "선택한 텍스트에 연결할 주소를 입력하세요. example.com처럼 써도 됩니다.".to_owned();
+    let mut typed = String::new();
+    loop {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("링크 추가"));
+        alert.setInformativeText(&NSString::from_str(&hint));
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(360.0, 28.0)),
+        );
+        field.setFont(Some(&crate::font::regular(13.0)));
+        field.setPlaceholderString(Some(&NSString::from_str("https://")));
+        field.setStringValue(&NSString::from_str(&typed));
+        alert.setAccessoryView(Some(&field));
+        alert.addButtonWithTitle(&NSString::from_str("적용"));
+        alert.addButtonWithTitle(&NSString::from_str("취소"));
+        alert.window().setInitialFirstResponder(Some(&field));
+        if alert.runModal() != 1000 {
+            break;
+        }
+        typed = field.stringValue().to_string();
+        let Some(url) = link_address(&typed) else {
+            hint = LINK_ADDRESS_HINT.to_owned();
+            continue;
+        };
+        if let Some(edit) = markdown_shortcuts::wrap(&source, bytes, "[", &format!("]({url})")) {
+            apply_source_edit(text, edit);
+        }
+        break;
+    }
+    true
+}
+
+fn heading_at(source: &str, selection: NSRange) -> Option<(Range<usize>, Range<usize>, u8)> {
+    heading_in(source, &spans(source), selection)
+}
+/// The heading the caret is in: its marks, its text and its level.
+fn heading_in(source: &str, spans: &[Span], selection: NSRange) -> Option<(Range<usize>, Range<usize>, u8)> {
+    if selection.length != 0 {
+        return None;
+    }
+    let caret = byte_for_utf16(source, selection.location);
+    spans.iter().find_map(|span| {
+        let Treatment::Heading(level) = span.treatment else {
+            return None;
+        };
+        let raw = &source[span.bytes.clone()];
+        let (len, _) = heading_prefix(raw)?;
+        let end = span.bytes.start + raw.trim_end_matches(['\r', '\n']).len();
+        (span.bytes.start <= caret && caret <= end).then(|| {
+            (
+                span.bytes.start..span.bytes.start + len,
+                span.bytes.start + len..end,
+                level,
+            )
+        })
+    })
+}
+unsafe fn heading_backspace(text: &NSTextView) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || !text.isEditable() {
+        return false;
+    }
+    let source = text.string().to_string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    let Some((prefix, _, _)) = heading_at(&source, selection) else {
+        return false;
+    };
+    if byte_for_utf16(&source, selection.location) > prefix.end {
+        return false;
+    }
+    own_insert(text, "", utf16_range(&source, prefix));
+    true
+}
+
+struct InlineSyntax {
+    bytes: Range<usize>,
+    content: Range<usize>,
+}
+fn inline_syntax(source: &str) -> Vec<InlineSyntax> {
+    inline_syntax_in(source, &spans(source))
+}
+fn inline_syntax_in(source: &str, spans: &[Span]) -> Vec<InlineSyntax> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let raw = &source[span.bytes.clone()];
+            // A format written as HTML tags is as long as its tags.
+            let tags = || Some((raw.find('>')? + 1, raw.len() - raw.rfind("</")?));
+            let (opening, closing) = match span.treatment {
+                Treatment::Bold | Treatment::Italic | Treatment::Strike | Treatment::Underline if raw.starts_with('<') => tags()?,
+                Treatment::Underline => return None,
+                Treatment::Bold | Treatment::Strike => (2, 2),
+                Treatment::Italic => (1, 1),
+                Treatment::Code => {
+                    let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+                    if ticks == 0 {
+                        return None;
+                    }
+                    (ticks, ticks)
+                }
+                Treatment::Link(_) if raw.starts_with('[') => (1, raw.len() - link_label_end(raw)?),
+                _ => return None,
+            };
+            if raw.len() < opening + closing
+                || !raw.is_char_boundary(opening)
+                || !raw.is_char_boundary(raw.len() - closing)
+            {
+                return None;
+            }
+            Some(InlineSyntax {
+                content: span.bytes.start + opening..span.bytes.end - closing,
+                bytes: span.bytes.clone(),
+            })
+        })
+        .collect()
+}
+fn inline_marker_ranges(syntax: &[InlineSyntax]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<_> = syntax
+        .iter()
+        .flat_map(|s| [s.bytes.start..s.content.start, s.content.end..s.bytes.end])
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(previous) = merged.last_mut() {
+            if range.start <= previous.end {
+                previous.end = previous.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+unsafe fn previous_composed_character(source: &str, end: usize) -> Option<Range<usize>> {
+    let units = source.get(..end)?.encode_utf16().count();
+    if units == 0 {
+        return None;
+    }
+    let native = NSString::from_str(source);
+    let range = native.rangeOfComposedCharacterSequenceAtIndex(units - 1);
+    Some(
+        byte_for_utf16(source, range.location)
+            ..byte_for_utf16(source, range.location + range.length),
+    )
+}
+unsafe fn inline_backspace(text: &NSTextView, syntax_for:fn(&str)->Vec<InlineSyntax>) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    let selection: NSRange = msg_send![text, selectedRange];
+    if marked || !text.isEditable() || selection.length != 0 {
+        return false;
+    }
+    let source = text.string().to_string();
+    let syntax = syntax_for(&source);
+    let markers = inline_marker_ranges(&syntax);
+    let caret = byte_for_utf16(&source, selection.location);
+    let mut end = caret;
+    for range in markers.iter().rev() {
+        if range.start < end && end <= range.end {
+            end = range.start;
+        }
+    }
+    let Some(mut deletion) = previous_composed_character(&source, end) else {
+        return end != caret;
+    };
+    let mut removed_wrapper = false;
+    for span in &syntax {
+        if span.content.start <= deletion.start && deletion.end <= span.content.end {
+            let remaining = source[span.content.clone()]
+                .char_indices()
+                .any(|(offset, _)| {
+                    let position = span.content.start + offset;
+                    !deletion.contains(&position)
+                        && !markers.iter().any(|range| range.contains(&position))
+                });
+            if !remaining {
+                deletion = span.bytes.clone();
+                removed_wrapper = true;
+            }
+        }
+    }
+    // Let AppKit perform ordinary deletion inside formatted content. Intercept
+    // only hidden delimiters or a final grapheme whose empty wrapper is invalid.
+    if end == caret && !removed_wrapper {
+        return false;
+    }
+    own_insert(text, "", utf16_range(&source, deletion));
+    true
+}
+
+// Called after native left/right movement. A key moves by one visible composed
+// character, never leaving the insertion point in hidden emphasis/link syntax.
+unsafe fn settle_inline_selection(text: &NSTextView, before: NSRange, backwards: bool) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    let selection: NSRange = msg_send![text, selectedRange];
+    if marked || before.length == 0 || selection.length != 0 { return false; }
+    let source = text.string().to_string();
+    let caret = byte_for_utf16(&source, selection.location);
+    let markers = inline_marker_ranges(&inline_syntax(&source));
+    let marker = markers.iter().find(|range| if backwards { range.end == caret } else { range.start == caret });
+    let Some(marker) = marker else { return false };
+    let target = if backwards { marker.start } else { marker.end };
+    text.setSelectedRange(NSRange::new(source[..target].encode_utf16().count(), 0));
+    true
+}
+
+unsafe fn skip_inline_marker(text: &NSTextView, backwards: bool, syntax_for:fn(&str)->Vec<InlineSyntax>) {
+    let marked: bool = msg_send![text, hasMarkedText];
+    let selection: NSRange = msg_send![text, selectedRange];
+    if marked || selection.length != 0 {
+        return;
+    }
+    let source = text.string().to_string();
+    let markers = inline_marker_ranges(&syntax_for(&source));
+    let caret = byte_for_utf16(&source, selection.location);
+    let Some(marker) = markers.iter().find(|range| {
+        if backwards {
+            range.start <= caret && caret < range.end
+        } else {
+            range.start < caret && caret <= range.end
+        }
+    }) else {
+        return;
+    };
+    let target = if backwards {
+        previous_composed_character(&source, marker.start)
+            .map(|range| range.start)
+            .unwrap_or(marker.end)
+    } else if marker.end < source.len() {
+        let native = NSString::from_str(&source);
+        let position = source[..marker.end].encode_utf16().count();
+        let range = native.rangeOfComposedCharacterSequenceAtIndex(position);
+        byte_for_utf16(&source, range.location + range.length)
+    } else {
+        marker.start
+    };
+    text.setSelectedRange(NSRange::new(source[..target].encode_utf16().count(), 0));
+}
+unsafe fn empty_heading_enter(text: &NSTextView) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || !text.isEditable() {
+        return false;
+    }
+    let source = text.string().to_string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    let Some((prefix, content, _)) = heading_at(&source, selection) else {
+        return false;
+    };
+    if !content.is_empty() {
+        return false;
+    }
+    own_insert(text, "", utf16_range(&source, prefix));
+    true
+}
+
+pub(crate) fn heading_size(level: u8) -> f64 {
+    match level {
+        1 => 30.0,
+        2 => 24.0,
+        3 => 20.0,
+        _ => 17.0,
+    }
+}
+unsafe fn settle_rule_selection(text: &NSTextView) -> bool {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || text.selectedRanges().count() != 1 {
+        return false;
+    }
+    let source = text.string().to_string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    let bytes = byte_for_utf16(&source, selection.location)..byte_for_utf16(&source, selection.location + selection.length);
+    let Some(caret) = markdown_shortcuts::rule_selection_caret(&source, bytes) else { return false };
+    text.setSelectedRange(NSRange::new(source[..caret].encode_utf16().count(), 0));
+    true
+}
+
+#[link(name = "PDFKit", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "QuickLookUI", kind = "framework")]
+unsafe extern "C" {}
+
+// The full-width editor starts at the document edge. AppKit adds 5 pt of
+// line-fragment padding, aligning text at x=30 with the title label.
+const EDITOR_INSET: f64 = 25.0;
+const LINE_PADDING: f64 = 5.0;
+// The room above the first line of a note.
+const EDITOR_TOP_INSET: f64 = 18.0;
+
+define_class!(
+    // The scroll view of a note. When the find bar closes AppKit hands the
+    // keyboard to the next view in the window, which may be one that is not
+    // even shown; it goes back to the note, where the match is.
+    #[unsafe(super(NSScrollView, NSView, NSResponder))]
+    #[name = "StologyNoteScroll"]
+    #[thread_kind = MainThreadOnly]
+    struct NoteScroll;
+    impl NoteScroll {
+        #[unsafe(method(setFindBarVisible:))]
+        fn set_find_bar_visible(&self, visible: bool) { guarded((), || unsafe {
+            let _: () = msg_send![super(self), setFindBarVisible: visible];
+            let (false, Some(window), Some(note)) = (visible, self.window(), self.documentView()) else { return };
+            if !note.isHiddenOrHasHiddenAncestor() {
+                window.makeFirstResponder(Some(&note));
+            }
+        })}
+    }
+);
+
+pub unsafe fn make_editor(frame: NSRect) -> (Retained<NSScrollView>, Retained<NSTextView>) {
+    install_grid_context_filter();
+    let mtm = MainThreadMarker::new().expect("editor must be created on main thread");
+    let scroll: Retained<NoteScroll> = msg_send![NoteScroll::alloc(mtm), initWithFrame: frame];
+    let scroll: Retained<NSScrollView> = Retained::into_super(scroll);
+    scroll.setHasVerticalScroller(true);
+    crate::scrollbar::style(&scroll);
+    scroll.setHasHorizontalScroller(false);
+    scroll.setDrawsBackground(true);
+    scroll.setBackgroundColor(&NSColor::whiteColor());
+    scroll.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    let allocated = MarkdownEditor::alloc(mtm).set_ivars(EditorState::default());
+    let text: Retained<MarkdownEditor> =
+        msg_send![super(allocated), initUsingTextLayoutManager:true];
+    for name in ["NSUndoManagerDidUndoChangeNotification", "NSUndoManagerDidRedoChangeNotification"] {
+        objc2_foundation::NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &text, sel!(stologyUndoChanged:), Some(&NSString::from_str(name)), None);
+    }
+    let text: Retained<NSTextView> = Retained::into_super(text);
+    text.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), frame.size));
+    text.setMinSize(NSSize::new(0.0, frame.size.height));
+    text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+    text.setVerticallyResizable(true);
+    text.setHorizontallyResizable(false);
+    text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    text.setTextContainerInset(NSSize::new(EDITOR_INSET, EDITOR_TOP_INSET));
+    if let Some(container) = text.textContainer() {
+        container.setWidthTracksTextView(true);
+        container.setLineFragmentPadding(LINE_PADDING);
+        container.setContainerSize(NSSize::new(
+            (frame.size.width - 2.0 * EDITOR_INSET).max(80.0),
+            f64::MAX,
+        ));
+    }
+    text.setRichText(false);
+    text.setImportsGraphics(false);
+    text.setAllowsUndo(true);
+    text.setUsesFontPanel(false);
+    text.setAutomaticQuoteSubstitutionEnabled(false);
+    text.setAutomaticDashSubstitutionEnabled(false);
+    text.setAutomaticTextReplacementEnabled(false);
+    text.setAutomaticSpellingCorrectionEnabled(false);
+    text.setAutomaticLinkDetectionEnabled(false);
+    text.setAutomaticDataDetectionEnabled(false);
+    // ⌘F: the find bar of the text view, over the note's own text.
+    text.setUsesFindBar(true);
+    text.setIncrementalSearchingEnabled(true);
+    text.setFont(Some(&crate::font::regular(16.0)));
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineSpacing(6.0);
+    text.setDefaultParagraphStyle(Some(&paragraph));
+    text.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.09, 0.094, 0.149, 1.0,
+    )));
+    text.setDrawsBackground(true);
+    text.setBackgroundColor(&NSColor::whiteColor());
+    // Pointer moves show the block handle beside the block under the pointer.
+    let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+        NSTrackingArea::alloc(), NSRect::ZERO,
+        NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInKeyWindow | NSTrackingAreaOptions::InVisibleRect,
+        Some(&text), None);
+    text.addTrackingArea(&area);
+    scroll.setDocumentView(Some(&text));
+    (scroll, text)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Treatment {
+    Heading(u8),
+    Bold,
+    Italic,
+    Strike,
+    Underline,
+    Code,
+    CodeBlock,
+    Quote,
+    List,
+    Table,
+    Link(String),
+    Image,
+    Rule,
+}
+#[derive(Debug, Clone)]
+struct Span {
+    bytes: Range<usize>,
+    treatment: Treatment,
+}
+fn spans(source: &str) -> Vec<Span> {
+    let mut result: Vec<Span> = Vec::new();
+    // Formats written as HTML tags: underline has no Markdown of its own,
+    // and the others stand in where Markdown marks cannot hug the text.
+    // They follow the spans of the parser.
+    let mut tagged: Vec<Span> = Vec::new();
+    let mut opened: Vec<(Treatment, usize)> = Vec::new();
+    for (event, bytes) in parse(source).into_offset_iter() {
+        let treatment = match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let raw = &source[bytes.clone()];
+                // Only explicit ATX headings are styled. A following '-' or
+                // '=' line must never resize the paragraph being edited.
+                if heading_prefix(raw).is_none() {
+                    // A block never depends on the one above it: `---`
+                    // under a text line is still a rule.
+                    if let Some(bytes) = markdown_shortcuts::rule_under_text(source, &bytes) {
+                        result.push(Span { bytes, treatment: Treatment::Rule });
+                    }
+                    continue;
+                }
+                Treatment::Heading(level as u8)
+            }
+            Event::Start(Tag::Strong) => Treatment::Bold,
+            Event::Start(Tag::Emphasis) => Treatment::Italic,
+            Event::Start(Tag::Strikethrough) => {
+                // GFM also strikes text between single tildes. In a note a
+                // lone `~` marks a range ("월~금 9시~18시"); only `~~` is
+                // formatting, and the two-character marks are what the
+                // rest of the editor hides and removes.
+                let raw = &source[bytes.clone()];
+                if raw.len() < 4 || !raw.starts_with("~~") || !raw.ends_with("~~") {
+                    continue;
+                }
+                Treatment::Strike
+            }
+            Event::Start(Tag::CodeBlock(_)) => Treatment::CodeBlock,
+            Event::Code(_) => Treatment::Code,
+            Event::Start(Tag::BlockQuote(_)) => Treatment::Quote,
+            Event::Start(Tag::List(_)) => Treatment::List,
+            Event::Start(Tag::Table(_)) => Treatment::Table,
+            Event::Start(Tag::Link { dest_url, .. }) => Treatment::Link(dest_url.to_string()),
+            Event::Start(Tag::Image { .. }) => Treatment::Image,
+            Event::Rule => Treatment::Rule,
+            Event::InlineHtml(html) => {
+                let html = html.as_ref();
+                let (name, closing) = match html.strip_prefix("</") {
+                    Some(name) => (name, true),
+                    None => (html.strip_prefix('<').unwrap_or(""), false),
+                };
+                let treatment = match name.strip_suffix('>') {
+                    Some("u") => Treatment::Underline,
+                    Some("b" | "strong") => Treatment::Bold,
+                    Some("i" | "em") => Treatment::Italic,
+                    Some("s" | "del") => Treatment::Strike,
+                    _ => continue,
+                };
+                if !closing {
+                    opened.push((treatment, bytes.start));
+                } else if let Some(at) = opened.iter().rposition(|(open, _)| *open == treatment) {
+                    let (treatment, start) = opened.remove(at);
+                    tagged.push(Span { bytes: start..bytes.end, treatment });
+                }
+                continue;
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_)) => {
+                opened.clear();
+                continue;
+            }
+            _ => continue,
+        };
+        result.push(Span { bytes, treatment });
+    }
+    result.append(&mut tagged);
+    result
+}
+thread_local! {
+    /// Byte-to-UTF-16 offsets of the notes being styled, innermost last.
+    static OFFSETS: RefCell<Vec<(*const u8, usize, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
+}
+/// While this lives, `utf16_offset` answers for this exact string from a table
+/// instead of counting from the start of the note on every call.
+struct OffsetTable<'a>(std::marker::PhantomData<&'a str>);
+impl<'a> OffsetTable<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut table = vec![0u32; source.len() + 1];
+        let mut units = 0u32;
+        for (byte, c) in source.char_indices() {
+            table[byte..byte + c.len_utf8()].fill(units);
+            units += c.len_utf16() as u32;
+        }
+        table[source.len()] = units;
+        OFFSETS.with(|tables| tables.borrow_mut().push((source.as_ptr(), source.len(), table)));
+        Self(std::marker::PhantomData)
+    }
+}
+impl Drop for OffsetTable<'_> {
+    fn drop(&mut self) {
+        OFFSETS.with(|tables| { tables.borrow_mut().pop(); });
+    }
+}
+fn utf16_offset(source: &str, byte: usize) -> usize {
+    let known = OFFSETS.with(|tables| {
+        tables.borrow().iter().rev()
+            .find(|(start, length, _)| *start == source.as_ptr() && *length == source.len())
+            .map(|(_, _, table)| table[byte] as usize)
+    });
+    known.unwrap_or_else(|| source[..byte].encode_utf16().count())
+}
+fn utf16_range(source: &str, bytes: Range<usize>) -> NSRange {
+    let start = utf16_offset(source, bytes.start);
+    NSRange::new(start, utf16_offset(source, bytes.end) - start)
+}
+
+fn byte_for_utf16(source: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (byte, c) in source.char_indices() {
+        if units >= offset {
+            return byte;
+        }
+        units += c.len_utf16();
+    }
+    source.len()
+}
+/// The font with a trait, as `apply_font_trait` would give it to text.
+unsafe fn font_with_trait(font: &NSFont, trait_mask: NSFontTraitMask) -> Retained<NSFont> {
+    let sample = objc2_foundation::NSMutableAttributedString::initWithString(
+        objc2_foundation::NSMutableAttributedString::alloc(),
+        &NSString::from_str("x"),
+    );
+    let all = NSRange::new(0, 1);
+    sample.addAttribute_value_range(NSFontAttributeName, font, all);
+    apply_font_trait(&sample, all, trait_mask);
+    let styled: Option<Retained<NSFont>> = msg_send![&*sample, attribute:NSFontAttributeName, atIndex:0usize, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    styled.unwrap_or_else(|| font.retain())
+}
+unsafe fn apply_font_trait(storage: &objc2_foundation::NSMutableAttributedString, range: NSRange, trait_mask: NSFontTraitMask) {
+    let manager = NSFontManager::sharedFontManager(MainThreadMarker::new().unwrap());
+    let mut cursor = range.location;
+    let end = range.location + range.length;
+    while cursor < end {
+        let mut effective = NSRange::new(0, 0);
+        let current: Option<Retained<NSFont>> = msg_send![storage,attribute:NSFontAttributeName,atIndex:cursor,effectiveRange:&mut effective];
+        let next = (effective.location + effective.length)
+            .min(end)
+            .max(cursor + 1);
+        let font = current.unwrap_or_else(|| crate::font::regular(16.0));
+        let mut converted = manager.convertFont_toHaveTrait(&font, trait_mask);
+        let run = NSRange::new(cursor, next - cursor);
+        // SUIT has no italic face. AppKit then returns an upright font, so
+        // provide a presentation-only slant without changing its family/weight.
+        // Use a font transform because TextKit 2 ignores NSObliqueness.
+        if trait_mask.contains(NSFontTraitMask::ItalicFontMask)
+            && !manager.traitsOfFont(&converted).contains(NSFontTraitMask::ItalicFontMask)
+        {
+            let size = converted.pointSize();
+            let transform = NSAffineTransform::new();
+            transform.setTransformStruct(NSAffineTransformStruct {
+                m11: size, m12: 0.0, m21: size * 0.2, m22: size, tX: 0.0, tY: 0.0,
+            });
+            let descriptor = converted.fontDescriptor().fontDescriptorWithMatrix(&transform);
+            converted = NSFont::fontWithDescriptor_size(&descriptor, size)
+                .unwrap_or(converted);
+        }
+        storage.addAttribute_value_range(NSFontAttributeName, &converted, run);
+        cursor = next;
+    }
+}
+/// The font of hidden syntax. Asking AppKit for it again for every hidden
+/// range took a third of a styling pass in the running app.
+fn concealed_font() -> Retained<NSFont> {
+    thread_local! {
+        static FONT: Retained<NSFont> = NSFont::systemFontOfSize(0.01);
+    }
+    FONT.with(Clone::clone)
+}
+unsafe fn conceal(storage: &objc2_foundation::NSMutableAttributedString, range: NSRange, collapse_lines: bool) {
+    if range.length == 0 {
+        return;
+    }
+    storage.addAttribute_value_range(NSFontAttributeName, &concealed_font(), range);
+    storage.addAttribute_value_range(
+        NSForegroundColorAttributeName,
+        &NSColor::clearColor(),
+        range,
+    );
+    storage.removeAttribute_range(NSBackgroundColorAttributeName, range);
+    // Hidden syntax contributes no tracking to the visible text.
+    storage.removeAttribute_range(NSKernAttributeName, range);
+    if collapse_lines {
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setMinimumLineHeight(0.01);
+        paragraph.setMaximumLineHeight(0.01);
+        paragraph.setParagraphSpacing(0.0);
+        paragraph.setLineSpacing(0.0);
+        storage.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
+    }
+}
+
+// A heading line made entirely of hidden syntax still needs the height of
+// its text. Keep one transparent glyph at full size and cancel its advance.
+// A line of body text has its height from its paragraph (`body_line_height`),
+// and a glyph kept there would only stand between the caret and the place
+// where the first typed character is drawn.
+unsafe fn conceal_editable_syntax(storage: &objc2_foundation::NSMutableAttributedString, source: &str, mut hidden: Vec<Range<usize>>) {
+    hidden.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in hidden {
+        if let Some(previous) = merged.last_mut().filter(|previous| range.start <= previous.end) {
+            previous.end = previous.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+
+    let mut anchors = Vec::new();
+    let mut ranges = merged.iter().peekable();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let end = start + content.len();
+        while ranges.peek().is_some_and(|range| range.end <= start) {
+            ranges.next();
+        }
+        if !content.is_empty() && ranges.peek().is_some_and(|range| range.start <= start && end <= range.end) {
+            if let Some((offset, _)) = content.char_indices().next_back() {
+                let bytes = start + offset..end;
+                let anchor = utf16_range(source, bytes.clone());
+                let font: Retained<NSFont> = msg_send![storage, attribute:NSFontAttributeName, atIndex:anchor.location, effectiveRange:std::ptr::null_mut::<NSRange>()];
+                let attrs = NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]);
+                let width = NSString::from_str(&source[bytes]).sizeWithAttributes(Some(&attrs)).width;
+                if font.pointSize() > NOTE_FONT_SIZE {
+                    anchors.push((anchor, font, width));
+                }
+            }
+        }
+        start += line.len();
+    }
+
+    for range in merged {
+        conceal(storage, utf16_range(source, range), false);
+    }
+    for (range, font, width) in anchors {
+        storage.addAttribute_value_range(NSFontAttributeName, &font, range);
+        storage.addAttribute_value_range(
+            NSKernAttributeName,
+            &objc2_foundation::NSNumber::new_f64(-width),
+            range,
+        );
+    }
+}
+
+/// Byte offset where the note's trailing run of blank lines begins
+/// (the source length when the last line has content).
+fn trailing_blank_start(source: &str) -> usize {
+    let mut start = 0;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        offset += line.len();
+        if !line.trim().is_empty() {
+            start = offset;
+        }
+    }
+    start
+}
+/// What the lines of a note hide inside themselves. The prefixes of list and
+/// quote lines come from `markdown_shortcuts::blocks`, and whole hidden lines
+/// from the code, table, image and rule parsers.
+struct LineSyntax {
+    /// The marks around inline text, with those of an image link whose
+    /// picture is not drawn: its alt text shows.
+    inline: Vec<InlineSyntax>,
+    /// The `# ` of each heading and its closing hashes when it has them.
+    headings: Vec<(Range<usize>, Option<Range<usize>>)>,
+    /// Each task marker with the bullet before it and the space after.
+    tasks: Vec<Range<usize>>,
+}
+impl LineSyntax {
+    fn hidden(&self) -> Vec<Range<usize>> {
+        let mut hidden: Vec<_> = self.inline.iter()
+            .flat_map(|mark| [mark.bytes.start..mark.content.start, mark.content.end..mark.bytes.end])
+            .collect();
+        for (prefix, closing) in &self.headings {
+            hidden.push(prefix.clone());
+            hidden.extend(closing.clone());
+        }
+        hidden.extend(self.tasks.iter().cloned());
+        hidden
+    }
+}
+fn line_syntax(source: &str, spans: &[Span]) -> LineSyntax {
+    let mut inline = inline_syntax_in(source, spans);
+    let mut headings = Vec::new();
+    for span in spans {
+        let raw = &source[span.bytes.clone()];
+        let start = span.bytes.start;
+        match span.treatment {
+            Treatment::Heading(_) => {
+                let Some((prefix, _)) = heading_prefix(raw) else { continue };
+                let end = raw.trim_end_matches(['\r', '\n']).trim_end();
+                let hashes = end.bytes().rev().take_while(|b| *b == b'#').count();
+                let closing = (hashes > 0
+                    && end.len() > hashes
+                    && end.as_bytes()[end.len() - hashes - 1].is_ascii_whitespace())
+                .then(|| start + end.len() - hashes..start + end.len());
+                headings.push((start..start + prefix, closing));
+            }
+            Treatment::Image if raw.starts_with("![") => {
+                if let Some(close) = raw.rfind("](") {
+                    inline.push(InlineSyntax { bytes: span.bytes.clone(), content: start + 2..start + close });
+                }
+            }
+            // Quote prefixes are concealed only by markdown_shortcuts::blocks,
+            // which also supplies their indent and bar. CommonMark accepts a
+            // bare `>` (including nested `>>`); hiding it here would erase typed
+            // feedback before the space commits our editor's quote shortcut.
+            // Fenced syntax is hidden from code_blocks' validated opener and
+            // closer ranges. A trailing ~ can be actual code.
+            _ => {}
+        }
+    }
+    let mut tasks = Vec::new();
+    for (event, range) in parse(source).into_offset_iter() {
+        if !matches!(event, Event::TaskListMarker(_)) {
+            continue;
+        }
+        let line_start = source[..range.start]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let prefix = &source[line_start..range.start];
+        let leading = prefix
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let start = if prefix[leading..].trim_end().ends_with(['-', '*', '+']) {
+            line_start + leading
+        } else {
+            range.start
+        };
+        let end = range.end + usize::from(source.as_bytes().get(range.end) == Some(&b' '));
+        tasks.push(start..end);
+    }
+    LineSyntax { inline, headings, tasks }
+}
+fn hidden_syntax(source: &str) -> Vec<Range<usize>> {
+    line_syntax(source, &spans(source)).hidden()
+}
+
+/// A link drawn as a picture, with the blank line hidden after it when the
+/// picture has lines of its own.
+type DrawnImage = (Range<usize>, Option<Range<usize>>);
+
+/// Every hidden run of the note as the atoms that carets and edits keep
+/// whole. `tables` and `rules` are whole lines; `naming` is the caret while it
+/// stands on the opening line of a code block after the fence marks: that
+/// line is being typed, and only its marks are kept until the caret leaves.
+#[allow(clippy::too_many_arguments)]
+fn note_atoms(
+    source: &str,
+    syntax: &LineSyntax,
+    blocks: &[markdown_shortcuts::BlockLine],
+    codes: &[CodeBlock],
+    tables: &[Range<usize>],
+    rules: &[Range<usize>],
+    images: &[DrawnImage],
+    naming: Option<usize>,
+) -> hidden_atoms::Structure {
+    use hidden_atoms::{Atom, Kind};
+    let line_start = |at: usize| source[..at].rfind('\n').map_or(0, |n| n + 1);
+    let line_end = |at: usize| source[at..].find('\n').map_or(source.len(), |n| at + n + 1);
+    // A hidden line that begins after its indentation takes that with it.
+    let from_line = |at: usize| {
+        let start = line_start(at);
+        if source[start..at].trim().is_empty() { start } else { at }
+    };
+    // And one that stops short of its line break takes that too.
+    let to_break = |at: usize| if at > 0 && !source[..at].ends_with('\n') { line_end(at) } else { at };
+    // Prefixes of one line that touch are one prefix: `> # `, `1. [ ] `.
+    let mut prefixes: Vec<Range<usize>> = blocks.iter().map(|block| block.prefix.clone())
+        .chain(syntax.headings.iter().map(|(prefix, _)| prefix.clone()))
+        .chain(syntax.tasks.iter().cloned())
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    prefixes.sort_by_key(|prefix| prefix.start);
+    let mut atoms: Vec<Atom> = Vec::new();
+    for prefix in prefixes {
+        match atoms.last_mut() {
+            Some(last) if prefix.start <= last.bytes.end => last.bytes.end = last.bytes.end.max(prefix.end),
+            _ => atoms.push(Atom { bytes: prefix, kind: Kind::Prefix }),
+        }
+    }
+    for mark in &syntax.inline {
+        let kind = Kind::Mark { span: mark.bytes.clone(), content: mark.content.clone() };
+        atoms.push(Atom { bytes: mark.bytes.start..mark.content.start, kind: kind.clone() });
+        atoms.push(Atom { bytes: mark.content.end..mark.bytes.end, kind });
+    }
+    for bytes in syntax.headings.iter().filter_map(|(_, closing)| closing.clone()) {
+        atoms.push(Atom { kind: Kind::Mark { span: bytes.clone(), content: bytes.end..bytes.end }, bytes });
+    }
+    for code in codes {
+        let block = from_line(code.bytes.start)..to_break(code.bytes.end);
+        let typed = &source[code.open.clone()];
+        let named = code.open.start + code.fence.len()..code.open.start + typed.trim_end_matches(['\r', '\n']).len();
+        let naming = naming.is_some_and(|caret| named.start <= caret && caret <= named.end);
+        if !naming {
+            atoms.push(Atom { bytes: block.start..code.open.end, kind: Kind::Fence { block: block.clone(), opening: true } });
+        } else if !code.close.is_empty() {
+            // Without its marks, the closing fence of a block that is
+            // closed already would open a block over everything below.
+            atoms.push(Atom { bytes: block.start..named.start, kind: Kind::Fence { block: block.clone(), opening: true } });
+        }
+        if !code.close.is_empty() {
+            atoms.push(Atom { bytes: code.close.start..to_break(code.close.end), kind: Kind::Fence { block, opening: false } });
+        }
+    }
+    for bytes in tables {
+        atoms.push(Atom { bytes: from_line(bytes.start)..to_break(bytes.end), kind: Kind::Table });
+    }
+    for bytes in rules {
+        atoms.push(Atom { bytes: from_line(bytes.start)..to_break(bytes.end), kind: Kind::Drawn });
+    }
+    for (link, separator) in images {
+        if standalone(source, link) {
+            let end = separator.as_ref().map_or_else(|| line_end(link.end), |line| line.end);
+            atoms.push(Atom { bytes: line_start(link.start)..end, kind: Kind::Drawn });
+        } else {
+            atoms.push(Atom { bytes: link.clone(), kind: Kind::Object });
+        }
+    }
+    hidden_atoms::Structure::new(atoms)
+}
+
+// Read layout-fragment coordinates rather than IME candidate rectangles.
+// firstRectForCharacterRange may return an upstream visible glyph for a fully
+// concealed run, which places overlays on the preceding paragraph.
+unsafe fn layout_fragment(text: &NSTextView, index: usize) -> Option<Retained<NSTextLayoutFragment>> {
+    let manager = text.textLayoutManager()?;
+    let content = manager.textContentManager()?;
+    let document = content.documentRange();
+    let location = content.locationFromLocation_withOffset(&document.location(), index as isize)?;
+    manager.textLayoutFragmentForLocation(&location)
+}
+
+unsafe fn layout_fragment_rect(text: &NSTextView, index: usize) -> Option<NSRect> {
+    let frame = layout_fragment(text, index)?.layoutFragmentFrame();
+    let origin = text.textContainerOrigin();
+    Some(NSRect::new(
+        NSPoint::new(origin.x + frame.origin.x, origin.y + frame.origin.y),
+        NSSize::new(frame.size.width, frame.size.height),
+    ))
+}
+
+/// Text that shares a row with an attachment: its extra indent and, in the
+/// left column, where its lines end.
+#[derive(Clone, Debug)]
+struct SideText {
+    bytes: Range<usize>,
+    left: f64,
+    right: Option<f64>,
+    /// UTF-16 location of the attachment's anchor line and the room it needs.
+    anchor: usize,
+    reserve: f64,
+}
+
+fn standalone(source: &str, bytes: &Range<usize>) -> bool {
+    let start = source[..bytes.start].rfind('\n').map_or(0, |n| n + 1);
+    let end = source[bytes.end..].find('\n').map_or(source.len(), |n| bytes.end + n);
+    source[start..bytes.start].trim().is_empty() && source[bytes.end..end].trim().is_empty()
+}
+
+/// The note as blocks, from the structures this editor draws itself.
+fn note_structure(source: &str) -> Vec<note_blocks::Block> {
+    use note_blocks::Kind;
+    let mut structures: Vec<(Range<usize>, Kind)> =
+        code_blocks(source).into_iter().map(|code| (code.bytes, Kind::Code)).collect();
+    structures.extend(table_previews(source).into_iter().map(|table| (table.bytes, Kind::Table)));
+    structures.extend(
+        image_edit::markdown::images(source).into_iter()
+            .filter(|image| standalone(source, &image.bytes))
+            .map(|image| (image.bytes, Kind::Image)),
+    );
+    structures.extend(
+        spans(source).into_iter()
+            .filter(|span| span.treatment == Treatment::Rule)
+            .map(|span| (span.bytes, Kind::Rule)),
+    );
+    structures.sort_by_key(|(range, _)| range.start);
+    let mut end = 0;
+    structures.retain(|(range, _)| {
+        let outside = range.start >= end;
+        if outside { end = range.end; }
+        outside
+    });
+    note_blocks::blocks(source, &structures)
+}
+
+#[derive(Clone, Copy)]
+enum Attachment {
+    Image(usize),
+    Table(usize),
+}
+
+/// Give every rendered attachment its column. A placed attachment shares its
+/// row with the next block: another attachment moves beside it, and text is
+/// returned so its paragraphs can be indented into the other column.
+fn arrange_rows(
+    source: &str,
+    images: &mut [InlineImageSpec],
+    tables: &mut [InlineTableSpec],
+    body: f64,
+    handle_room: f64,
+) -> Vec<SideText> {
+    use note_blocks::Kind;
+    let note = note_structure(source);
+    let attachments: Vec<Option<Attachment>> = note.iter().map(|block| match block.kind {
+        Kind::Image => images.iter().position(|i| block.bytes.contains(&i.link.bytes.start)).map(Attachment::Image),
+        Kind::Table => tables.iter().position(|t| block.bytes.contains(&t.bytes.start)).map(Attachment::Table),
+        _ => None,
+    }).collect();
+    let rows = note_blocks::rows(&note, |index| attachments[index].map(|a| match a {
+        Attachment::Image(i) => image_edit::placement(&images[i].link),
+        Attachment::Table(t) => tables[t].placement(),
+    }));
+    let half = ((body + COLUMN_GAP) / 2.0).round();
+    let narrow = (body - COLUMN_GAP - MIN_COLUMN_WIDTH).max(80.0);
+    let mut sides = Vec::new();
+    for row in rows {
+        let Some(media) = attachments[row.media] else { continue };
+        if let Attachment::Image(i) = media {
+            let link = images[i].link.bytes.clone();
+            let line = source[link.end..].find('\n').map_or(source.len(), |n| link.end + n + 1);
+            images[i].separator = (line < note[row.media].bytes.end).then(|| line..note[row.media].bytes.end);
+        }
+        let mut fit = |attachment, x: f64, limit: f64| match attachment {
+            Attachment::Image(i) => images[i].fit(x, limit),
+            Attachment::Table(t) => tables[t].fit(x, limit, handle_room),
+        };
+        let beside = row.side.and_then(|side| attachments[side]);
+        let mut text = None;
+        match (row.placement, beside, row.side) {
+            (Placement::Left, Some(side), _) => {
+                let width = fit(media, 0.0, narrow);
+                fit(side, width + COLUMN_GAP, body - width - COLUMN_GAP);
+            }
+            (Placement::Right, Some(side), _) => {
+                let width = fit(side, 0.0, narrow);
+                fit(media, width + COLUMN_GAP, body - width - COLUMN_GAP);
+            }
+            (Placement::Left, None, Some(side)) => {
+                let width = fit(media, 0.0, narrow);
+                text = Some((side, width + COLUMN_GAP, None));
+            }
+            (Placement::Right, None, side) => {
+                fit(media, half, body - half);
+                text = side.map(|side| (side, 0.0, Some(half - COLUMN_GAP - LINE_PADDING)));
+            }
+            _ => {
+                fit(media, 0.0, body);
+            }
+        }
+        let reserve = |attachment| match attachment {
+            Attachment::Image(i) => images[i].size.height + IMAGE_PADDING * 2.0,
+            Attachment::Table(t) => tables[t].reserve(handle_room),
+        };
+        // The row's last anchor line reserves the room; earlier ones collapse
+        // so both columns start at the same height.
+        let room = reserve(media).max(beside.map_or(0.0, reserve));
+        let anchor = match media {
+            Attachment::Image(i) => images[i].range.location,
+            Attachment::Table(t) => tables[t].anchor(source).location,
+        };
+        let mut reserved = |attachment, spacing: f64| match attachment {
+            Attachment::Image(i) => images[i].spacing = spacing,
+            Attachment::Table(t) => tables[t].spacing = spacing,
+        };
+        reserved(media, if row.side.is_some() { 0.0 } else { room });
+        if let Some(side) = beside {
+            reserved(side, room);
+        }
+        if let Some((side, left, right)) = text {
+            sides.push(SideText { bytes: note[side].bytes.clone(), left, right, anchor, reserve: room });
+        }
+    }
+    sides
+}
+
+/// Change the paragraph style of each source line while keeping the rest of it.
+unsafe fn adjust_paragraphs(
+    storage: &objc2_foundation::NSMutableAttributedString,
+    source: &str,
+    bytes: Range<usize>,
+    edit: impl Fn(&NSMutableParagraphStyle),
+) {
+    let mut offset = bytes.start;
+    for line in source[bytes].split_inclusive('\n') {
+        let range = utf16_range(source, offset..offset + line.len());
+        offset += line.len();
+        if range.length == 0 || range.location >= storage.length() {
+            continue;
+        }
+        let current: Option<Retained<NSParagraphStyle>> = msg_send![storage, attribute:NSParagraphStyleAttributeName, atIndex:range.location, effectiveRange:std::ptr::null_mut::<NSRange>()];
+        let style: Retained<NSMutableParagraphStyle> = match current {
+            Some(current) => msg_send![&*current, mutableCopy],
+            None => NSMutableParagraphStyle::new(),
+        };
+        edit(&style);
+        storage.addAttribute_value_range(NSParagraphStyleAttributeName, &style, range);
+    }
+}
+
+/// Apply live Markdown attributes only after the input method commits its text.
+/// Call when the string, selection, or document width changes.
+pub unsafe fn style(text: &NSTextView) {
+    let is_native: bool = msg_send![text,isKindOfClass:MarkdownEditor::class()];
+    if is_native {
+        let native = &*(text as *const NSTextView as *const MarkdownEditor);
+        *native.ivars().base_directory.borrow_mut() = None;
+    }
+    style_with_base(text, None);
+}
+
+/// Local Markdown image paths resolve relative to the saved document directory.
+/// Network images are never fetched while typing.
+pub unsafe fn style_with_base(text: &NSTextView, base_directory: Option<&Path>) {
+    layout_markdown(text, base_directory, None);
+}
+
+unsafe fn raw_editor(text: &NSTextView) -> bool {
+    text.downcast_ref::<MarkdownEditor>().is_some_and(|editor| editor.raw())
+}
+
+/// Whether the note is shown as its Markdown source.
+pub unsafe fn raw_view(text: &NSTextView) -> bool {
+    raw_editor(text)
+}
+
+/// Show the note as its Markdown source, or drawn again. The text, the
+/// selection and the undo history are the same in both.
+pub unsafe fn set_raw_view(text: &NSTextView, raw: bool) {
+    let Some(native) = text.downcast_ref::<MarkdownEditor>() else { return };
+    if native.raw() == raw {
+        return;
+    }
+    // What is being composed or written in a table cell is kept first.
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked {
+        let _: () = msg_send![text, unmarkText];
+    }
+    if table_cell_is_editing(native) {
+        if let Some(window) = text.window() { window.makeFirstResponder(Some(text)); }
+    }
+    native.ivars().raw.set(raw);
+    native.ivars().pending_format.replace(None);
+    native.ivars().rendered.set(None);
+    native.ivars().structure.replace(None);
+    let base = native.ivars().base_directory.borrow().clone();
+    style_with_base(text, base.as_deref());
+    // Drawn again, the caret may stand in what is hidden again: the gate
+    // moves it out.
+    let selection: NSRange = msg_send![text, selectedRange];
+    text.setSelectedRange(selection);
+    text.scrollRangeToVisible(selection);
+    notice(if raw { "마크다운 원문 보기 · ⌥⌘U로 돌아갑니다" } else { "원문 보기를 닫았습니다" });
+}
+
+/// The face and the paragraph of the note shown as its source.
+unsafe fn raw_font() -> Retained<NSFont> {
+    NSFont::monospacedSystemFontOfSize_weight(13.0, 0.0)
+}
+unsafe fn raw_paragraph() -> Retained<NSMutableParagraphStyle> {
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineSpacing(5.0);
+    paragraph
+}
+
+/// What is typed in the source view has its one face and the paragraph of
+/// the line the caret is on. The empty last line has no paragraph of its
+/// own and is laid out from these attributes (see `last_line_paragraph`).
+unsafe fn follow_raw_typing_attributes(text: &NSTextView) {
+    let Some(storage) = text.textStorage() else { return };
+    let string = text.string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    if selection.location.saturating_add(selection.length) > string.length() || storage.length() != string.length() {
+        return;
+    }
+    let of_text = raw_paragraph();
+    settle_end_blank_now(text, &storage, &string, selection, &of_text);
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![&*string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(selection.location, 0)];
+    let last_line = start == end && start > 0;
+    let of_line: Option<Retained<AnyObject>> = if start < end {
+        msg_send![&*storage, attribute:NSParagraphStyleAttributeName, atIndex:start, effectiveRange:std::ptr::null_mut::<NSRange>()]
+    } else {
+        None
+    };
+    let paragraph = of_line.unwrap_or_else(|| {
+        let paragraph = if last_line { last_line_paragraph(&storage, &string, &of_text) } else { raw_paragraph() };
+        Retained::into_super(Retained::into_super(Retained::into_super(paragraph)))
+    });
+    let (font, ink) = (raw_font(), ink());
+    let (font, paragraph, ink): (&AnyObject, &AnyObject, &AnyObject) = (&font, &paragraph, &ink);
+    text.setTypingAttributes(&NSDictionary::from_slices(
+        &[NSFontAttributeName, NSParagraphStyleAttributeName, NSForegroundColorAttributeName],
+        &[font, paragraph, ink],
+    ));
+    if last_line {
+        lay_out_last_line(text, start);
+    }
+}
+
+/// The note as it is written: every character of the Markdown in one plain
+/// face, nothing hidden and nothing drawn over it. This is where a writer
+/// looks when the drawn note does not show why it looks the way it does.
+unsafe fn render_raw(text: &NSTextView, native: &MarkdownEditor) {
+    let ivars = native.ivars();
+    ivars.code_panels.borrow_mut().clear();
+    ivars.line_numbers.borrow_mut().clear();
+    ivars.list_labels.borrow_mut().clear();
+    ivars.quote_bars.borrow_mut().clear();
+    ivars.rule_bars.borrow_mut().clear();
+    ivars.block_cache.borrow_mut().take();
+    ivars.block_marks.borrow_mut().clear();
+    ivars.selected_blocks.borrow_mut().1.clear();
+    ivars.sides.borrow_mut().clear();
+    ivars.end_room.set(None);
+    ivars.selected_image.set(None);
+    for child in text.subviews() {
+        let drawn = child.isKindOfClass(InlineTable::class())
+            || child.isKindOfClass(TaskCheckbox::class())
+            || child.isKindOfClass(CodeLanguageButton::class())
+            || child.isKindOfClass(CodeCopyButton::class())
+            || child.isKindOfClass(InlineImage::class())
+            || child.isKindOfClass(HeadingPlaceholder::class());
+        if drawn {
+            child.removeFromSuperview();
+        } else if child.isKindOfClass(BlockHandle::class()) {
+            child.setHidden(true);
+        }
+    }
+    let source = text.string().to_string();
+    let _offsets = OffsetTable::new(&source);
+    let key = render_key(text, &source);
+    let Some(live) = text.textStorage() else {
+        return;
+    };
+    let styled = objc2_foundation::NSMutableAttributedString::initWithString(
+        objc2_foundation::NSMutableAttributedString::alloc(),
+        &text.string(),
+    );
+    let all = NSRange::new(0, styled.length());
+    let _undo_pause = UndoPause::new(text);
+    let paragraph = raw_paragraph();
+    styled.addAttribute_value_range(NSFontAttributeName, &raw_font(), all);
+    styled.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, all);
+    styled.addAttribute_value_range(NSForegroundColorAttributeName, &ink(), all);
+    // A blank line keeps the caret of a line of text (see `blank_paragraph`).
+    let blank = blank_paragraph(&paragraph);
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            styled.addAttribute_value_range(NSParagraphStyleAttributeName, &blank, utf16_range(&source, offset..offset + line.len()));
+        }
+        offset += line.len();
+    }
+    let selection: NSRange = msg_send![text, selectedRange];
+    settle_end_blank(&styled, &text.string(), &paragraph, caret_ends_note(all.length, selection));
+    apply_styles(&live, &styled, &source);
+    follow_raw_typing_attributes(text);
+    keep_end_row(text, true);
+    text.setNeedsDisplay(true);
+    mark_overlay(text).setNeedsDisplay(true);
+    ivars.rendered.set(Some(key));
+    // An empty structure: the gates have looked and stand aside.
+    *ivars.structure.borrow_mut() = Some((key.text, key.length, std::rc::Rc::new(hidden_atoms::Structure::new(Vec::new()))));
+    *ivars.links.borrow_mut() = Default::default();
+    native.follow_link();
+}
+
+/// Put `new` in place of the note's text, changing only the span that
+/// differs. Unlike `setString` this is one undoable edit: the undo history,
+/// the scroll position and a caret outside the changed span all stay.
+pub unsafe fn replace_document(text: &NSTextView, new: &str) {
+    let old = text.string().to_string();
+    let Some(storage) = text.textStorage().filter(|_| old != new) else {
+        return;
+    };
+    let prefix: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let suffix: usize = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let range = utf16_range(&old, prefix..old.len() - suffix);
+    let replacement = NSString::from_str(&new[prefix..new.len() - suffix]);
+    let selection: NSRange = msg_send![text, selectedRange];
+    text.breakUndoCoalescing();
+    let _own = OwnEdit::begin();
+    let allowed: bool = msg_send![text, shouldChangeTextInRange:range, replacementString:&*replacement];
+    if !allowed {
+        return;
+    }
+    let _: () = msg_send![&*storage, replaceCharactersInRange:range, withString:&*replacement];
+    let _: () = msg_send![text, didChangeText];
+    text.breakUndoCoalescing();
+    let grown = replacement.length() as isize - range.length as isize;
+    let moved = |offset: usize| {
+        if offset <= range.location {
+            offset
+        } else if offset >= range.location + range.length {
+            offset.saturating_add_signed(grown)
+        } else {
+            range.location + replacement.length()
+        }
+    };
+    let (start, end) = (moved(selection.location), moved(selection.location + selection.length));
+    text.setSelectedRange(NSRange::new(start, end - start));
+}
+
+/// Style only when the text, selection, focus or width differs from the last
+/// pass. For callers that poll; after any other change call `style_with_base`.
+pub unsafe fn style_if_changed(text: &NSTextView, base_directory: Option<&Path>) {
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    if is_native {
+        let native = &*(text as *const NSTextView as *const MarkdownEditor);
+        let source = text.string().to_string();
+        // Without a directory of its own a pass keeps the remembered one.
+        let same_base = base_directory.is_none_or(|base| native.ivars().base_directory.borrow().as_deref() == Some(base));
+        if same_base && native.ivars().rendered.get() == Some(render_key(text, &source)) {
+            return;
+        }
+    }
+    style_with_base(text, base_directory);
+}
+
+unsafe fn editor_focused(text: &NSTextView) -> bool {
+    text.window().is_some_and(|window| {
+        let responder: *mut AnyObject = msg_send![&*window, firstResponder];
+        responder == text as *const NSTextView as *mut AnyObject
+    })
+}
+
+unsafe fn render_key(text: &NSTextView, source: &str) -> RenderKey {
+    let selection: NSRange = msg_send![text, selectedRange];
+    // Moving the caret or a selection through the note changes nothing a
+    // pass draws, except on two kinds of line: a heading, whose hint shows
+    // while it is empty, and a fence, whose language the caret may be
+    // naming. Everywhere else the place of the caret is not part of the key.
+    let matters = selection.length == 0 && {
+        let caret = byte_for_utf16(source, selection.location);
+        let start = source[..caret].rfind('\n').map_or(0, |n| n + 1);
+        let end = source[caret..].find('\n').map_or(source.len(), |n| caret + n);
+        let line = &source[start..end];
+        line.contains('#') || line.contains("```") || line.contains("~~~")
+    };
+    RenderKey {
+        text: fingerprint(source),
+        length: source.len(),
+        selection: if matters { (selection.location, selection.length) } else { (usize::MAX, 0) },
+        focused: editor_focused(text),
+        editable: text.isEditable(),
+        windowed: text.window().is_some(),
+        width: text.bounds().size.width,
+        raw: raw_editor(text),
+    }
+}
+
+/// Copy the styled attributes onto the note, touching only the lines whose
+/// attributes differ. TextKit lays out again whatever a storage edit covers,
+/// even when the values are the same, so an untouched line keeps its layout.
+unsafe fn apply_styles(live: &NSTextStorage, styled: &objc2_foundation::NSMutableAttributedString, source: &str) {
+    if live.length() != styled.length() {
+        return;
+    }
+    let end_room = end_room_key();
+    let keys = [
+        NSFontAttributeName, NSForegroundColorAttributeName, NSBackgroundColorAttributeName,
+        NSLinkAttributeName, NSUnderlineStyleAttributeName, NSStrikethroughStyleAttributeName,
+        NSParagraphStyleAttributeName, NSKernAttributeName, &*end_room,
+    ];
+    // `wanted` holds the note's text from `shift` on.
+    let matches = |wanted: &objc2_foundation::NSAttributedString, shift: usize, range: NSRange| {
+        let end = range.location + range.length;
+        let mut cursor = range.location;
+        while cursor < end {
+            let (mut wanted_run, mut current_run) = (NSRange::new(0, 0), NSRange::new(0, 0));
+            let wanted: Retained<NSDictionary<NSString, AnyObject>> = msg_send![wanted, attributesAtIndex:cursor - shift, effectiveRange:&mut wanted_run];
+            let current: Retained<NSDictionary<NSString, AnyObject>> = msg_send![live, attributesAtIndex:cursor, effectiveRange:&mut current_run];
+            let same: bool = msg_send![&*wanted, isEqualToDictionary:&*current];
+            // The note may carry attributes this editor does not manage.
+            if !same && !keys.iter().all(|key| match (wanted.objectForKey(key), current.objectForKey(key)) {
+                (None, None) => true,
+                (Some(wanted), Some(current)) => msg_send![&*wanted, isEqual:&*current],
+                _ => false,
+            }) {
+                return false;
+            }
+            cursor = (shift + wanted_run.location + wanted_run.length)
+                .min(current_run.location + current_run.length)
+                .max(cursor + 1);
+        }
+        true
+    };
+    // One editing group per run of changed lines: a group reports a single
+    // range, and two distant lines in it would cover everything between them.
+    let mut editing = false;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let range = utf16_range(source, offset..offset + line.len());
+        offset += line.len();
+        let mut same = matches(styled, 0, range);
+        if !same {
+            // The note's storage substitutes fonts for characters its font
+            // lacks, some time after an edit. A line it has already fixed is
+            // unchanged too; what gets applied stays the unfixed style.
+            let fixed: Retained<objc2_foundation::NSMutableAttributedString> =
+                msg_send![&*styled.attributedSubstringFromRange(range), mutableCopy];
+            let _: () = msg_send![&*fixed, fixAttributesInRange:NSRange::new(0, range.length)];
+            same = matches(&fixed, range.location, range);
+        }
+        if same {
+            if std::mem::take(&mut editing) {
+                live.endEditing();
+            }
+            continue;
+        }
+        if !std::mem::replace(&mut editing, true) {
+            live.beginEditing();
+        }
+        RESTYLED_LINES.with(|lines| lines.set(lines.get() + 1));
+        // Clear old presentation, including links and the negative spacing
+        // on hidden heading markers that have become ordinary text.
+        for key in keys {
+            live.removeAttribute_range(key, range);
+        }
+        let end = range.location + range.length;
+        let mut cursor = range.location;
+        while cursor < end {
+            let mut run = NSRange::new(0, 0);
+            let wanted: Retained<NSDictionary<NSString, AnyObject>> = msg_send![styled, attributesAtIndex:cursor, effectiveRange:&mut run];
+            let next = (run.location + run.length).min(end).max(cursor + 1);
+            live.addAttributes_range(&wanted, NSRange::new(cursor, next - cursor));
+            cursor = next;
+        }
+    }
+    if editing {
+        live.endEditing();
+    }
+}
+
+/// A drag changes only the presentation. Keep all source ranges anchored to the
+/// original document until mouse-up, including the paragraph after the table.
+unsafe fn layout_markdown(text: &NSTextView, base_directory: Option<&Path>, preview: Option<TableSizePreview>) {
+    if table_cell_is_editing(text) || image_edit::interacting() {
+        return;
+    }
+    // Styling runs on every key and on a timer. A defect in it must not end
+    // the app; the text stays, drawn as the last finished pass left it.
+    guarded((), || render_markdown(text, base_directory, preview));
+}
+
+/// The height of a line of body text. A line of smaller glyphs alone, of
+/// inline code or of hidden syntax, is no lower than this.
+fn body_line_height() -> f64 {
+    thread_local! {
+        static HEIGHT: f64 = NSLayoutManager::new().defaultLineHeightForFont(&crate::font::regular(NOTE_FONT_SIZE));
+    }
+    HEIGHT.with(|height| *height)
+}
+
+/// The paragraph of body text: a line as tall as its text, room above each
+/// line but the note's first, and room below the paragraph.
+unsafe fn body_paragraph() -> Retained<NSMutableParagraphStyle> {
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setMinimumLineHeight(body_line_height());
+    paragraph.setLineSpacing(6.0);
+    paragraph.setParagraphSpacing(NOTE_PARAGRAPH_SPACING);
+    paragraph
+}
+
+/// The paragraph of a blank line among paragraphs `of_text`. An empty line
+/// is as tall as its line spacing makes it, and so is the caret on it. A
+/// blank line has that room before the line instead: its caret is that of a
+/// line of text and stands where the first character will, and the first
+/// character typed there moves neither that line nor those below.
+unsafe fn blank_paragraph(of_text: &NSParagraphStyle) -> Retained<NSMutableParagraphStyle> {
+    let blank: Retained<NSMutableParagraphStyle> = msg_send![of_text, mutableCopy];
+    blank.setParagraphSpacingBefore(of_text.lineSpacing());
+    blank.setLineSpacing(0.0);
+    blank
+}
+
+/// The caret stands at the very end of the note.
+fn caret_ends_note(length: usize, selection: NSRange) -> bool {
+    selection.length == 0 && selection.location == length
+}
+
+/// How far a blank line gives way to a caret below it: the room between two
+/// rows of the paragraph `of_text`.
+unsafe fn room_between_rows(of_text: &NSParagraphStyle) -> f64 {
+    of_text.lineSpacing() + of_text.paragraphSpacing()
+}
+
+/// The blank line that ends the note, where it is one that can give way to
+/// a caret below it (see `settle_end_blank`): its range and its paragraph.
+unsafe fn end_blank(storage: &objc2_foundation::NSAttributedString, string: &NSString, of_text: &NSParagraphStyle) -> Option<(NSRange, Retained<NSParagraphStyle>)> {
+    let length = string.length();
+    if length == 0 || storage.length() != length {
+        return None;
+    }
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(length - 1, 0)];
+    // The last line of the note is one line break and nothing else.
+    if start == 0 || written != start || end - start != 1 {
+        return None;
+    }
+    let current: Option<Retained<NSParagraphStyle>> = msg_send![storage, attribute:NSParagraphStyleAttributeName, atIndex:start, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    let current = current?;
+    let room = of_text.lineSpacing();
+    // A blank line as a pass styles it, in its row or lowered: not a line
+    // of code, and not one a table or a picture hides.
+    let blank = current.lineSpacing() == 0.0
+        && current.minimumLineHeight() == of_text.minimumLineHeight()
+        && current.maximumLineHeight() == of_text.maximumLineHeight()
+        && [room, room + room_between_rows(of_text)].contains(&current.paragraphSpacingBefore());
+    blank.then(|| (NSRange::new(start, end - start), current))
+}
+
+/// The blank line that ends the note stands lower than its row while the
+/// caret is on the empty line below it.
+///
+/// TextKit hangs the empty last line a row under the line above it, unless
+/// that line is one line break and nothing else: under such a line it hangs
+/// a line's height down. Below a blank line the caret would stand too high
+/// by the room between two rows, and the first character typed there would
+/// appear below it. So the blank line gives way by that room: nothing is
+/// drawn on it, and the caret below it stands where a typed line begins.
+///
+/// With the caret anywhere else the blank line is in its row, where a caret
+/// or a selection on it is drawn, and `keep_end_row` keeps the note as tall
+/// as it is with the line lowered.
+///
+/// A blank line that ends in a carriage return and a line feed is two
+/// characters and is placed like a line of text. The first line of a note
+/// takes no room before it and has none to give: see `settle_lone_blank`.
+///
+/// `of_text` is the paragraph of a line of text in this view. A styling
+/// pass calls this on what it styles; `settle_end_blank_now` is for a caret
+/// that moves between two passes.
+unsafe fn settle_end_blank(storage: &objc2_foundation::NSMutableAttributedString, string: &NSString, of_text: &NSParagraphStyle, caret_below: bool) {
+    let Some((line, current)) = end_blank(storage, string, of_text) else { return };
+    let room = of_text.lineSpacing();
+    let wanted = if caret_below { room + room_between_rows(of_text) } else { room };
+    if current.paragraphSpacingBefore() != wanted {
+        let moved: Retained<NSMutableParagraphStyle> = msg_send![&*current, mutableCopy];
+        moved.setParagraphSpacingBefore(wanted);
+        storage.addAttribute_value_range(NSParagraphStyleAttributeName, &moved, line);
+    }
+}
+
+/// A note that is one line break and nothing else stands lower while the
+/// caret is on its second line.
+///
+/// The first line of a note takes no room before it and cannot give way as
+/// `settle_end_blank` has a blank line do. Nothing is drawn on that line
+/// either, so the room above the note grows instead, by as much. Only the
+/// note editor is moved: another view has an inset of its own.
+unsafe fn settle_lone_blank(text: &NSTextView, string: &NSString, of_text: &NSParagraphStyle, caret_below: bool) {
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    if !is_native {
+        return;
+    }
+    let lone = caret_below && string.length() == 1 && {
+        let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+        let _: () = msg_send![string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(0, 0)];
+        written == 0 && end == 1
+    };
+    let top = EDITOR_TOP_INSET + if lone { room_between_rows(of_text) } else { 0.0 };
+    if text.textContainerInset().height != top {
+        text.setTextContainerInset(NSSize::new(EDITOR_INSET, top));
+    }
+}
+
+/// `settle_end_blank`, `settle_end_mark` and `settle_lone_blank` on the note
+/// itself, for a caret that moved between two passes.
+unsafe fn settle_end_blank_now(text: &NSTextView, storage: &NSTextStorage, string: &NSString, selection: NSRange, of_text: &NSParagraphStyle) {
+    // While a change of the text is still being worked in, the pass that
+    // follows it settles the line.
+    let pending: usize = msg_send![storage, editedMask];
+    if pending != 0 {
+        return;
+    }
+    let caret_below = caret_ends_note(string.length(), selection);
+    settle_lone_blank(text, string, of_text, caret_below);
+    let _pause = UndoPause::new(text);
+    settle_end_mark(storage, string, of_text, caret_below);
+    settle_end_blank(storage, string, of_text, caret_below);
+}
+
+/// The paragraph of the empty line that ends the note: of the caret drawn
+/// there, and of what is typed there until a pass styles it. `of_text` is
+/// the paragraph of a line of text in this view.
+///
+/// TextKit places that line by this paragraph and by the line above it.
+/// Under a line that is one line break and nothing else it stands one line
+/// of this paragraph down, its line spacing counted in as height: the
+/// paragraph of a blank line has none, and the caret is as tall as a line
+/// of text. Under any other line it stands below that line's line spacing
+/// and paragraph spacing and the room before this paragraph, while a typed
+/// paragraph stands below the paragraph spacing and its own room. The room
+/// before makes up for the line spacing the line above lacks: a blank line,
+/// a closing fence and a rule have none.
+unsafe fn last_line_paragraph(storage: &objc2_foundation::NSAttributedString, string: &NSString, of_text: &NSParagraphStyle) -> Retained<NSMutableParagraphStyle> {
+    let length = string.length();
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(length - 1, 0)];
+    if written == start {
+        return blank_paragraph(of_text);
+    }
+    let above: Option<Retained<NSParagraphStyle>> = msg_send![storage, attribute:NSParagraphStyleAttributeName, atIndex:length - 1, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    let room = of_text.lineSpacing();
+    let spacing = above.map_or(room, |above| above.lineSpacing()).min(room);
+    let paragraph: Retained<NSMutableParagraphStyle> = msg_send![of_text, mutableCopy];
+    paragraph.setLineSpacing(spacing);
+    paragraph.setParagraphSpacingBefore(room - spacing);
+    paragraph
+}
+
+/// The face and the paragraph of the empty line that ends a drawn note, for
+/// a caret on it: one more line of the code above it, or a paragraph that
+/// can follow the line above (see `last_line_paragraph`). The note ends
+/// with a line break.
+unsafe fn end_row_attributes(storage: &objc2_foundation::NSAttributedString, string: &NSString) -> (Retained<NSFont>, Retained<NSParagraphStyle>) {
+    let above = string.length() - 1;
+    let attribute = |key: &NSString| -> Option<Retained<AnyObject>> { msg_send![storage, attribute:key, atIndex:above, effectiveRange:std::ptr::null_mut::<NSRange>()] };
+    // The line break of a line of code has the face of the code.
+    let code = attribute(NSFontAttributeName).and_then(|font| font.downcast::<NSFont>().ok()).filter(|font| font.pointSize() >= 1.0 && font.isFixedPitch());
+    let face = code.clone().unwrap_or_else(|| crate::font::regular(NOTE_FONT_SIZE));
+    let paragraph = code
+        .and_then(|_| attribute(NSParagraphStyleAttributeName))
+        .and_then(|paragraph| paragraph.downcast::<NSParagraphStyle>().ok())
+        .unwrap_or_else(|| Retained::into_super(last_line_paragraph(storage, string, &body_paragraph())));
+    (face, paragraph)
+}
+
+/// TextKit lays the empty last line out from the typing attributes while
+/// the caret stands on it: once more when they changed under that caret.
+/// `at` is that line.
+unsafe fn lay_out_last_line(text: &NSTextView, at: usize) {
+    if let (Some(manager), Some(fragment)) = (text.textLayoutManager(), layout_fragment(text, at - 1)) {
+        manager.invalidateLayoutForRange(&fragment.rangeInElement());
+    }
+}
+
+/// The empty line that ends the note is laid out for a caret elsewhere as
+/// it is for a caret on it, so that the note is as tall either way: a note
+/// that grew and shrank with the caret would move in its window whenever it
+/// is scrolled to its end.
+///
+/// TextKit lays that line out from the typing attributes only while the
+/// caret is on it. At any other time, under a line that is one line break
+/// and nothing else, it takes the default paragraph of the text view, in a
+/// face of its own that is no taller than a line of the note. So the
+/// default paragraph is the one of a caret on that line, and names the
+/// height of that caret's line. Under a line that is written on TextKit
+/// takes the face and the paragraph of that line's break instead: see
+/// `settle_end_face` and `settle_end_mark`.
+///
+/// A blank line above has given way to that caret and is in its row at any
+/// other time (see `settle_end_blank`). Under such a line TextKit counts
+/// the line spacing of the empty line twice, into where it stands and into
+/// how tall it is: half of what the blank line gives way by, as line
+/// spacing, leaves the foot of the note where it is with the caret on the
+/// line.
+unsafe fn keep_end_row(text: &NSTextView, raw: bool) {
+    let Some(storage) = text.textStorage() else { return };
+    let string = text.string();
+    let length = string.length();
+    if length == 0 || storage.length() != length {
+        return;
+    }
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![&*string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(length, 0)];
+    // Without a line break at its end the note has no such line.
+    if start != length {
+        return;
+    }
+    let of_text = if raw { raw_paragraph() } else { body_paragraph() };
+    let (face, on_it): (Retained<NSFont>, Retained<NSParagraphStyle>) = if raw {
+        (raw_font(), Retained::into_super(last_line_paragraph(&storage, &string, &of_text)))
+    } else {
+        end_row_attributes(&storage, &string)
+    };
+    let stand_in: Retained<NSMutableParagraphStyle> = msg_send![&*on_it, mutableCopy];
+    if stand_in.minimumLineHeight() == 0.0 {
+        stand_in.setMinimumLineHeight(NSLayoutManager::new().defaultLineHeightForFont(&face));
+    }
+    if end_blank(&storage, &string, &of_text).is_some() {
+        stand_in.setLineSpacing(room_between_rows(&of_text) / 2.0);
+    }
+    if text.defaultParagraphStyle().is_none_or(|current| !current.isEqual(Some(&stand_in))) {
+        text.setDefaultParagraphStyle(Some(&stand_in));
+    }
+}
+
+/// The last line of the note, where it is written on and ends with a line
+/// break: where it starts, where its text ends and where the note ends.
+unsafe fn written_end_line(storage: &objc2_foundation::NSAttributedString, string: &NSString) -> Option<(usize, usize, usize)> {
+    let length = string.length();
+    if length == 0 || storage.length() != length {
+        return None;
+    }
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(length - 1, 0)];
+    (start < written && written < end).then_some((start, written, end))
+}
+
+/// The line break that ends the note has the face of what is typed after
+/// it, unless that is code or the line break is hidden.
+///
+/// With the caret elsewhere TextKit lays the empty line under a line that
+/// is written on out in the face and the paragraph of that line's break
+/// (see `keep_end_row`). Under a heading the empty line would be as tall as
+/// the heading, and the note taller than with the caret on that line.
+unsafe fn settle_end_face(storage: &objc2_foundation::NSMutableAttributedString, string: &NSString) {
+    let Some((_, written, end)) = written_end_line(storage, string) else { return };
+    let face: Option<Retained<NSFont>> = msg_send![storage, attribute:NSFontAttributeName, atIndex:end - 1, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    let of_text = crate::font::regular(NOTE_FONT_SIZE);
+    if face.is_some_and(|face| face.pointSize() >= 1.0 && !face.isFixedPitch() && !face.isEqual(Some(&of_text))) {
+        storage.addAttribute_value_range(NSFontAttributeName, &of_text, NSRange::new(written, end - written));
+    }
+}
+
+/// The editor's own attribute on the line that ends the note: how much room
+/// after it `settle_end_mark` has added.
+fn end_room_key() -> Retained<NSString> {
+    NSString::from_str("StologyEndRoom")
+}
+
+/// A line of a fixed height that ends the note holds the empty line below
+/// it as low with the caret elsewhere as with the caret on that line. Such
+/// lines are a rule, a closing fence, and the hidden line of a table or a
+/// picture that no blank line follows.
+///
+/// With the caret on it the empty line is a line of text, the room between
+/// two lines below that line (see `last_line_paragraph`). At any other time
+/// TextKit lays it out as one more line of the rule, the fence or the
+/// hidden line, right under it and no taller, and the note would be shorter
+/// (see `keep_end_row`). Room after the line makes up for that: nothing but
+/// the empty line follows it. The room is added to what the line has of its
+/// own, and the line says how much of it is this.
+unsafe fn settle_end_mark(storage: &objc2_foundation::NSMutableAttributedString, string: &NSString, of_text: &NSParagraphStyle, caret_below: bool) {
+    let Some((start, _, end)) = written_end_line(storage, string) else { return };
+    let current: Option<Retained<NSParagraphStyle>> = msg_send![storage, attribute:NSParagraphStyleAttributeName, atIndex:start, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    let Some(current) = current else { return };
+    let line = current.maximumLineHeight();
+    if line == 0.0 || current.minimumLineHeight() != line {
+        return;
+    }
+    let key = end_room_key();
+    let held: Option<Retained<objc2_foundation::NSNumber>> = msg_send![storage, attribute:&*key, atIndex:start, effectiveRange:std::ptr::null_mut::<NSRange>()];
+    let held = held.map_or(0.0, |held| held.doubleValue());
+    // What the caret's line stands lower by and is taller by.
+    let short = of_text.lineSpacing() - current.lineSpacing() + of_text.minimumLineHeight() - line;
+    let wanted = if caret_below { 0.0 } else { short.max(0.0) };
+    if held == wanted {
+        return;
+    }
+    let range = NSRange::new(start, end - start);
+    let moved: Retained<NSMutableParagraphStyle> = msg_send![&*current, mutableCopy];
+    moved.setParagraphSpacing(current.paragraphSpacing() - held + wanted);
+    storage.addAttribute_value_range(NSParagraphStyleAttributeName, &moved, range);
+    if wanted > 0.0 {
+        storage.addAttribute_value_range(&key, &objc2_foundation::NSNumber::new_f64(wanted), range);
+    } else {
+        storage.removeAttribute_range(&key, range);
+    }
+}
+
+fn ink() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.094, 0.149, 1.0)
+}
+
+/// What is typed at the caret looks like the visible text it joins, in the
+/// paragraph it is typed in. Text an input method is still composing gets
+/// no styling pass, so it has to arrive in its final form; and the caret on
+/// an empty last line is drawn from these attributes alone.
+unsafe fn follow_typing_attributes(text: &NSTextView) {
+    let Some(storage) = text.textStorage() else { return };
+    let string = text.string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    if selection.location.saturating_add(selection.length) > string.length() || storage.length() != string.length() {
+        return;
+    }
+    // The blank line that ends the note is in its place before its
+    // paragraph is read (see `settle_end_blank`).
+    settle_end_blank_now(text, &storage, &string, selection, &body_paragraph());
+    let (mut start, mut end, mut written) = (0usize, 0usize, 0usize);
+    let _: () = msg_send![&*string, getLineStart:&mut start, end:&mut end, contentsEnd:&mut written, forRange:NSRange::new(selection.location, 0)];
+    let attribute = |key: &NSString, index: usize| -> Option<Retained<AnyObject>> {
+        msg_send![&*storage, attribute:key, atIndex:index, effectiveRange:std::ptr::null_mut::<NSRange>()]
+    };
+    let font = |index: usize| -> Option<Retained<NSFont>> { attribute(NSFontAttributeName, index).and_then(|font| font.downcast::<NSFont>().ok()) };
+    // A character the writer sees: not hidden syntax, nor the glyph that
+    // keeps the height of a hidden heading line.
+    let visible = |index: &usize| {
+        let kern: Option<Retained<objc2_foundation::NSNumber>> = attribute(NSKernAttributeName, *index).and_then(|kern| kern.downcast().ok());
+        font(*index).is_some_and(|font| font.pointSize() >= 1.0) && kern.is_none_or(|kern| kern.doubleValue() >= 0.0)
+    };
+    let before = (selection.location > start).then(|| selection.location - 1);
+    let after = (selection.location < written).then_some(selection.location);
+    // Typed text joins what stands before the caret; text typed over a
+    // selection takes the place of its first character.
+    let joined = if selection.length == 0 { before.filter(visible).or(after.filter(visible)) } else { after.filter(visible).or(before.filter(visible)) };
+    let mut keys: Vec<&NSString> = Vec::new();
+    let mut values: Vec<Retained<AnyObject>> = Vec::new();
+    // An empty last line has no character at all (see `end_row_attributes`).
+    let last_line = start == end && start > 0;
+    let end_row = last_line.then(|| end_row_attributes(&storage, &string));
+    match joined {
+        Some(index) => {
+            for key in [NSFontAttributeName, NSForegroundColorAttributeName, NSBackgroundColorAttributeName, NSStrikethroughStyleAttributeName, NSUnderlineStyleAttributeName, NSLinkAttributeName] {
+                if let Some(value) = attribute(key, index) {
+                    keys.push(key);
+                    values.push(value);
+                }
+            }
+        }
+        // Nothing visible on the line. The glyph kept on a hidden heading
+        // line has the font of the heading. The line break has the font and
+        // the colour of its block, code or quote.
+        None => {
+            let kept = before.and_then(font).filter(|font| font.pointSize() >= 1.0);
+            let ending = (written < end).then_some(written).filter(visible);
+            let typed = kept.or_else(|| ending.and_then(font)).or_else(|| end_row.as_ref().map(|(face, _)| face.clone())).unwrap_or_else(|| crate::font::regular(NOTE_FONT_SIZE));
+            let colour = ending.and_then(|index| attribute(NSForegroundColorAttributeName, index)).unwrap_or_else(|| Retained::into_super(Retained::into_super(ink())));
+            keys.extend([NSFontAttributeName, NSForegroundColorAttributeName]);
+            values.extend([Retained::into_super(Retained::into_super(typed)), colour]);
+        }
+    }
+    // A format waiting for the next text shows on a syllable being composed.
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    let waiting = if is_native { (*(text as *const NSTextView as *const MarkdownEditor)).pending_formats() } else { None };
+    for format in waiting.unwrap_or_default() {
+        let one = || Retained::into_super(Retained::into_super(Retained::into_super(objc2_foundation::NSNumber::new_isize(1))));
+        match format {
+            Treatment::Strike | Treatment::Underline => {
+                let key = if format == Treatment::Strike { NSStrikethroughStyleAttributeName } else { NSUnderlineStyleAttributeName };
+                if !keys.iter().any(|known| known.isEqualToString(key)) {
+                    keys.push(key);
+                    values.push(one());
+                }
+            }
+            _ => {
+                let Some(index) = keys.iter().position(|key| key.isEqualToString(NSFontAttributeName)) else { continue };
+                let Ok(font) = values[index].clone().downcast::<NSFont>() else { continue };
+                let styled = match format {
+                    Treatment::Code => NSFont::monospacedSystemFontOfSize_weight(14.0, 0.0),
+                    Treatment::Bold => font_with_trait(&font, NSFontTraitMask::BoldFontMask),
+                    _ => font_with_trait(&font, NSFontTraitMask::ItalicFontMask),
+                };
+                values[index] = Retained::into_super(Retained::into_super(styled));
+            }
+        }
+    }
+    // Use the font’s native spacing for both marked and committed text. Extra
+    // tracking offsets the first jamo from the preceding insertion point.
+    // The paragraph is that of the line; the first character of a line
+    // decides it, and typed text may become that character. The empty last
+    // line has none (see `end_row_attributes`).
+    let of_line = if start < end { attribute(NSParagraphStyleAttributeName, start) } else { None };
+    keys.push(NSParagraphStyleAttributeName);
+    values.push(of_line.unwrap_or_else(|| match end_row {
+        Some((_, paragraph)) => Retained::into_super(Retained::into_super(paragraph)),
+        None => Retained::into_super(Retained::into_super(Retained::into_super(body_paragraph()))),
+    }));
+    let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
+    // A single Korean keystroke can replace the last syllable and insert
+    // the next. Keep the insertion point's attributes when they still fit.
+    let attributes = NSDictionary::from_slices(&keys, &values);
+    if !text.typingAttributes().isEqualToDictionary(&attributes) {
+        text.setTypingAttributes(&attributes);
+    }
+    if last_line {
+        lay_out_last_line(text, start);
+    }
+}
+
+// The drag preview has its own text storage and can render while the live
+// editor holds its overlays stable for mouse tracking.
+unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, preview: Option<TableSizePreview>) {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked {
+        return;
+    }
+    let is_native: bool = msg_send![text, isKindOfClass:MarkdownEditor::class()];
+    let native = is_native.then(|| &*(text as *const NSTextView as *const MarkdownEditor));
+    if let Some(native) = native.filter(|native| native.raw()) {
+        return render_raw(text, native);
+    }
+    let remembered_base = native.and_then(|n| n.ivars().base_directory.borrow().clone());
+    let base_directory = base_directory.or(remembered_base.as_deref());
+    if let Some(native) = native {
+        *native.ivars().base_directory.borrow_mut() = base_directory.map(Path::to_path_buf);
+        native.ivars().code_panels.borrow_mut().clear();
+        native.ivars().line_numbers.borrow_mut().clear();
+        native.ivars().list_labels.borrow_mut().clear();
+        native.ivars().quote_bars.borrow_mut().clear();
+        native.ivars().rule_bars.borrow_mut().clear();
+        native.ivars().block_cache.borrow_mut().take();
+        native.ivars().end_room.set(None);
+    }
+    let source = text.string().to_string();
+    let _offsets = OffsetTable::new(&source);
+    let key = render_key(text, &source);
+    let source_mark = key.text;
+    let grid_focus = text.window().and_then(|w| w.firstResponder()).and_then(|r| r.downcast::<InlineTable>().ok()).filter(|v|v.superview().is_some_and(|p|std::ptr::eq(&*p,text as &NSView))).map(|v| {
+        (v.ivars().range.get().location,v.cells().iter().filter(|c|c.ivars().selected.get()).map(|c|c.position()).collect::<Vec<_>>())
+    });
+    // Tables, checkboxes and code buttons from the last pass are used again
+    // where they still fit; building them costs more than styling the text.
+    let mut old_tables: Vec<Retained<InlineTable>> = Vec::new();
+    let mut old_tasks: std::collections::VecDeque<Retained<TaskCheckbox>> = Default::default();
+    let mut old_languages: Vec<Retained<CodeLanguageButton>> = Vec::new();
+    let mut old_copies: std::collections::VecDeque<Retained<CodeCopyButton>> = Default::default();
+    for child in text.subviews() {
+        let child = match child.downcast::<InlineTable>() { Ok(view) => { old_tables.push(view); continue } Err(child) => child };
+        let child = match child.downcast::<TaskCheckbox>() { Ok(view) => { old_tasks.push_back(view); continue } Err(child) => child };
+        let child = match child.downcast::<CodeLanguageButton>() { Ok(view) => { old_languages.push(view); continue } Err(child) => child };
+        let child = match child.downcast::<CodeCopyButton>() { Ok(view) => { old_copies.push_back(view); continue } Err(child) => child };
+        let inline: bool = msg_send![&*child, isKindOfClass: InlineImage::class()];
+        let placeholder: bool = msg_send![&*child, isKindOfClass: HeadingPlaceholder::class()];
+        if inline || placeholder {
+            child.removeFromSuperview();
+        }
+    }
+    let Some(live) = text.textStorage() else {
+        return;
+    };
+    // Style a detached copy; only the lines that come out different are
+    // copied onto the note afterwards.
+    let storage = objc2_foundation::NSMutableAttributedString::initWithString(
+        objc2_foundation::NSMutableAttributedString::alloc(),
+        &text.string(),
+    );
+    let selection: NSRange = msg_send![text, selectedRange];
+    let focused = editor_focused(text);
+    let all = NSRange::new(0, source.encode_utf16().count());
+    let base = crate::font::regular(NOTE_FONT_SIZE);
+    let ink = ink();
+    let indigo = NSColor::colorWithSRGBRed_green_blue_alpha(0.31, 0.275, 0.898, 1.0);
+    let secondary = NSColor::colorWithSRGBRed_green_blue_alpha(0.40, 0.42, 0.50, 1.0);
+    let paper = NSColor::colorWithSRGBRed_green_blue_alpha(0.957, 0.961, 0.980, 1.0);
+    let mono = NSFont::monospacedSystemFontOfSize_weight(14.0, 0.0);
+
+    // Disable undo registration for presentation changes only. Do not clear the
+    // undo manager, which contains the user's character edits and IME commits.
+    let undo_pause = UndoPause::new(text);
+    storage.addAttribute_value_range(NSFontAttributeName, &base, all);
+    let paragraph = body_paragraph();
+    storage.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, all);
+    // A blank line keeps the caret of a line of text (see `blank_paragraph`).
+    let blank = blank_paragraph(&paragraph);
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            storage.addAttribute_value_range(NSParagraphStyleAttributeName, &blank, utf16_range(&source, offset..offset + line.len()));
+        }
+        offset += line.len();
+    }
+    storage.addAttribute_value_range(NSForegroundColorAttributeName, &ink, all);
+    let blocks = markdown_shortcuts::blocks(&source);
+    for block in blocks.iter().filter(|block| block.quote_depth > 0) {
+        storage.addAttribute_value_range(
+            NSForegroundColorAttributeName, &secondary,
+            utf16_range(&source, block.bytes.clone()),
+        );
+    }
+    let all_spans = spans(&source);
+    let syntax = line_syntax(&source, &all_spans);
+    let rules: Vec<Range<usize>> = all_spans.iter()
+        .filter(|span| span.treatment == Treatment::Rule)
+        .map(|span| span.bytes.clone())
+        .collect();
+    let caret_heading = heading_in(&source, &all_spans, selection);
+    let links = link_sources(&source, &all_spans);
+    for span in all_spans {
+        let range = utf16_range(&source, span.bytes.clone());
+        if range.length == 0 {
+            continue;
+        }
+        match span.treatment {
+            Treatment::Heading(level) => {
+                let size = heading_size(level);
+                storage.addAttribute_value_range(
+                    NSFontAttributeName,
+                    &crate::font::bold(size),
+                    range,
+                );
+            }
+            Treatment::Bold => apply_font_trait(&storage, range, NSFontTraitMask::BoldFontMask),
+            Treatment::Italic => apply_font_trait(&storage, range, NSFontTraitMask::ItalicFontMask),
+            Treatment::Strike | Treatment::Underline => {
+                let one = objc2_foundation::NSNumber::new_isize(1);
+                let key = if span.treatment == Treatment::Underline {
+                    NSUnderlineStyleAttributeName
+                } else {
+                    NSStrikethroughStyleAttributeName
+                };
+                storage.addAttribute_value_range(key, &one, range);
+            }
+            Treatment::Code | Treatment::CodeBlock | Treatment::Table => {
+                storage.addAttribute_value_range(NSFontAttributeName, &mono, range);
+                storage.addAttribute_value_range(NSBackgroundColorAttributeName, &paper, range);
+            }
+            // Quote color is applied from committed visual blocks below the
+            // base attributes, before inline colors, rather than parser spans.
+            Treatment::Quote => {}
+            Treatment::List => {}
+            Treatment::Link(url) => {
+                storage.addAttribute_value_range(NSForegroundColorAttributeName, &indigo, range);
+                if native.is_some() && text.isEditable() {
+                    // In the note a click on a link puts the caret there, and
+                    // the box under the link opens it. A link attribute would
+                    // take the click, over the hidden address as well.
+                    storage.addAttribute_value_range(NSUnderlineStyleAttributeName, &objc2_foundation::NSNumber::new_isize(1), range);
+                } else if url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("mailto:")
+                {
+                    storage.addAttribute_value_range(
+                        NSLinkAttributeName,
+                        &NSString::from_str(&url),
+                        range,
+                    );
+                }
+            }
+            Treatment::Image => {
+                storage.addAttribute_value_range(NSForegroundColorAttributeName, &indigo, range)
+            }
+            Treatment::Rule => {
+                storage.addAttribute_value_range(NSForegroundColorAttributeName, &secondary, range)
+            }
+        }
+    }
+    // SUIT draws directional arrows as chevrons. Substitute only those glyphs,
+    // preserving the surrounding run's size and weight.
+    let manager = NSFontManager::sharedFontManager(MainThreadMarker::new().unwrap());
+    for (offset, ch) in source.char_indices().filter(|(_, ch)| "→←↔⇒⇐⇔".contains(*ch)) {
+        let range = utf16_range(&source, offset..offset + ch.len_utf8());
+        let current: Retained<NSFont> = msg_send![&*storage, attribute:NSFontAttributeName, atIndex:range.location, effectiveRange:std::ptr::null_mut::<NSRange>()];
+        let fallback = NSFont::systemFontOfSize(current.pointSize());
+        let fallback = manager.convertFont_toHaveTrait(&fallback, manager.traitsOfFont(&current));
+        storage.addAttribute_value_range(NSFontAttributeName, &fallback, range);
+    }
+    for rule in &rules {
+        let range = utf16_range(&source, rule.clone());
+        conceal(&storage, range, false);
+        // Hidden marker glyphs must not collapse the rule's line or pull the
+        // following empty paragraph's caret onto the divider.
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setMinimumLineHeight(24.0);
+        paragraph.setMaximumLineHeight(24.0);
+        paragraph.setParagraphSpacing(8.0);
+        storage.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
+    }
+    for token in code_highlight::highlight_markdown(&source) {
+        let [r, g, b] = token.rgb;
+        storage.addAttribute_value_range(
+            NSForegroundColorAttributeName,
+            &NSColor::colorWithSRGBRed_green_blue_alpha(
+                r as f64 / 255.0,
+                g as f64 / 255.0,
+                b as f64 / 255.0,
+                1.0,
+            ),
+            utf16_range(&source, token.bytes),
+        );
+    }
+    let mut hidden = syntax.hidden();
+    for (index, block) in blocks.iter().enumerate() {
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setFirstLineHeadIndent(block.indent);
+        paragraph.setHeadIndent(block.indent);
+        paragraph.setMinimumLineHeight(body_line_height());
+        paragraph.setLineSpacing(6.0);
+        if block.is_list {
+            // Only reserve space when another item follows. Keeping it after
+            // the paragraph also keeps custom markers on the first text row.
+            if blocks.get(index + 1).is_some_and(|next| {
+                next.is_list && next.bytes.start == block.bytes.end
+            }) {
+                paragraph.setParagraphSpacing(NOTE_LIST_SPACING);
+            }
+        } else {
+            paragraph.setParagraphSpacing(NOTE_PARAGRAPH_SPACING);
+        }
+        storage.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &paragraph,
+            utf16_range(&source, block.bytes.clone()),
+        );
+        hidden.push(block.prefix.clone());
+    }
+    conceal_editable_syntax(&storage, &source, hidden);
+    let codes = code_blocks(&source);
+    for code in &codes {
+        let paragraph = NSMutableParagraphStyle::new();
+        paragraph.setHeadIndent(48.0);
+        paragraph.setFirstLineHeadIndent(48.0);
+        paragraph.setTailIndent(-16.0);
+        storage.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &paragraph,
+            utf16_range(&source, code.bytes.clone()),
+        );
+        for (fence, height) in [(&code.open, 38.0), (&code.close, 14.0)] {
+            if fence.is_empty() {
+                continue;
+            }
+            let range = utf16_range(&source, fence.clone());
+            conceal(&storage, range, false);
+            let p = NSMutableParagraphStyle::new();
+            p.setMinimumLineHeight(height);
+            p.setMaximumLineHeight(height);
+            storage.addAttribute_value_range(NSParagraphStyleAttributeName, &p, range);
+        }
+    }
+    let body = (text.bounds().size.width - 2.0 * EDITOR_INSET - 8.0).max(80.0);
+    let mut image_specs = inline_images(&source, base_directory, body);
+    let mut tables = table_previews(&source);
+    if let Some(size) = &preview {
+        for table in tables.iter_mut().filter(|table| table.bytes.start == size.start) {
+            size.apply(table);
+        }
+    }
+    let handle_room = if text.isEditable() { TABLE_HANDLE_SIZE } else { 0.0 };
+    let sides = arrange_rows(&source, &mut image_specs, &mut tables, body, handle_room);
+    // The hidden syntax of this very text, for the gates that keep it whole.
+    let structure = native.filter(|_| preview.is_none() && text.isEditable()).map(|_| {
+        let drawn: Vec<DrawnImage> = image_specs.iter()
+            .map(|spec| (spec.link.bytes.clone(), spec.separator.clone()))
+            .collect();
+        let grids: Vec<Range<usize>> = tables.iter()
+            .map(|table| table.bytes.start..table.separator_line(&source).map_or(table.bytes.end, |line| line.end))
+            .collect();
+        let naming = (selection.length == 0).then(|| byte_for_utf16(&source, selection.location));
+        std::rc::Rc::new(note_atoms(&source, &syntax, &blocks, &codes, &grids, &rules, &drawn, naming))
+    });
+    for side in &sides {
+        adjust_paragraphs(&storage, &source, side.bytes.clone(), |style| {
+            style.setFirstLineHeadIndent(style.firstLineHeadIndent() + side.left);
+            style.setHeadIndent(style.headIndent() + side.left);
+            if let Some(right) = side.right {
+                style.setTailIndent(right + style.tailIndent().min(0.0));
+            }
+        });
+    }
+    // The blank line Markdown needs after an attachment is not a writing row.
+    // When it ends the note, TextKit still hangs the end-of-document caret
+    // line below it; `terminal` lets that offset count toward the reserved room.
+    let mut terminal = None;
+    for spec in &image_specs {
+        conceal(&storage, spec.range, true);
+        style_anchor(&storage, spec.range, spec.spacing);
+        if let Some(separator) = &spec.separator {
+            let range = utf16_range(&source, separator.clone());
+            if text.isEditable() && separator.end == source.len() && spec.spacing > 0.0 {
+                terminal = Some((spec.range, spec.spacing, range.location));
+            }
+            conceal(&storage, range, true);
+        }
+    }
+    for table in &tables {
+        conceal(&storage, utf16_range(&source, table.bytes.clone()), true);
+        if let Some(separator) = table.separator_line(&source) {
+            let range = utf16_range(&source, separator.clone());
+            if text.isEditable() && separator.end == source.len() && table.spacing > 0.0 {
+                terminal = Some((table.anchor(&source), table.spacing, range.location));
+            }
+            conceal(&storage, range, true);
+        }
+        style_anchor(&storage, table.anchor(&source), table.spacing);
+    }
+    // The end of the note is laid out alike wherever the caret is (see
+    // `keep_end_row`), and the blank line that ends it gives way to a caret
+    // on the empty line below it.
+    let (string, caret_below) = (text.string(), caret_ends_note(all.length, selection));
+    settle_end_face(&storage, &string);
+    settle_end_mark(&storage, &string, &body_paragraph(), caret_below);
+    settle_end_blank(&storage, &string, &body_paragraph(), caret_below);
+    apply_styles(&live, &storage, &source);
+    // Later corrections depend on the laid-out note and go straight to it.
+    let storage = live;
+    let caret = byte_for_utf16(&source, selection.location);
+    follow_typing_attributes(text);
+    keep_end_row(text, false);
+    // Attribute edits can invalidate multiple downstream TextKit 2 fragments.
+    // Complete that reflow synchronously before attaching views to fragments.
+    if let Some(manager) = text.textLayoutManager() {
+        if let Some(content) = manager.textContentManager() {
+            let document = content.documentRange();
+            manager.ensureLayoutForRange(&document);
+            if let Some((anchor, spacing, separator)) = terminal {
+                // The caret line hangs below the hidden separator. Take what
+                // it stands lower than a typed line would out of the room, so
+                // the first typed character stays where the empty caret was.
+                if let Some(fragment) = layout_fragment(text, separator) {
+                    let lines = fragment.textLineFragments();
+                    if lines.count() > 1 {
+                        // Where that line stands once the caret is on it,
+                        // whatever line the caret is on while this pass runs
+                        // (see `last_line_paragraph`): a line's height below
+                        // a separator of one line break, the room before a
+                        // paragraph below one of two. A typed line starts
+                        // below its 6pt line spacing; the caret line does not.
+                        let first = lines.firstObject().unwrap();
+                        let top = first.typographicBounds();
+                        let caret_line = top.origin.y + if first.characterRange().length == 1 { body_line_height() } else { top.size.height + 6.0 };
+                        let inset = caret_line - 6.0;
+                        style_anchor(&storage, anchor, spacing - inset);
+                        if let Some(native) = native {
+                            native.ivars().end_room.set(Some((anchor, spacing)));
+                        }
+                        manager.ensureLayoutForRange(&document);
+                    }
+                }
+            }
+            // A side block shorter than its attachment still ends the row
+            // below it. Later rows only move down, so one pass is enough.
+            let mut grown = false;
+            for side in &sides {
+                let Some(top) = layout_fragment_rect(text, side.anchor) else { continue };
+                let end = utf16_offset(&source, side.bytes.end);
+                let bottom = if side.bytes.end < source.len() {
+                    layout_fragment_rect(text, end).map(|r| r.origin.y)
+                } else if source.ends_with('\n') {
+                    // The note ends here: the empty caret line follows the
+                    // spacing, 6pt above where a typed line would start.
+                    layout_fragment(text, end.saturating_sub(1)).and_then(|fragment| {
+                        let line = fragment.textLineFragments().lastObject()?.typographicBounds();
+                        Some(text.textContainerOrigin().y + fragment.layoutFragmentFrame().origin.y + line.origin.y - 6.0)
+                    })
+                } else {
+                    layout_fragment_rect(text, end.saturating_sub(1)).map(|r| r.origin.y + r.size.height)
+                };
+                let missing = bottom.map_or(0.0, |bottom| top.origin.y + side.reserve - bottom);
+                if missing > 0.5 {
+                    let content = source[side.bytes.clone()].trim_end_matches(['\r', '\n']);
+                    let last = side.bytes.start + content.rfind('\n').map_or(0, |n| n + 1);
+                    adjust_paragraphs(&storage, &source, last..side.bytes.end, |style| {
+                        style.setParagraphSpacing(style.paragraphSpacing() + missing);
+                    });
+                    grown = true;
+                }
+            }
+            if grown {
+                manager.ensureLayoutForRange(&document);
+            }
+        }
+    }
+    drop(undo_pause);
+    let shift = |byte: usize| sides.iter().find(|s| s.bytes.contains(&byte)).map_or(0.0, |s| s.left);
+    // Left edge and width of the column that holds this byte.
+    let column = |byte: usize| {
+        let full = (text.bounds().size.width - 2.0 * EDITOR_INSET).max(80.0);
+        match sides.iter().find(|s| s.bytes.contains(&byte)) {
+            Some(s) => (EDITOR_INSET + s.left, s.right.map_or(full - s.left, |right| right + LINE_PADDING)),
+            None => (EDITOR_INSET, full),
+        }
+    };
+    if let Some(native) = native {
+        for rule in &rules {
+            if let Some(frame) = layout_fragment_rect(text, utf16_offset(&source, rule.start)) {
+                native.ivars().rule_bars.borrow_mut().push(NSRect::new(
+                    NSPoint::new(EDITOR_INSET + LINE_PADDING, frame.origin.y + frame.size.height / 2.0),
+                    NSSize::new((text.bounds().size.width - 2.0 * (EDITOR_INSET + LINE_PADDING)).max(1.0), 1.0),
+                ));
+            }
+        }
+        for block in &blocks {
+            let Some(frame) =
+                layout_fragment_rect(text, utf16_offset(&source, block.prefix.start))
+            else {
+                continue;
+            };
+            if let Some(label) = &block.label {
+                let size = if label == "•" { (28.0_f64 - 4.0 * block.list_depth as f64).max(16.0) } else { 16.0 };
+                let width = label.chars().count() as f64 * 9.0;
+                let line_inset = layout_fragment(text, utf16_offset(&source, block.prefix.start))
+                    .and_then(|fragment| fragment.textLineFragments().firstObject())
+                    .map_or(0.0, |line| line.typographicBounds().origin.y);
+                native.ivars().list_labels.borrow_mut().push((
+                    label.clone(),
+                    NSPoint::new(
+                        EDITOR_INSET + LINE_PADDING + shift(block.bytes.start) + block.indent - width - 4.0,
+                        frame.origin.y + if label == "•" { line_inset - 3.0 - (size - 16.0) / 2.0 } else { 5.0 },
+                    ),
+                    size,
+                ));
+            }
+            for depth in 0..block.quote_depth {
+                native.ivars().quote_bars.borrow_mut().push(NSRect::new(
+                    NSPoint::new(
+                        EDITOR_INSET + LINE_PADDING + shift(block.bytes.start) + depth as f64 * 20.0,
+                        frame.origin.y + 2.0,
+                    ),
+                    NSSize::new(3.0, (frame.size.height - 4.0).max(20.0)),
+                ));
+            }
+        }
+    }
+    let image_frames: Vec<Option<NSRect>> = image_specs.iter().map(|spec| {
+        layout_fragment_rect(text, spec.range.location).map(|local| NSRect::new(
+            NSPoint::new(EDITOR_INSET + spec.x, (local.origin.y + IMAGE_PADDING).max(text.textContainerOrigin().y)),
+            spec.size,
+        ))
+    }).collect();
+    if text.window().is_some() {
+        let mtm = MainThreadMarker::new().unwrap();
+        for code in &codes {
+            let Some(top) =
+                layout_fragment_rect(text, utf16_range(&source, code.open.clone()).location)
+            else {
+                continue;
+            };
+            let bottom_index = utf16_range(&source, code.bytes.clone()).location
+                + utf16_range(&source, code.bytes.clone())
+                    .length
+                    .saturating_sub(1);
+            let bottom = layout_fragment_rect(text, bottom_index).unwrap_or(top);
+            // A terminal closing fence and the extra editable EOF line share
+            // one layout fragment. Keep the following caret outside the panel.
+            let footer_height = if !code.close.is_empty() {
+                layout_fragment(text, bottom_index)
+                    .and_then(|f| f.textLineFragments().firstObject())
+                    .map_or(bottom.size.height, |line| line.typographicBounds().size.height)
+            } else { bottom.size.height };
+            let (left, width) = column(code.bytes.start);
+            let panel = NSRect::new(
+                NSPoint::new(left, top.origin.y),
+                NSSize::new(width, bottom.origin.y + footer_height - top.origin.y),
+            );
+            if let Some(native) = native {
+                native.ivars().code_panels.borrow_mut().push(panel);
+            }
+            let canonical = code_highlight::canonical_language(&code.language);
+            let listed = CODE_LANGUAGES.iter().find(|(id, _)| canonical == *id).map(|(_, title)| *title);
+            let language_range = utf16_range(&source, code.open.clone());
+            let language_frame = NSRect::new(NSPoint::new(panel.origin.x + 12.0, top.origin.y + 4.0), NSSize::new(160.0_f64.min(panel.size.width - 80.0).max(60.0), 28.0));
+            // A menu already lists what its own language needs.
+            let kept = old_languages.iter().position(|old| old.ivars().language == code.language);
+            let button = match kept {
+                Some(index) => {
+                    let button = old_languages.remove(index);
+                    button.ivars().range.set(language_range);
+                    button.ivars().fingerprint.set(source_mark);
+                    *button.ivars().fence.borrow_mut() = code.fence.clone();
+                    if button.frame() != language_frame {
+                        button.setFrame(language_frame);
+                    }
+                    button
+                }
+                None => {
+                    let allocated = CodeLanguageButton::alloc(mtm).set_ivars(CodeLanguageState {
+                        text: Weak::new(text),
+                        range: std::cell::Cell::new(language_range),
+                        fingerprint: std::cell::Cell::new(source_mark),
+                        fence: RefCell::new(code.fence.clone()),
+                        language: code.language.clone(),
+                    });
+                    let button: Retained<CodeLanguageButton> = msg_send![super(allocated), initWithFrame:language_frame, pullsDown:false];
+                    for (_, title) in CODE_LANGUAGES {
+                        button.addItemWithTitle(&NSString::from_str(title));
+                    }
+                    if listed.is_none() {
+                        button.addItemWithTitle(&NSString::from_str(&code.language));
+                    }
+                    button.setBordered(false);
+                    button.setFont(Some(&crate::font::regular(13.0)));
+                    button.setTarget(Some(&button));
+                    button.setAction(Some(sel!(changeLanguage:)));
+                    text.addSubview(&button);
+                    button
+                }
+            };
+            // A change the editor refused leaves the menu on another item.
+            let title = listed.unwrap_or(&code.language);
+            if button.titleOfSelectedItem().is_none_or(|selected| selected.to_string() != title) {
+                button.selectItemWithTitle(&NSString::from_str(title));
+            }
+            if button.isEnabled() != text.isEditable() {
+                button.setEnabled(text.isEditable());
+            }
+            let content_end = if code.close.is_empty() {
+                code.bytes.end
+            } else {
+                code.close.start
+            };
+            let body = &source[code.open.end..content_end];
+            let body = body.strip_suffix('\n').unwrap_or(body);
+            let copy_frame = NSRect::new(NSPoint::new(panel.origin.x + panel.size.width - 64.0, top.origin.y + 6.0), NSSize::new(52.0, 24.0));
+            match old_copies.pop_front() {
+                Some(copy) => {
+                    if *copy.ivars().code.borrow() != body {
+                        *copy.ivars().code.borrow_mut() = body.to_string();
+                    }
+                    if copy.frame() != copy_frame {
+                        copy.setFrame(copy_frame);
+                    }
+                    // Styling again has always put "복사됨" back to "복사".
+                    if copy.title().to_string() != "복사" {
+                        copy.setTitle(&NSString::from_str("복사"));
+                    }
+                }
+                None => {
+                    let allocated = CodeCopyButton::alloc(mtm).set_ivars(CodeCopyState { code: RefCell::new(body.to_string()) });
+                    let copy: Retained<CodeCopyButton> = msg_send![super(allocated), initWithFrame:copy_frame];
+                    copy.setTitle(&NSString::from_str("복사"));
+                    copy.setBordered(false);
+                    copy.setFont(Some(&crate::font::regular(12.0)));
+                    copy.setTarget(Some(&copy));
+                    copy.setAction(Some(sel!(copyCode:)));
+                    text.addSubview(&copy);
+                }
+            }
+            let mut offset = code.open.end;
+            for (number, line) in body.split_inclusive('\n').enumerate() {
+                if let (Some(native), Some(frame)) = (
+                    native,
+                    layout_fragment_rect(text, utf16_offset(&source, offset)),
+                ) {
+                    native.ivars().line_numbers.borrow_mut().push((
+                        (number + 1).to_string(),
+                        NSPoint::new(panel.origin.x + 12.0, frame.origin.y + 1.0),
+                    ));
+                }
+                offset += line.len();
+            }
+        }
+        if let Some((_, content, level)) = caret_heading {
+            if content.is_empty() && focused {
+                if let Some(frame) =
+                    layout_fragment_rect(text, selection.location.saturating_sub(1))
+                {
+                    // Place the placeholder on the text row with the caret.
+                    let line_inset = layout_fragment(text, selection.location.saturating_sub(1))
+                        .and_then(|fragment| fragment.textLineFragments().firstObject())
+                        .map_or(0.0, |line| line.typographicBounds().origin.y);
+                    let allocated = HeadingPlaceholder::alloc(mtm).set_ivars(());
+                    let label: Retained<HeadingPlaceholder> = msg_send![super(allocated), initWithFrame:NSRect::new(NSPoint::new(EDITOR_INSET + LINE_PADDING + shift(caret), frame.origin.y + line_inset), NSSize::new(240.0, heading_size(level) + 10.0))];
+                    label.setStringValue(&NSString::from_str(&format!("제목 {level}")));
+                    label.setFont(Some(&crate::font::bold(heading_size(level))));
+                    label.setTextColor(Some(&NSColor::placeholderTextColor()));
+                    label.setBezeled(false);
+                    label.setDrawsBackground(false);
+                    label.setEditable(false);
+                    label.setSelectable(false);
+                    text.addSubview(&label);
+                }
+            }
+        }
+        text.setNeedsDisplay(true);
+        if native.is_some() { mark_overlay(text).setNeedsDisplay(true); }
+        for (event, bytes) in parse(&source).into_offset_iter()
+        {
+            let Event::TaskListMarker(checked) = event else {
+                continue;
+            };
+            let byte = bytes.start;
+            let range = utf16_range(&source, bytes);
+            let Some(local) = layout_fragment_rect(text, range.location) else {
+                continue;
+            };
+            let indent = blocks
+                .iter()
+                .find(|b| b.bytes.start <= byte && byte < b.bytes.end)
+                .map_or(0.0, |b| b.indent);
+            let frame = NSRect::new(
+                NSPoint::new(
+                    EDITOR_INSET + LINE_PADDING + shift(byte) + indent - 24.0,
+                    local.origin.y + 1.0,
+                ),
+                NSSize::new(18.0, 18.0),
+            );
+            let checkbox = match old_tasks.pop_front() {
+                Some(checkbox) => {
+                    checkbox.ivars().range.set(range);
+                    checkbox.ivars().fingerprint.set(source_mark);
+                    if checkbox.frame() != frame {
+                        checkbox.setFrame(frame);
+                    }
+                    checkbox
+                }
+                None => {
+                    let allocated = TaskCheckbox::alloc(mtm).set_ivars(CheckboxState {
+                        text: Weak::new(text),
+                        range: std::cell::Cell::new(range),
+                        fingerprint: std::cell::Cell::new(source_mark),
+                    });
+                    let checkbox: Retained<TaskCheckbox> = msg_send![super(allocated),initWithFrame:frame];
+                    checkbox.setTitle(&NSString::from_str(""));
+                    checkbox.setButtonType(NSButtonType::Switch);
+                    checkbox.setTarget(Some(&checkbox));
+                    checkbox.setAction(Some(sel!(toggle:)));
+                    text.addSubview(&checkbox);
+                    checkbox
+                }
+            };
+            let state = if checked { 1 } else { 0 };
+            if checkbox.state() != state {
+                checkbox.setState(state);
+            }
+            if checkbox.isEnabled() != text.isEditable() {
+                checkbox.setEnabled(text.isEditable());
+            }
+        }
+        let mut reach: f64 = 0.0;
+        for table in tables {
+            let Some(local) = layout_fragment_rect(text, table.anchor(&source).location) else {
+                continue;
+            };
+            let widths = table.widths(handle_room);
+            let grid_width = widths.iter().sum::<f64>();
+            let width = grid_width + handle_room;
+            let frame = NSRect::new(
+                NSPoint::new(EDITOR_INSET + table.x, local.origin.y + TABLE_TOP_PADDING),
+                NSSize::new(width, table.height() + handle_room),
+            );
+            let table_range = utf16_range(&source, table.bytes.clone());
+            let built_from = table.built_from(&source, handle_room, text.isEditable());
+            // A drag preview shows sizes the source does not have, and a cell
+            // that was opened for editing still shows its Markdown.
+            let kept = old_tables.iter().enumerate()
+                .filter(|(_, old)| {
+                    preview.is_none()
+                        && old.ivars().built_from == built_from
+                        && old.ivars().base_directory.as_deref() == base_directory
+                        && !old.cells().iter().any(|cell| cell.ivars().needs_layout.get())
+                })
+                .min_by_key(|(_, old)| old.ivars().range.get().location.abs_diff(table_range.location))
+                .map(|(index, _)| index);
+            if let Some(view) = kept.map(|index| old_tables.swap_remove(index)) {
+                view.ivars().range.set(table_range);
+                if view.frame().origin != frame.origin {
+                    view.setFrameOrigin(frame.origin);
+                }
+                for cell in view.cells() {
+                    let (row, column) = cell.position();
+                    cell.ivars().range.set(utf16_range(&source, table.cell_ranges[row][column].clone()));
+                    cell.ivars().fingerprint.set(source_mark);
+                }
+                // As when it was built again: only the grid that holds the
+                // keyboard keeps its selected cells.
+                let holds_keyboard = view.window().and_then(|w| w.firstResponder())
+                    .is_some_and(|r| std::ptr::eq(Retained::as_ptr(&r) as *const AnyObject, Retained::as_ptr(&view) as *const AnyObject));
+                if !holds_keyboard {
+                    view.clear_selection();
+                }
+                reach = reach.max(frame.origin.y + frame.size.height);
+                continue;
+            }
+            let allocated = InlineTable::alloc(mtm).set_ivars(InlineTableState {
+                text: Weak::new(text),
+                range: std::cell::Cell::new(table_range),
+                base_directory: base_directory.map(Path::to_path_buf),
+                built_from,
+            });
+            let view: Retained<InlineTable> = msg_send![super(allocated),initWithFrame:frame];
+            if text.isEditable() {
+                add_table_handle(&view, true, NSRect::new(NSPoint::new(grid_width, 0.0), NSSize::new(handle_room, table.height())));
+                add_table_handle(&view, false, NSRect::new(NSPoint::new(0.0, table.height()), NSSize::new(grid_width, handle_room)));
+            }
+            let mut y = 0.;
+            let mut previous_cell: Option<Retained<TableCell>> = None;
+            for (row_index, row) in table.rows.iter().enumerate() {
+                let mut x = 0.;
+                let height = table.row_height(row_index);
+                for (column, contents) in row.iter().enumerate() {
+                    let cell_range = table.cell_ranges[row_index][column].clone();
+                    let allocated = TableCell::alloc(mtm).set_ivars(TableCellState {
+                        text: Weak::new(text),
+                        range: std::cell::Cell::new(utf16_range(&source, cell_range.clone())),
+                        fingerprint: std::cell::Cell::new(source_mark),
+                        row: row_index, column, selected: Default::default(),
+                        original_display: RefCell::new(contents.clone()),
+                        editing_markdown: Default::default(),
+                        markdown: RefCell::new(grid_editable_source(&source[cell_range.clone()])),
+                        committing: std::cell::Cell::new(false),
+                        needs_layout: std::cell::Cell::new(false),
+                    });
+                    let cell: Retained<TableCell> = msg_send![super(allocated), initWithFrame:NSRect::new(
+                        NSPoint::new(x, y),
+                        NSSize::new(widths[column] - 1.0, height - 1.0),
+                    )];
+                    x += widths[column];
+                    let centered: Retained<GridFieldCell> = msg_send![GridFieldCell::alloc(mtm), initTextCell:&*NSString::from_str(contents)];
+                    centered.setUsesSingleLineMode(false);
+                    centered.setWraps(true);
+                    cell.setCell(Some(&centered));
+                    cell.setAlignment(table.alignment(row_index, column));
+                    cell.setStringValue(&NSString::from_str(contents));
+                    cell.setBezeled(false);
+                    // Parser-inserted missing cells have no actual source slot.
+                    // Keep those selectable instead of corrupting another row.
+                    cell.setEditable(
+                        text.isEditable() && ((row_index == 0 && column == 0 && table.marker.is_some()) || table_cell_has_source_slot(&source, &cell_range)),
+                    );
+                    cell.setSelectable(true);
+                    cell.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*cell)));
+                    cell.setTarget(Some(&cell));
+                    cell.setAction(Some(sel!(commitCell:)));
+                    cell.setDrawsBackground(true);
+                    cell.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                        if row_index == 0 { 0.91 } else { 0.97 },
+                        if row_index == 0 { 0.92 } else { 0.975 },
+                        0.99,
+                        1.0,
+                    )));
+                    let font = if row_index == 0 {
+                        crate::font::bold(13.0)
+                    } else {
+                        crate::font::regular(13.0)
+                    };
+                    cell.setFont(Some(&font));
+                    cell.setTextColor(Some(&ink));
+                    render_grid_cell(&cell, &table);
+                    if let Some(previous) = &previous_cell {
+                        previous.setNextKeyView(Some(&cell));
+                    }
+                    previous_cell = Some(cell.clone());
+                    view.addSubview(&cell);
+                }
+                y += height;
+            }
+            if text.isEditable() { add_grid_dividers(&view, &widths, &table); }
+            text.addSubview(&view);
+            reach = reach.max(frame.origin.y + frame.size.height);
+            if let Some((_,selected)) = grid_focus.as_ref().filter(|(at,_)|*at == view.ivars().range.get().location) {
+                if let (Some(a),Some(b)) = (selected.first(),selected.last()) {
+                    view.select(*a,*b);
+                    if let Some(w) = view.window() {w.makeFirstResponder(Some(&view));}
+                }
+            }
+        }
+        for (spec, frame) in image_specs.into_iter().zip(image_frames) {
+            let Some(frame) = frame else {
+                continue;
+            };
+            let allocated = InlineImage::alloc(mtm).set_ivars(ImageState {
+                selected: Default::default(),
+                text: Weak::new(text),
+                range: spec.range,
+                limit: spec.limit,
+                base: base_directory.map(Path::to_path_buf),
+                link: spec.link,
+                fingerprint: source_mark,
+                targets: Default::default(),
+                preview: Default::default(),
+                drag: std::cell::Cell::new(None),
+            });
+            let image_view: Retained<InlineImage> = msg_send![super(allocated),initWithFrame:frame];
+            image_view.setImage(Some(&spec.image));
+            image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            let image_label = if image_view.diagram_link().is_some() {
+                let name = spec.image.accessibilityDescription().map(|s| s.to_string()).unwrap_or_default();
+                format!("다이어그램 {name} · 모서리와 가장자리로 크기 조절 · 우클릭으로 편집 또는 삭제")
+            } else {
+                "노트 이미지 · 모서리와 가장자리로 크기 조절 · 우클릭으로 삭제".to_owned()
+            };
+            image_view.setAccessibilityLabel(Some(&NSString::from_str(&image_label)));
+            text.addSubview(&image_view);
+            image_view.sync_selection();
+            reach = reach.max(frame.origin.y + frame.size.height);
+        }
+        // An attachment taller than the note's last line must remain scrollable.
+        if reach + 30.0 > text.frame().size.height {
+            let mut size = text.frame().size;
+            size.height = reach + 30.0;
+            text.setFrameSize(size);
+        }
+    }
+    for view in old_tables { view.removeFromSuperview(); }
+    for view in old_tasks { view.removeFromSuperview(); }
+    for view in old_languages { view.removeFromSuperview(); }
+    for view in old_copies { view.removeFromSuperview(); }
+    if let Some(native) = native {
+        *native.ivars().sides.borrow_mut() = sides;
+        native.refresh_blocks();
+        // A drag preview shows sizes the source does not have yet.
+        native.ivars().rendered.set(preview.is_none().then_some(key));
+        if preview.is_none() {
+            *native.ivars().structure.borrow_mut() = structure.map(|structure| (key.text, key.length, structure));
+            *native.ivars().links.borrow_mut() = (key.text, key.length, links);
+            native.follow_link();
+        }
+    }
+}
+
+struct CheckboxState {
+    text: Weak<NSTextView>,
+    range: std::cell::Cell<NSRange>,
+    fingerprint: std::cell::Cell<u64>,
+}
+fn fingerprint(source: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut state);
+    state.finish()
+}
+define_class!(
+    #[unsafe(super(NSButton,NSControl,NSView,NSResponder))]
+    #[name = "StologyMarkdownTaskCheckbox"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CheckboxState]
+    struct TaskCheckbox;
+    impl TaskCheckbox {
+        #[unsafe(method(toggle:))]
+        fn toggle(&self,_sender:Option<&AnyObject>) { unsafe {
+            let Some(text)=self.ivars().text.load() else {return;};
+            if !text.isEditable() {return;}
+            let marked:bool=msg_send![&*text,hasMarkedText];
+            if marked {return;}
+            let source=text.string().to_string();
+            if fingerprint(&source)!=self.ivars().fingerprint.get() {return;}
+            let selection=text.selectedRanges();
+            let replacement=NSString::from_str(if self.state()==1 {"[x]"}else{"[ ]"});
+            own_insert(&text, &replacement.to_string(), self.ivars().range.get());
+            text.setSelectedRanges(&selection);
+        }}
+    }
+);
+
+// Cell edits replace only the corresponding Markdown cell, so delimiter rows,
+// alignment, adjacent inline source, and native document undo are preserved.
+use objc2_foundation::NSObjectProtocol;
+
+struct TableCellState {
+    row: usize, column: usize, selected: std::cell::Cell<bool>,
+    text: Weak<NSTextView>,
+    range: std::cell::Cell<NSRange>,
+    fingerprint: std::cell::Cell<u64>,
+    original_display: RefCell<String>,
+    markdown: RefCell<String>,
+    editing_markdown: std::cell::Cell<bool>,
+    committing: std::cell::Cell<bool>,
+    needs_layout: std::cell::Cell<bool>,
+}
+unsafe fn table_cells(text: &NSTextView) -> Vec<Retained<TableCell>> {
+    let mut cells = Vec::new();
+    for table in text.subviews() {
+        if !table.isKindOfClass(InlineTable::class()) {
+            continue;
+        }
+        for cell in table.subviews() {
+            if cell.isKindOfClass(TableCell::class()) {
+                cells.push(Retained::retain(Retained::as_ptr(&cell) as *mut TableCell).unwrap());
+            }
+        }
+    }
+    cells
+}
+/// Restyling must not destroy the native field editor while a cell is composing.
+pub unsafe fn table_cell_is_editing(text: &NSTextView) -> bool {
+    table_cells(text)
+        .iter()
+        .any(|cell| cell.currentEditor().is_some() || cell.ivars().committing.get())
+}
+/// A commit can occur while Tab moves to another cell. Rebuild previews once
+/// the last native cell editor releases focus, even if text selection is stable.
+pub unsafe fn table_cells_need_layout(text: &NSTextView) -> bool {
+    table_cells(text)
+        .iter()
+        .any(|cell| cell.ivars().needs_layout.get())
+}
+fn table_cell_has_source_slot(source: &str, range: &Range<usize>) -> bool {
+    if !range.is_empty() {
+        return true;
+    }
+    // A short GFM row gets synthetic cells. Only a real pair of pipes can
+    // receive an empty-cell insertion without changing the table structure.
+    source[..range.start]
+        .trim_end_matches([' ', '\t'])
+        .ends_with('|')
+        && source[range.end..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with('|')
+}
+fn escaped_table_cell(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace("\r\n", "\n")
+        .replace(['\r', '\n'], "<br>")
+}
+fn table_cell_replacement(original: &str, value: &str) -> String {
+    let escaped = escaped_table_cell(value);
+    // Preserve a simple full-cell inline style. More complex inline Markdown
+    // remains untouched until that cell is actually changed.
+    for mark in ["**", "__", "~~", "*", "_", "`"] {
+        if original.len() > mark.len() * 2
+            && original.starts_with(mark)
+            && original.ends_with(mark)
+            && spans(original).iter().any(|span| {
+                span.bytes == (0..original.len())
+                    && matches!(
+                        span.treatment,
+                        Treatment::Bold | Treatment::Italic | Treatment::Strike | Treatment::Code
+                    )
+            })
+        {
+            return format!("{mark}{escaped}{mark}");
+        }
+    }
+    escaped
+}
+unsafe fn commit_table_cell(cell: &TableCell) {
+    let _keep_alive = Retained::retain(cell as *const TableCell as *mut TableCell).unwrap();
+    let Some(text) = cell.ivars().text.load() else {
+        return;
+    };
+    if !text.isEditable() || cell.ivars().committing.get() {
+        return;
+    }
+    if let Some(editor) = cell.currentEditor() {
+        // Leaving a cell mid-syllable keeps what was being composed.
+        let marked: bool = msg_send![&*editor, hasMarkedText];
+        if marked {
+            let _: () = msg_send![&*editor, unmarkText];
+        }
+    }
+    let value = cell.stringValue().to_string();
+    let editing = cell.ivars().editing_markdown.get();
+    if (editing && value == *cell.ivars().markdown.borrow()) || (!editing && value == *cell.ivars().original_display.borrow()) {
+        return;
+    }
+    let source = text.string().to_string();
+    if fingerprint(&source) != cell.ivars().fingerprint.get() {
+        return;
+    }
+    let range = cell.ivars().range.get();
+    let begin = byte_for_utf16(&source, range.location);
+    let end = byte_for_utf16(&source, range.location + range.length);
+    let replacement = if editing { grid_encode_source(&value) } else { table_cell_replacement(&source[begin..end], &value) };
+    let length = replacement.encode_utf16().count();
+    let delta = length as isize - range.length as isize;
+    let siblings = table_cells(&text);
+    let selection: NSRange = msg_send![&*text, selectedRange];
+    cell.ivars().committing.set(true);
+    own_insert(&text, &replacement, range);
+    let updated = text.string().to_string();
+    let new_fingerprint = fingerprint(&updated);
+    for sibling in siblings {
+        let mut r = sibling.ivars().range.get();
+        if std::ptr::eq(&*sibling, cell) {
+            r.length = length;
+        } else if r.location >= range.location + range.length {
+            r.location = r.location.saturating_add_signed(delta);
+        }
+        sibling.ivars().range.set(r);
+        sibling.ivars().fingerprint.set(new_fingerprint);
+    }
+    // Table-margin source navigation also needs current offsets while Tab
+    // keeps another cell editor alive and layout is intentionally deferred.
+    for view in text.subviews() {
+        if !view.isKindOfClass(InlineTable::class()) {
+            continue;
+        }
+        let table = &*(Retained::as_ptr(&view) as *const InlineTable);
+        let mut r = table.ivars().range.get();
+        if r.location <= range.location && range.location + range.length <= r.location + r.length {
+            r.length = r.length.saturating_add_signed(delta);
+        } else if r.location >= range.location + range.length {
+            r.location = r.location.saturating_add_signed(delta);
+        }
+        table.ivars().range.set(r);
+    }
+    // insertText uses the main editor's typing attributes. Keep the backing
+    // source concealed until the next layout pass without disturbing its row
+    // spacing or the active cell's field editor.
+    if let Some(storage) = text.textStorage() {
+        let undo: Option<Retained<AnyObject>> = msg_send![&*text, undoManager];
+        if let Some(undo) = &undo {
+            let _: () = msg_send![undo, disableUndoRegistration];
+        }
+        conceal(&storage, NSRange::new(range.location, length), false);
+        if let Some(undo) = &undo {
+            let _: () = msg_send![undo, enableUndoRegistration];
+        }
+    }
+    let remap = |offset: usize| {
+        if offset >= range.location + range.length {
+            offset.saturating_add_signed(delta)
+        } else if offset > range.location {
+            range.location + length
+        } else {
+            offset
+        }
+    };
+    let start = remap(selection.location);
+    let end = remap(selection.location + selection.length);
+    text.setSelectedRange(NSRange::new(start, end.saturating_sub(start)));
+    *cell.ivars().markdown.borrow_mut() = grid_editable_source(&replacement);
+    *cell.ivars().original_display.borrow_mut() = value;
+    cell.ivars().needs_layout.set(true);
+    cell.ivars().committing.set(false);
+}
+define_class!(
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder))]
+    #[name = "StologyMarkdownTableCell"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TableCellState]
+    struct TableCell;
+    unsafe impl NSObjectProtocol for TableCell {}
+    unsafe impl NSControlTextEditingDelegate for TableCell {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn command(&self, _: &NSControl, editor: &NSTextView, command: objc2::runtime::Sel) -> bool { guarded(false, || {
+            let marked:bool = msg_send![editor,hasMarkedText];
+            if !marked && command == sel!(deleteBackward:) && inline_backspace(editor,grid_inline_syntax) {
+                true
+            } else if !marked && (command == sel!(moveLeft:) || command == sel!(moveRight:)) {
+                let left = command == sel!(moveLeft:);
+                if left { editor.moveLeft(None); } else { editor.moveRight(None); }
+                skip_inline_marker(editor,left,grid_inline_syntax);
+                true
+            } else if command == sel!(insertTab:) && !marked && tab_past_last_cell(self) {
+                true
+            } else if command == sel!(insertNewline:) && !marked {
+                editor.insertNewlineIgnoringFieldEditor(None);
+                true
+            } else if command == sel!(cancelOperation:) && !marked {
+                // Escape puts the cell back as it was and returns to cell selection.
+                cancel_grid_edit(self);
+                true
+            } else { false }
+        })}
+        #[unsafe(method(controlTextDidChange:))]
+        fn grid_text_changed(&self, _: &objc2_foundation::NSNotification) { guarded((), || unsafe {
+            if let Some(editor) = self.currentEditor().and_then(|e|e.downcast::<NSTextView>().ok()) {
+                restyle_grid_editor(self,&editor);
+            }
+        })}
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn did_end_editing(&self, _notification: &objc2_foundation::NSNotification) { guarded((), || unsafe {
+            commit_table_cell(self);
+            if self.ivars().editing_markdown.replace(false) {
+                if let Some((_, _, table)) = self.grid().and_then(|view| grid_spec(&view)) {
+                    render_grid_cell(self,&table);
+                }
+            }
+        })}
+    }
+    unsafe impl NSTextFieldDelegate for TableCell {}
+    impl TableCell {
+        #[unsafe(method(drawRect:))]
+        fn draw_cell(&self, dirty:NSRect) {unsafe {
+            if let Some(background) = self.backgroundColor() {
+                background.setFill();
+                NSBezierPath::bezierPathWithRect(self.bounds()).fill();
+            }
+            let _:() = msg_send![super(self),drawRect:dirty];
+        }}
+        #[unsafe(method(mouseDown:))]
+        fn grid_down(&self, event: &NSEvent) { guarded((), || unsafe {
+            if event.clickCount() >= 2 && self.isEditable() {
+                // Editing opens with the caret at the end. Nothing is selected,
+                // so the next key adds to the cell instead of replacing it.
+                self.selectText(None);
+                if let Some(editor) = self.currentEditor() {
+                    editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
+                }
+            } else if self.ivars().text.load().is_some_and(|t| t.isEditable()) {
+                track_grid_selection(self);
+            } else { let _: () = msg_send![super(self), mouseDown:event]; }
+        })}
+        #[unsafe(method(rightMouseDown:))]
+        fn context(&self, event: &NSEvent) { guarded((), || unsafe { grid_menu(self,event); }) }
+        #[unsafe(method(gridAlign:))]
+        fn align_cells(&self,item:&NSMenuItem) { guarded((), || unsafe { apply_grid_alignment(self,item.tag()); }) }
+        #[unsafe(method(gridPlace:))]
+        fn place_table(&self,item:&NSMenuItem) { guarded((), || unsafe { apply_grid_placement(self,item.tag()); }) }
+        #[unsafe(method(gridShape:))]
+        fn shape_table(&self,item:&NSMenuItem) { guarded((), || unsafe { apply_grid_shape(self,item.tag()); }) }
+        #[unsafe(method(commitCell:))]
+        fn commit_cell(&self, _sender: Option<&AnyObject>) {
+            guarded((), || unsafe { commit_table_cell(self); })
+        }
+    }
+);
+
+include!("table_controls.rs");
+include!("table_grid.rs");
+include!("block_caret.rs");
+include!("block_edit.rs");
+include!("block_handles.rs");
+include!("link_edit.rs");
+
+const TABLE_COLUMN_WIDTH: f64 = 140.0;
+
+struct InlineTableState {
+    text: Weak<NSTextView>,
+    range: std::cell::Cell<NSRange>,
+    base_directory: Option<PathBuf>,
+    /// What this grid was built from; see `InlineTableSpec::built_from`.
+    built_from: u64,
+}
+define_class!(
+    #[unsafe(super = NSView)]
+    #[name = "StologyInlineMarkdownTable"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = InlineTableState]
+    struct InlineTable;
+    impl InlineTable {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts(&self) -> bool { true }
+        // Selected cells own the keyboard. Nothing pressed here reaches the
+        // note body behind the table.
+        #[unsafe(method(keyDown:))]
+        fn grid_key(&self,event:&NSEvent) { guarded((), || unsafe { grid_key_down(self, event) }) }
+        #[unsafe(method(copy:))]
+        fn copy_cells(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe { copy_grid_cells(self); }) }
+        #[unsafe(method(cut:))]
+        fn cut_cells(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe {
+            if copy_grid_cells(self) { clear_grid_cells(self); }
+        })}
+        #[unsafe(method(paste:))]
+        fn paste_cells(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe { paste_grid_cells(self) }) }
+        #[unsafe(method(delete:))]
+        fn delete_cells(&self, _sender: Option<&AnyObject>) { guarded((), || unsafe { clear_grid_cells(self) }) }
+        #[unsafe(method(selectAll:))]
+        fn select_all_cells(&self, _sender: Option<&AnyObject>) {
+            guarded((), || self.select((0, 0), (usize::MAX - 1, usize::MAX - 1)))
+        }
+        // Between the cells there is nothing to edit, and the click must not
+        // reach the note, where it would move the caret.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: Option<&NSEvent>) {}
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+    }
+);
+#[derive(Debug)]
+struct InlineTableSpec {
+    styles: std::collections::HashMap<(usize,usize),Vec<Span>>,
+    layout: serde_json::Value, marker: Option<Range<usize>>,
+    alignments: Vec<pulldown_cmark::Alignment>,
+    bytes: Range<usize>,
+    rows: Vec<Vec<String>>,
+    cell_ranges: Vec<Vec<Range<usize>>>,
+    /// Left edge within the note body and the width its column allows.
+    x: f64,
+    limit: f64,
+    /// Room below the anchor line.
+    spacing: f64,
+}
+impl InlineTableSpec {
+    fn widths(&self, handle_room: f64) -> Vec<f64> {
+        let columns = self.rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let available = (self.limit - handle_room).max(40.0);
+        let cell_width = TABLE_COLUMN_WIDTH.min(available / columns as f64);
+        let mut widths: Vec<_> = (0..columns).map(|c| self.column_width(c, cell_width)).collect();
+        let scale = (available / widths.iter().sum::<f64>()).min(1.);
+        for width in &mut widths { *width *= scale; }
+        widths
+    }
+
+    fn fit(&mut self, x: f64, limit: f64, handle_room: f64) -> f64 {
+        self.x = x;
+        self.limit = limit;
+        self.widths(handle_room).iter().sum::<f64>() + handle_room
+    }
+
+    fn placement(&self) -> Placement {
+        if self.layout["wrap"].as_bool() != Some(true) {
+            Placement::Full
+        } else if self.layout["side"].as_str() == Some("right") {
+            Placement::Right
+        } else {
+            Placement::Left
+        }
+    }
+
+    /// Everything a grid's views depend on apart from where the grid sits.
+    /// A grid built from the same values is the same grid.
+    fn built_from(&self, source: &str, handle_room: f64, editable: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        source[self.bytes.clone()].hash(&mut state);
+        (self.limit.to_bits(), handle_room.to_bits(), editable).hash(&mut state);
+        state.finish()
+    }
+
+    /// The space a table and its controls take below the anchor line.
+    fn reserve(&self, handle_room: f64) -> f64 {
+        self.height() + TABLE_TOP_PADDING + handle_room + if handle_room > 0.0 { 2.0 } else { 6.0 }
+    }
+
+    fn height(&self) -> f64 {
+        (0..self.rows.len()).map(|r| self.row_height(r)).sum()
+    }
+    fn anchor(&self, source: &str) -> NSRange {
+        let content = source[self.bytes.clone()].trim_end_matches(['\r', '\n']);
+        let start = self.bytes.start + content.rfind('\n').map(|n| n + 1).unwrap_or(0);
+        utf16_range(source, start..self.bytes.start + content.len())
+    }
+
+    fn separator_line(&self, source: &str) -> Option<Range<usize>> {
+        table_separator(source, self.bytes.end)
+    }
+}
+
+fn table_separator(source: &str, start: usize) -> Option<Range<usize>> {
+    let line = source[start..].split_inclusive('\n').next()?;
+    (source[..start].ends_with('\n') && line.ends_with('\n') && line.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+        .then_some(start..start + line.len())
+}
+const TABLE_TOP_PADDING: f64 = 6.0;
+const TABLE_HANDLE_SIZE: f64 = 22.0;
+
+const IMAGE_PADDING: f64 = 6.0;
+const COLUMN_GAP: f64 = 24.0;
+const MIN_COLUMN_WIDTH: f64 = 160.0;
+
+/// An attachment hangs below a collapsed anchor line that reserves its room.
+unsafe fn style_anchor(storage: &objc2_foundation::NSMutableAttributedString, range: NSRange, spacing: f64) {
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setMinimumLineHeight(0.01);
+    paragraph.setMaximumLineHeight(0.01);
+    paragraph.setParagraphSpacing(spacing.max(0.0));
+    storage.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
+}
+
+fn table_previews(source: &str) -> Vec<InlineTableSpec> {
+    let mut tables = Vec::new();
+    let mut table: Option<InlineTableSpec> = None;
+    let mut row = Vec::new();
+    let mut row_ranges = Vec::new();
+    let mut cell_range = 0..0;
+    let mut cell = String::new();
+    let mut open_styles = Vec::new();
+    let mut runs = Vec::new();
+    for (event, bytes) in parse(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(alignments)) => {
+                table = Some(InlineTableSpec {
+                    styles:Default::default(), alignments, layout: serde_json::json!({}), marker: None,
+                    bytes,
+                    rows: Vec::new(),
+                    cell_ranges: Vec::new(),
+                    x: 0.0,
+                    limit: f64::MAX,
+                    spacing: 0.0,
+                })
+            }
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                row.clear();
+                row_ranges.clear();
+            }
+            Event::Start(Tag::TableCell) => {
+                cell.clear(); open_styles.clear(); runs.clear();
+                let raw = &source[bytes.clone()];
+                let leading = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                let trimmed = raw.trim_matches([' ', '\t']);
+                cell_range = bytes.start + leading..bytes.start + leading + trimmed.len();
+            }
+            Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) if table.is_some() => {
+                // A single tilde is a range mark, not a strike; see `spans`.
+                if matches!(tag, Tag::Strikethrough) && !source[bytes.clone()].starts_with("~~") {
+                    cell.push('~');
+                    continue;
+                }
+                let kind = match tag { Tag::Strong => Treatment::Bold, Tag::Emphasis => Treatment::Italic, _ => Treatment::Strike };
+                open_styles.push((kind,cell.len()));
+            }
+            Event::End(tag @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough)) if table.is_some() => {
+                if matches!(tag, TagEnd::Strikethrough) && !source[bytes.clone()].starts_with("~~") {
+                    cell.push('~');
+                    continue;
+                }
+                let kind = match tag { TagEnd::Strong => Treatment::Bold, TagEnd::Emphasis => Treatment::Italic, _ => Treatment::Strike };
+                finish_grid_run(&mut open_styles,&mut runs,kind,cell.len());
+            }
+            Event::InlineHtml(value) if table.is_some() => {
+                if let Some((kind,closing)) = grid_html_style(&value) {
+                    if closing { finish_grid_run(&mut open_styles,&mut runs,kind,cell.len()); }
+                    else { open_styles.push((kind,cell.len())); }
+                    continue;
+                }
+                if matches!(value.to_ascii_lowercase().as_str(), "<br>"|"<br/>"|"<br />") { cell.push('\n'); }
+                else if let Some(t) = table.as_mut() {
+                    if t.rows.is_empty() && row.is_empty() && bytes.start == cell_range.start {
+                        if let Some(json) = value.strip_prefix("<!--stology-grid ").and_then(|s| s.strip_suffix("-->")) {
+                            if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str(json) {
+                                t.layout = v; cell_range.start = bytes.end; t.marker = Some(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Text(value) if table.is_some() => cell.push_str(&value),
+            Event::Code(value) if table.is_some() => {
+                let start = cell.len(); cell.push_str(&value);
+                runs.push(Span{bytes:start..cell.len(), treatment:Treatment::Code});
+            }
+            Event::SoftBreak | Event::HardBreak if table.is_some() => cell.push(' '),
+            Event::End(TagEnd::TableCell) => {
+                if let Some(t) = &mut table {
+                    if !runs.is_empty() { t.styles.insert((t.rows.len(),row.len()), std::mem::take(&mut runs)); }
+                }
+                row.push(cell.clone());
+                row_ranges.push(cell_range.clone());
+            }
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if let Some(t) = &mut table {
+                    t.rows.push(row.clone());
+                    t.cell_ranges.push(row_ranges.clone());
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(t) = table.take() {
+                    if t.rows.len() <= 100 && t.rows.iter().all(|r| r.len() <= 16) {
+                        tables.push(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tables
+}
+
+struct InlineImageSpec {
+    link: image_edit::markdown::ImageLink,
+    range: NSRange,
+    image: Retained<NSImage>,
+    size: NSSize,
+    /// Left edge within the note body, the widest its column allows, and the
+    /// room below the anchor line.
+    x: f64,
+    limit: f64,
+    spacing: f64,
+    /// The blank line after a standalone image, hidden like a table's.
+    separator: Option<Range<usize>>,
+}
+impl InlineImageSpec {
+    fn fit(&mut self, x: f64, limit: f64) -> f64 {
+        let natural = self.image.size();
+        let width = self.link.width.unwrap_or(natural.width.min(320.0)).min(limit.max(32.0));
+        self.size = NSSize::new(width, natural.height * width / natural.width);
+        self.x = x;
+        self.limit = limit;
+        width
+    }
+}
+unsafe fn inline_images(source: &str, base: Option<&Path>, max_width: f64) -> Vec<InlineImageSpec> {
+    let mut images = Vec::new();
+    for link in image_edit::markdown::images(source) {
+        let dest_url = &link.destination;
+        let bytes = link.bytes.clone();
+        if dest_url.contains("://") || dest_url.starts_with("data:") {
+            continue;
+        }
+        let target = Path::new(dest_url);
+        let path = if target.is_absolute() {
+            target.to_path_buf()
+        } else if let Some(base) = base {
+            base.join(target)
+        } else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 20 * 1024 * 1024 {
+            continue;
+        }
+        let Some(image) = image_edit::load_image(&path, &metadata) else {
+            continue;
+        };
+        let natural = image.size();
+        if natural.width <= 0.0 || natural.height <= 0.0 {
+            continue;
+        }
+        let mut spec = InlineImageSpec {
+            link,
+            range: utf16_range(source, bytes),
+            image,
+            size: natural,
+            x: 0.0,
+            limit: max_width,
+            spacing: 0.0,
+            separator: None,
+        };
+        spec.fit(0.0, max_width);
+        spec.spacing = spec.size.height + IMAGE_PADDING * 2.0;
+        images.push(spec);
+    }
+    images
+}
+
+/// Jump to a UTF-8 source quote without splitting surrogate pairs.
+pub unsafe fn locate(text: &NSTextView, quote: &str) {
+    if quote.is_empty() {
+        return;
+    }
+    let source = text.string().to_string();
+    if let Some(start) = source.find(quote) {
+        let range = utf16_range(&source, start..start + quote.len());
+        text.setSelectedRange(range);
+        text.scrollRangeToVisible(range);
+    }
+}
+
+/// Navigate only within the recorded paragraph, so repeated quotes do not
+/// accidentally select an unrelated occurrence. Uses extraction's CRLF and
+/// blank-paragraph numbering, including gaps for empty paragraphs.
+pub unsafe fn locate_paragraph(text: &NSTextView, quote: &str, index: usize) -> bool {
+    if quote.is_empty() || index == 0 {
+        return false;
+    }
+    let source = text.string().to_string();
+    let Some(bytes) = paragraph_quote_range(&source, quote, index) else {
+        return false;
+    };
+    let range = utf16_range(&source, bytes);
+    text.setSelectedRange(range);
+    text.scrollRangeToVisible(range);
+    true
+}
+fn paragraph_quote_range(source: &str, quote: &str, index: usize) -> Option<Range<usize>> {
+    if index == 0 || quote.is_empty() {
+        return None;
+    }
+    let mut normalized = String::new();
+    let mut offsets = Vec::with_capacity(source.len() + 1);
+    for (offset, c) in source.char_indices() {
+        if c == '\r' && source.as_bytes().get(offset + 1) == Some(&b'\n') {
+            continue;
+        }
+        normalized.push(c);
+        for byte in 0..c.len_utf8() {
+            offsets.push(offset + byte);
+        }
+    }
+    offsets.push(source.len());
+    let mut begin = 0;
+    for (i, paragraph) in normalized.split("\n\n").enumerate() {
+        if i + 1 == index {
+            let start = begin + paragraph.find(quote)?;
+            return Some(offsets[start]..offsets[start + quote.len() - 1] + 1);
+        }
+        begin += paragraph.len() + 2;
+    }
+    None
+}
+
+/// In-window original viewer. PDF page numbers are one-based. Quick Look's
+/// public view API does not provide PPTX slide navigation; callers show the
+/// evidence slide number as a label instead of claiming a direct jump.
+pub unsafe fn preview(
+    path: &str,
+    frame: NSRect,
+    page: Option<usize>,
+) -> Result<Retained<NSView>, String> {
+    let mtm = MainThreadMarker::new().ok_or("미리보기는 메인 스레드에서 열어야 합니다.")?;
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err("원본 파일을 찾을 수 없습니다.".into());
+    }
+    let ext = file
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let view: Retained<NSView> = match ext.as_str() {
+        "pdf" => {
+            let allocated: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+            let document: Option<Retained<AnyObject>> = msg_send![allocated, initWithURL: &*url];
+            let document = document.ok_or("PDF가 손상되었거나 읽을 수 없습니다.")?;
+            let locked: bool = msg_send![&*document, isLocked];
+            if locked {
+                return Err("암호로 잠긴 PDF입니다. 암호를 해제한 파일을 가져와 주세요.".into());
+            }
+            let count: usize = msg_send![&*document, pageCount];
+            if count == 0 {
+                return Err("표시할 페이지가 없는 PDF입니다.".into());
+            }
+            let allocated: Allocated<NSView> = msg_send![class!(PDFView), alloc];
+            let view: Retained<NSView> = msg_send![allocated, initWithFrame: frame];
+            let _: () = msg_send![&*view, setDocument: &*document];
+            let _: () = msg_send![&*view, setAutoScales: true];
+            crate::scrollbar::style_descendants(&view);
+            if let Some(number) = page.filter(|n| *n > 0 && *n <= count) {
+                let target: Option<Retained<AnyObject>> =
+                    msg_send![&*document, pageAtIndex: number - 1];
+                if let Some(target) = target {
+                    let _: () = msg_send![&*view, goToPage: &*target];
+                }
+            }
+            view
+        }
+        "png" | "jpg" | "jpeg" | "heic" | "heif" => {
+            let image =
+                NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path))
+                    .ok_or("이미지가 손상되었거나 macOS가 지원하지 않는 형식입니다.")?;
+            let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+            view.setImage(Some(&image));
+            view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            Retained::into_super(Retained::into_super(view))
+        }
+        "pptx" => {
+            let allocated: Allocated<NSView> = msg_send![class!(QLPreviewView), alloc];
+            let view: Retained<NSView> = msg_send![allocated, initWithFrame: frame, style: 0isize];
+            let _: () = msg_send![&*view, setAutostarts: true];
+            let _: () = msg_send![&*view, setPreviewItem: &*url];
+            view
+        }
+        _ => {
+            return Err(format!(
+                "이 파일 형식의 원본 미리보기는 지원하지 않습니다: {ext}"
+            ))
+        }
+    };
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    Ok(view)
+}
+
+/// Open the managed working PDF with editable standard annotations. Evidence
+/// callers continue using `preview`, which never installs annotation controls.
+pub unsafe fn editable_pdf(
+    path: &str,
+    frame: NSRect,
+    document_id: &str,
+) -> Result<Retained<NSView>, String> {
+    let pdf = preview(path, NSRect::new(NSPoint::new(0.0, 0.0), frame.size), None)?;
+    let document: Option<Retained<AnyObject>> = msg_send![&*pdf, document];
+    let document = document.ok_or("PDF 문서를 열 수 없습니다")?;
+    let allows: bool = msg_send![&*document, allowsCommenting];
+    if !allows {
+        return Err(
+            "이 PDF는 주석 작성을 허용하지 않습니다. 권한이 있는 PDF를 사용해 주세요.".into(),
+        );
+    }
+    // PDF signatures become invalid after any rewrite, and interactive forms
+    // may carry calculation/signing behavior. Warn before first editing entry.
+    let count: usize = msg_send![&*document, pageCount];
+    let mut has_form = false;
+    for index in 0..count {
+        let page: Option<Retained<AnyObject>> = msg_send![&*document, pageAtIndex:index];
+        if let Some(page) = page {
+            let annotations: Retained<objc2_foundation::NSArray<AnyObject>> =
+                msg_send![&*page, annotations];
+            for annotation in annotations.iter() {
+                let kind: Option<Retained<NSString>> = msg_send![&*annotation, type];
+                if kind.is_some_and(|k| k.to_string() == "Widget") {
+                    has_form = true;
+                    break;
+                }
+            }
+        }
+        if has_form {
+            break;
+        }
+    }
+    if has_form {
+        let alert = NSAlert::new(MainThreadMarker::new().unwrap());
+        alert.setMessageText(&NSString::from_str("서명·양식이 포함된 PDF입니다"));
+        alert.setInformativeText(&NSString::from_str("필기를 저장하면 디지털 서명이 무효화되거나 양식 동작이 달라질 수 있습니다. 같은 PDF를 갱신하며 깨끗한 원본 사본은 자동 보관하지 않습니다."));
+        alert.addButtonWithTitle(&NSString::from_str("읽기만 하기"));
+        alert.addButtonWithTitle(&NSString::from_str("필기 시작"));
+        if alert.runModal() != 1001 {
+            return Err("서명·양식 PDF를 읽기 전용으로 열었습니다.".into());
+        }
+    }
+    let callback = crate::pdf_session::connect(document_id, document)?;
+    let view = crate::pdf_annotations::create(&pdf, frame, callback);
+    crate::pdf_session::attach(document_id, &view);
+    Ok(view)
+}
+
+/// Release Quick Look renderer resources before removing a source preview.
+pub unsafe fn close_preview(view: &NSView) {
+    crate::pdf_session::detach(view);
+    let is_quicklook: bool = msg_send![view, isKindOfClass: class!(QLPreviewView)];
+    if is_quicklook {
+        let _: () = msg_send![view, close];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn table_cell_ranges_preserve_unedited_markdown() {
+        let source = "| **열** | 값 |\r\n|:---|---:|\r\n| 한글 \\| 값 | 😀 |\r\n";
+        let tables = table_previews(source);
+        let table = &tables[0];
+        assert_eq!(table.rows, vec![vec!["열", "값"], vec!["한글 | 값", "😀"]]);
+        assert_eq!(&source[table.cell_ranges[0][0].clone()], "**열**");
+        assert_eq!(&source[table.cell_ranges[1][0].clone()], "한글 \\| 값");
+        let mut edited = source.to_string();
+        edited.replace_range(
+            table.cell_ranges[1][1].clone(),
+            &escaped_table_cell("새 값 | 2"),
+        );
+        assert_eq!(
+            edited,
+            "| **열** | 값 |\r\n|:---|---:|\r\n| 한글 \\| 값 | 새 값 \\| 2 |\r\n"
+        );
+        assert_eq!(table_cell_replacement("**열**", "제목"), "**제목**");
+        assert_eq!(table_cell_replacement("값", "a\nb"), "a<br>b");
+    }
+    #[test]
+    fn table_empty_cells_have_source_slots() {
+        let source = "| A | B |\n|---|---|\n|   | 값 |\n";
+        let table = table_previews(source).remove(0);
+        let range = table.cell_ranges[1][0].clone();
+        assert_eq!(&source[range.clone()], "");
+        assert!(range.start >= source.find("|   |").unwrap());
+        let mut edited = source.to_string();
+        edited.replace_range(range, "새 값");
+        assert_eq!(table_previews(&edited)[0].rows[1][0], "새 값");
+    }
+    #[test]
+    fn trailing_blank_lines_start_after_last_content_line() {
+        assert_eq!(trailing_blank_start("본문\n\n---\n\n\n"), "본문\n\n---\n".len());
+        assert_eq!(trailing_blank_start("본문\r\n  \r\n"), "본문\r\n".len());
+        assert_eq!(trailing_blank_start("본문"), "본문".len());
+        assert_eq!(trailing_blank_start("\n\n"), 0);
+    }
+    #[test]
+    fn whole_selection_keeps_formatting_hidden() {
+        let source = "# 제목\n\n**굵게** 문단\n\n- 항목";
+        let hidden = hidden_syntax(source);
+        assert!(hidden.iter().any(|r| &source[r.clone()] == "# "));
+        assert!(hidden.iter().any(|r| &source[r.clone()] == "**"));
+    }
+    /// S-1 to S-8. What a format shortcut makes of the selection: the result
+    /// and the text that stays selected.
+    #[test]
+    fn format_shortcuts_follow_the_selection() {
+        let apply = |source: &str, selected: &[&str], kind: Treatment| -> (String, String) {
+            let ranges: Vec<Range<usize>> = selected.iter().map(|part| {
+                let start = source.find(part).unwrap_or_else(|| panic!("{part:?} in {source:?}"));
+                start..start + part.len()
+            }).collect();
+            let (range, replacement, kept) = format_edit(source, &ranges, &kind).unwrap_or_else(|reason| panic!("{source:?}: {reason}"));
+            let mut result = source.to_string();
+            result.replace_range(range, &replacement);
+            let kept = kept.into_iter().map(|range| result[range].to_string()).collect::<Vec<_>>().join("|");
+            (result, kept)
+        };
+        let bold = |source: &str, selected: &str| apply(source, &[selected], Treatment::Bold);
+        let pair = |result: &str, kept: &str| (result.to_string(), kept.to_string());
+        // S-2. Spaces at the ends of the selection stay outside the marks.
+        assert_eq!(bold("가 나다 라", " 나다 "), pair("가 **나다** 라", "나다"));
+        // S-3. Where `**` cannot hug the text, tags are written; the same
+        // shortcut takes them off again.
+        assert_eq!(bold("중요(필수)는 꼭", "중요(필수)"), pair("<b>중요(필수)</b>는 꼭", "중요(필수)"));
+        assert_eq!(bold("\"인용\"이라고 했다", "\"인용\"").0, "<b>\"인용\"</b>이라고 했다");
+        assert_eq!(bold("정답.입니다", "정답.").0, "<b>정답.</b>입니다");
+        assert_eq!(bold("<b>중요(필수)</b>는 꼭", "중요(필수)").0, "중요(필수)는 꼭");
+        assert_eq!(apply("중요(필수)는", &["중요(필수)"], Treatment::Italic).0, "<i>중요(필수)</i>는");
+        assert_eq!(apply("중요(필수)는", &["중요(필수)"], Treatment::Strike).0, "<s>중요(필수)</s>는");
+        // S-4, S-5. A line selected with its line break, and several lines:
+        // each line by itself, behind what marks its block.
+        assert_eq!(bold("첫 줄\n둘째 줄\n", "첫 줄\n"), pair("**첫 줄**\n둘째 줄\n", "첫 줄"));
+        assert_eq!(bold("- 하나\n\n## 둘\n> 셋\n1. 넷", "- 하나\n\n## 둘\n> 셋\n1. 넷").0, "- **하나**\n\n## **둘**\n> **셋**\n1. **넷**");
+        assert_eq!(bold("**하나**\n**둘**", "**하나**\n**둘**").0, "하나\n둘");
+        assert_eq!(bold("**하나**\n둘", "**하나**\n둘").0, "**하나**\n**둘**");
+        // S-6. Inline code is formatted whole, alone or inside the selection.
+        assert_eq!(bold("앞 `코드` 뒤", "앞 `코드` 뒤").0, "**앞 `코드` 뒤**");
+        assert_eq!(bold("앞 `코드` 뒤", "코").0, "앞 **`코드`** 뒤");
+        // S-8. Part of a formatted stretch loses the format, and only it.
+        assert_eq!(apply("<u>가나다</u>", &["나"], Treatment::Underline), pair("<u>가</u>나<u>다</u>", "나"));
+        assert_eq!(bold("**굵은 글자 일부**", "글자"), pair("**굵은** 글자 **일부**", "글자"));
+        assert_eq!(bold("**굵게**", "굵게"), pair("굵게", "굵게"));
+        assert_eq!(bold("**굵게**", "**굵게**").0, "굵게");
+        // S-1. Italic over bold is added to it and comes off alone.
+        assert_eq!(apply("**굵게**", &["굵게"], Treatment::Italic), pair("***굵게***", "굵게"));
+        assert_eq!(apply("***굵게***", &["굵게"], Treatment::Italic).0, "**굵게**");
+        // Formats nest and never cross.
+        assert_eq!(bold("*기울임* 뒤", "울임* 뒤").0, "***기울임* 뒤**");
+        assert_eq!(bold("[글자](https://a.b) 뒤", "글").0, "[**글**자](https://a.b) 뒤");
+        assert_eq!(bold("가 **나** 다", "가 **나** 다").0, "**가 나 다**");
+        assert_eq!(apply("값 x 입니다", &["x"], Treatment::Code).0, "값 `x` 입니다");
+        // Every selected range, as after ⌘A around a picture.
+        assert_eq!(apply("가 ![그림](a.png) 나", &["가 ", " 나"], Treatment::Bold), pair("**가** ![그림](a.png) **나**", "가|나"));
+        // Code blocks and tables are left alone, and say so.
+        let code = "```\ncode\n```\n";
+        assert!(format_edit(code, &[4..8], &Treatment::Bold).is_err());
+        assert!(format_edit("글\n\n", &[3..5], &Treatment::Bold).is_err());
+    }
+    #[test]
+    fn syntax_stays_concealed_while_heading_is_edited() {
+        let source = "# 제목\n\n**굵게**\n\n- [x] 완료";
+        let hidden = hidden_syntax(source);
+        assert!(hidden.iter().any(|r| &source[r.clone()] == "# "));
+        assert!(hidden.iter().any(|r| source[r.clone()].contains("[x]")));
+        for range in hidden {
+            assert!(source.is_char_boundary(range.start) && source.is_char_boundary(range.end));
+        }
+    }
+    #[test]
+    fn heading_requires_space_and_never_restyles_code() {
+        for raw in ["#", "##", "##제목", "####### 제목"] {
+            assert!(!spans(raw)
+                .iter()
+                .any(|s| matches!(s.treatment, Treatment::Heading(_))));
+        }
+        for level in 1..=6 {
+            let raw = format!("{} ", "#".repeat(level));
+            assert!(spans(&raw)
+                .iter()
+                .any(|s| s.treatment == Treatment::Heading(level as u8)));
+            assert_eq!(
+                hidden_syntax(&raw),
+                vec![0..raw.len()]
+            );
+        }
+        assert!(!spans("```md\n# literal\n```")
+            .iter()
+            .any(|s| matches!(s.treatment, Treatment::Heading(_))));
+    }
+    #[test]
+    fn underline_markers_never_restyle_the_previous_paragraph() {
+        for ending in ["\n", "\r\n"] {
+            for marker in ["-", "--", "---", "=", "==="] {
+                let source = format!("한글 😀 본문{ending}{marker}");
+                assert!(!spans(&source).iter().any(|span| matches!(span.treatment, Treatment::Heading(_))));
+                assert!(hidden_syntax(&source).is_empty());
+            }
+        }
+        assert!(spans("## 명시적 제목").iter().any(|span| span.treatment == Treatment::Heading(2)));
+        assert!(spans("본문\n\n---").iter().any(|span| span.treatment == Treatment::Rule));
+        // A rule does not depend on the block above it.
+        for (source, rule) in [("본문\n---\n뒤", "---\n"), ("본문\r\n---", "---"), ("![a](a.png)\n---\n", "---\n"), ("- 항목\n  ---\n", "  ---\n")] {
+            let found: Vec<_> = spans(source).into_iter().filter(|span| span.treatment == Treatment::Rule).collect();
+            assert_eq!(found.len(), 1, "{source:?}");
+            assert_eq!(&source[found[0].bytes.clone()], rule);
+        }
+        assert!(note_structure("본문\n---\n뒤").iter().map(|b| b.kind)
+            .eq([note_blocks::Kind::Text, note_blocks::Kind::Rule, note_blocks::Kind::Text]));
+    }
+
+    #[test]
+    fn code_panel_respects_indentation_and_real_closing_fence() {
+        let source = "  ```java\n  int value = 1;\n  ```\n";
+        let block = code_blocks(source).remove(0);
+        assert_eq!(block.language, "java");
+        assert_eq!(source[block.close.clone()].trim(), "```");
+        for tail in ["~", "~~", "~~~", "``"] {
+            let source = format!("```rust\nlet x = 1;\n{tail}");
+            let block = code_blocks(&source).remove(0);
+            assert!(block.close.is_empty());
+            assert!(hidden_syntax(&source).is_empty());
+        }
+    }
+    #[test]
+    fn quote_prefix_visibility_matches_visual_block_commit() {
+        for source in [">", ">>", ">text", "a >", "\\>", "> >", "> >>", "한글 😀\n>"] {
+            assert!(hidden_syntax(source).is_empty(), "{source}");
+            for block in markdown_shortcuts::blocks(source) {
+                let prefix = &source[block.prefix];
+                assert!(prefix.ends_with(' '), "uncommitted prefix: {source}");
+            }
+        }
+        for source in ["> ", "> 한글 😀", "> > nested", "  > quote", "> quote\r\n> next"] {
+            assert!(hidden_syntax(source).is_empty(), "duplicate concealment: {source}");
+            let blocks = markdown_shortcuts::blocks(source);
+            assert!(!blocks.is_empty(), "missing quote: {source}");
+            assert!(blocks.iter().all(|block| block.quote_depth > 0));
+        }
+        assert_eq!(markdown_shortcuts::blocks("> >")[0].prefix, 0..2);
+        assert_eq!(markdown_shortcuts::blocks("> > nested")[0].prefix, 0..4);
+        assert!(markdown_shortcuts::blocks("```\n> code\n```").is_empty());
+    }
+    #[test]
+    fn korean_surrogates_use_utf16_native_ranges() {
+        let source = "앞 😀 한글 받침 뒤";
+        let start = source.find("한글 받침").unwrap();
+        let r = utf16_range(source, start..start + "한글 받침".len());
+        assert_eq!((r.location, r.length), (5, 5));
+    }
+    #[test]
+    fn source_navigation_uses_recorded_paragraph() {
+        let source = "같은 구절\r\n\r\n둘째 같은 구절\r\n\r\n\r\n\r\n마지막";
+        let found = paragraph_quote_range(source, "같은 구절", 2).unwrap();
+        assert_eq!(&source[found.clone()], "같은 구절");
+        assert_eq!(found.start, source.find("둘째").unwrap() + "둘째 ".len());
+        assert!(paragraph_quote_range(source, "같은 구절", 3).is_none());
+        assert!(paragraph_quote_range(source, "마지막", 4).is_some());
+    }
+    #[test]
+    fn table_preview_has_cells_and_last_row_anchor() {
+        let source = "| 열 | 값 |\n|---|---|\n| 한글 | **둘** |\n";
+        let tables = table_previews(source);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].rows, vec![vec!["열", "값"], vec!["한글", "둘"]]);
+        let r = tables[0].anchor(source);
+        assert_eq!(
+            r.location,
+            source[..source.find("| 한글").unwrap()]
+                .encode_utf16()
+                .count()
+        );
+    }
+    #[test]
+    fn table_preview_collapses_only_the_first_blank_line_after_the_table() {
+        for separator in ["\n", "  \r\n", "\t\n"] {
+            let source = format!("| 열 | 값 |\n|---|---|\n| 한글 | 😀 |\n{separator}\n본문");
+            let table = table_previews(&source).remove(0);
+            assert_eq!(&source[table.separator_line(&source).unwrap()], separator);
+        }
+        let source = "| 열 | 값 |\n|---|---|\n| 한글 | 😀 |\n";
+        assert_eq!(table_previews(source)[0].separator_line(source), None);
+    }
+    #[test]
+    fn markdown_coverage_and_byte_boundaries() {
+        let source = "# 제목\n\n**굵게** *기울임* [링크](https://example.com) ![그림](image.png)\n\n- [ ] 체크\n\n> 인용\n\n```rust\nfn main() {}\n```\n\n| 열 | 값 |\n|---|---|\n| 한글 | 1 |\n";
+        let s = spans(source);
+        for needle in [
+            Treatment::Heading(1),
+            Treatment::Bold,
+            Treatment::Italic,
+            Treatment::Image,
+            Treatment::List,
+            Treatment::Quote,
+            Treatment::CodeBlock,
+            Treatment::Table,
+        ] {
+            assert!(
+                s.iter().any(|s| s.treatment == needle),
+                "missing {needle:?}"
+            );
+        }
+        for span in s {
+            let r = utf16_range(source, span.bytes);
+            assert!(r.length > 0);
+        }
+    }
+
+    /// The structure a styling pass builds, with every image link drawn.
+    fn atoms_of(source: &str) -> hidden_atoms::Structure {
+        let all = spans(source);
+        let syntax = line_syntax(source, &all);
+        let blocks = markdown_shortcuts::blocks(source);
+        let codes = code_blocks(source);
+        let tables: Vec<_> = table_previews(source).iter()
+            .map(|table| table.bytes.start..table.separator_line(source).map_or(table.bytes.end, |line| line.end))
+            .collect();
+        let rules: Vec<_> = all.iter().filter(|span| span.treatment == Treatment::Rule).map(|span| span.bytes.clone()).collect();
+        let images: Vec<DrawnImage> = image_edit::markdown::images(source).into_iter().map(|image| {
+            let line = source[image.bytes.end..].find('\n').map_or(source.len(), |n| image.bytes.end + n + 1);
+            let blank = source[line..].split_inclusive('\n').next().filter(|next| next.ends_with('\n') && next.trim().is_empty());
+            let separator = blank.filter(|_| standalone(source, &image.bytes)).map(|next| line..line + next.len());
+            (image.bytes, separator)
+        }).collect();
+        note_atoms(source, &syntax, &blocks, &codes, &tables, &rules, &images, None)
+    }
+    fn by_char(source: &str) -> impl Fn(usize, bool) -> usize + '_ {
+        move |at, forward| {
+            if forward {
+                at + source[at..].chars().next().map_or(0, char::len_utf8)
+            } else {
+                source[..at].char_indices().next_back().map_or(0, |(i, _)| i)
+            }
+        }
+    }
+    /// The note after a key, a paste or a drop asked to replace `range` with
+    /// `text`. `caret` is where the caret stood when a delete key measured it.
+    fn gated(source: &str, range: Range<usize>, text: &str, caret: Option<usize>) -> String {
+        let mut result = source.to_owned();
+        match atoms_of(source).guard(source, range.clone(), text, caret, &by_char(source)) {
+            hidden_atoms::Guarded::Same => result.replace_range(range, text),
+            hidden_atoms::Guarded::Edit { range, replacement, .. } => result.replace_range(range, &replacement),
+            hidden_atoms::Guarded::Refuse => {}
+        }
+        result
+    }
+
+    #[test]
+    fn c1_no_key_or_click_leaves_the_caret_in_hidden_syntax() {
+        use hidden_atoms::Motion;
+        // ⌘← and ⌘↑ on a line with a prefix stop where its text starts.
+        for (source, text) in [("# 제목", "제목"), ("- 항목", "항목"), ("> 인용", "인용"), ("1. 하나", "하나"), ("- [ ] 할 일", "할 일")] {
+            let s = atoms_of(source);
+            let step = by_char(source);
+            let start = source.find(text).unwrap();
+            assert_eq!(s.rest(source, source.len(), 0, Motion::Jump, &step), start, "{source}");
+            // ⌃B there has nowhere to go on the first line.
+            assert_eq!(s.rest(source, start, start - 1, Motion::Char, &step), start, "{source}");
+            // Text typed before the prefix lands in the line's text.
+            assert_eq!(gated(source, 0..0, "X", Some(0)), format!("{}X{text}", &source[..start]), "{source}");
+        }
+        // ⌥→ before a link never stops in its hidden address, and a click on
+        // the address continues the link text.
+        let source = "앞 [링크](https://example.com/a-b) 뒤";
+        let s = atoms_of(source);
+        let step = by_char(source);
+        let hidden = source.find("](").unwrap()..source.find(" 뒤").unwrap();
+        for to in hidden.start + 1..hidden.end {
+            assert_eq!(s.rest(source, hidden.start, to, Motion::Jump, &step), hidden.end);
+            assert_eq!(s.rest(source, 0, to, Motion::Point, &step), hidden.start);
+        }
+        // Nor in the closing tag of underlined text.
+        let source = "<u>밑줄</u> 뒤";
+        let s = atoms_of(source);
+        let close = source.find("</u>").unwrap();
+        for to in close + 1..close + 4 {
+            assert_eq!(s.rest(source, 0, to, Motion::Point, &by_char(source)), close);
+        }
+        // ↓ and → from the last line of a code block land in the text of what follows.
+        for (next, text) in [("## 제목", "제목"), ("- 항목", "항목"), ("```\n다음 코드\n```", "다음 코드")] {
+            let source = format!("```\ncode\n```\n{next}");
+            let s = atoms_of(&source);
+            let step = by_char(&source);
+            let end = source.find("code").unwrap() + 4;
+            for motion in [Motion::Char, Motion::Line] {
+                assert_eq!(s.rest(&source, end, end + 1, motion, &step), source.find(text).unwrap(), "{next}");
+            }
+        }
+    }
+
+    #[test]
+    fn c2_extending_a_selection_crosses_hidden_syntax_in_one_step() {
+        use hidden_atoms::Motion;
+        let source = "앞 [링크](https://example.com) 뒤";
+        let s = atoms_of(source);
+        let step = by_char(source);
+        let anchor = source.find("링크").unwrap();
+        let text_end = source.find("](").unwrap();
+        let link_end = source.find(" 뒤").unwrap();
+        // ⇧→ at the end of the link text selects the space after the link.
+        assert_eq!(s.select(source, anchor..text_end, anchor..text_end + 1, Motion::Char, &step), anchor..link_end + 1);
+        // ⇧← gives the space back, then takes the last letter of the link.
+        assert_eq!(s.select(source, anchor..link_end + 1, anchor..link_end, Motion::Char, &step), anchor..link_end);
+        assert_eq!(s.select(source, anchor..link_end, anchor..link_end - 1, Motion::Char, &step), anchor..text_end - "크".len());
+        // A drag that ends in the address takes the whole link.
+        assert_eq!(s.select(source, 0..0, 0..text_end + 5, Motion::Point, &step), 0..link_end);
+        // From the end of the link text only the address lies before the
+        // space: ⇧→ takes the space, and ⇧← gives back all of it.
+        assert_eq!(s.select(source, text_end..text_end, text_end..text_end + 1, Motion::Char, &step), text_end..link_end + 1);
+        assert_eq!(s.select(source, text_end..link_end + 1, text_end..link_end, Motion::Char, &step), text_end..text_end);
+        // At the end of a line the selection goes on to the line break.
+        let source = "[링크](a.md)\n뒤";
+        let text_end = source.find("](").unwrap();
+        let s = atoms_of(source);
+        assert_eq!(s.select(source, text_end..text_end, text_end..text_end + 1, Motion::Char, &by_char(source)), text_end..source.find('뒤').unwrap());
+    }
+
+    #[test]
+    fn c3_writing_leaves_formatted_text_at_the_end_of_a_note() {
+        use hidden_atoms::Motion;
+        let source = "**굵게**";
+        let s = atoms_of(source);
+        let step = by_char(source);
+        let inside = source.len() - 2;
+        assert_eq!(s.rest(source, inside, inside + 1, Motion::Char, &step), source.len());
+        assert_eq!(gated(source, source.len()..source.len(), "x", Some(source.len())), "**굵게**x");
+        assert_eq!(gated(source, inside..inside, "x", Some(inside)), "**굵게x**");
+    }
+
+    #[test]
+    fn c4_a_drawn_table_is_stepped_over_whole() {
+        use hidden_atoms::Motion;
+        let source = "위\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n아래";
+        let s = atoms_of(source);
+        let step = by_char(source);
+        let table = source.find("| A").unwrap();
+        let below = source.find("아래").unwrap();
+        assert_eq!(s.rest(source, table - 1, table, Motion::Char, &step), below);
+        assert_eq!(s.rest(source, below, below - 1, Motion::Char, &step), table - 1);
+        for to in table..below {
+            for motion in [Motion::Jump, Motion::Line, Motion::Point] {
+                assert_eq!(s.rest(source, 0, to, motion, &step), below, "{motion:?} to {to}");
+            }
+            assert_eq!(s.rest(source, source.len(), to, Motion::Line, &step), table - 1, "up to {to}");
+        }
+        // Neither delete key reaches into it. The blank line above may go.
+        assert_eq!(gated(source, below - 1..below, "", Some(below)), source);
+        assert_eq!(gated(source, table - 1..table, "", Some(table - 1)), source.replacen("\n\n", "\n", 1));
+        assert_eq!(table_previews(&source.replacen("\n\n", "\n", 1)).len(), 1);
+    }
+
+    #[test]
+    fn e2_no_delete_or_typed_replacement_breaks_hidden_structure() {
+        // fn+Delete at the end of the last code line and of the line above a block.
+        let source = "앞\n```\ncode\n```\n뒤 문단";
+        let code_end = source.find("code").unwrap() + 4;
+        assert_eq!(gated(source, code_end..code_end + 1, "", Some(code_end)), source);
+        assert_eq!(gated(source, 3..4, "", Some(3)), source);
+        // At the end of bold text and of link text it deletes what is visible next.
+        let source = "**굵게** 뒤";
+        let inside = source.find("게").unwrap() + 3;
+        assert_eq!(gated(source, inside..inside + 1, "", Some(inside)), "**굵게**뒤");
+        let source = "[링크](https://example.com)뒤";
+        let inside = source.find("](").unwrap();
+        assert_eq!(gated(source, inside..inside + 1, "", Some(inside)), "[링크](https://example.com)");
+        // Above a table it changes nothing; above a heading it joins the text.
+        let source = "위\n| A |\n|---|\n| 1 |\n";
+        assert_eq!(table_previews(source).len(), 1);
+        assert_eq!(gated(source, 3..4, "", Some(3)), source);
+        assert_eq!(gated("위\n# 제목", 3..4, "", Some(3)), "위제목");
+        // ⌥⌫ at the start of an item's text takes the bullet, not the line above.
+        let source = "가나 다라\n- 항목";
+        let text = source.find("항목").unwrap();
+        assert_eq!(gated(source, source.find("다라").unwrap()..text, "", Some(text)), "가나 다라\n항목");
+        // ⌥⌫ after bold text takes the text with its marks.
+        let source = "앞 **굵게** 뒤";
+        let (start, end) = (source.find("굵게").unwrap(), source.find(" 뒤").unwrap());
+        assert_eq!(gated(source, start..end, "", Some(end)), "앞  뒤");
+        // ⌃K in the middle of bold text and a selection from there out of
+        // it keep the closing marks.
+        let source = "**굵게** 뒤";
+        let middle = source.find("게").unwrap();
+        assert_eq!(gated(source, middle..source.len(), "", Some(middle)), "**굵**");
+        assert_eq!(gated(source, middle..source.len() - 3, "", None), "**굵**뒤");
+        // Typing over a triple-clicked last code line keeps its line break.
+        let source = "```\ncode\n```\n뒤";
+        let line = source.find("code").unwrap();
+        assert_eq!(gated(source, line..line + 5, "x", None), "```\nx\n```\n뒤");
+    }
+
+    #[test]
+    fn i1_a_drawn_image_is_one_block() {
+        use hidden_atoms::Motion;
+        let source = "위 글\n\n![이미지](a.png)\n\n아래 문단입니다";
+        let s = atoms_of(source);
+        let image = source.find("![").unwrap();
+        let below = source.find("아래").unwrap();
+        // Backspace below it takes the image with its hidden blank line.
+        assert_eq!(s.drawn_before(below), Some(image..below));
+        // A delete the editor does not handle changes nothing.
+        assert_eq!(gated(source, below - 1..below, "", Some(below)), source);
+        let source = "위 글\n![이미지](a.png)\n\n아래";
+        assert_eq!(gated(source, 7..8, "", Some(7)), source);
+        // ⌘↑ in a note that starts with an image goes below it, and text
+        // typed where the image begins gets a line of its own.
+        let source = "![이미지](a.png)\n\n아래";
+        let s = atoms_of(source);
+        assert_eq!(s.rest(source, source.len(), 0, Motion::Jump, &by_char(source)), source.find("아래").unwrap());
+        assert_eq!(gated(source, 0..0, "x", Some(0)), format!("x\n{source}"));
+    }
+
+    /// Notes whose syntax is all hidden, so that any syntax character found
+    /// in the visible text of a result was laid bare by the edit.
+    const HIDDEN_NOTES: [&str; 3] = [
+        "# 제목\n\n앞 **굵게** 가운데 글\n\n- 항목 하나\n- [ ] 할 일\n  - 안쪽 [링크](https://example.com) 뒤\n\n> 인용 <u>밑줄</u> 글\n\n1. 하나\n2. 둘\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\n| 열 | 값 |\n|---|---|\n| 가 | 나 |\n\n![이미지](a.png)\n\n---\n\n마지막 문단\n",
+        "첫 줄 `코드` 뒤\n```\ncode\n```\n## 둘째 *기울임* 끝\n![이미지](a.png)\n\n아래 ~~취소~~ 글\n| A |\n|---|\n| 1 |\n",
+        "```\n```\n글\n\n---\n- **굵게**\n> # 인용 제목\n",
+    ];
+
+    /// What the reader sees of a note: its text without hidden syntax, drawn
+    /// blocks and code.
+    fn visible(source: &str) -> String {
+        let mut hidden: Vec<Range<usize>> = atoms_of(source).atoms().iter().map(|atom| atom.bytes.clone()).collect();
+        hidden.extend(code_blocks(source).into_iter().map(|code| code.bytes));
+        hidden.sort_by_key(|range| range.start);
+        let mut text = String::new();
+        let mut end = 0;
+        for range in hidden {
+            if range.start > end {
+                text.push_str(&source[end..range.start]);
+            }
+            end = end.max(range.end);
+        }
+        text.push_str(&source[end.min(source.len())..]);
+        text
+    }
+
+    #[test]
+    fn guarded_edits_never_show_or_break_hidden_syntax() {
+        for note in HIDDEN_NOTES {
+            assert!(!visible(note).contains(['*', '`', '~', '|', '[', ']', '<', '#', '>']), "fixture shows syntax: {:?}", visible(note));
+            let boundaries: Vec<usize> = note.char_indices().map(|(i, _)| i).chain([note.len()]).collect();
+            let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+            let mut random = |below: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % below as u64) as usize
+            };
+            for _ in 0..6000 {
+                let first = random(boundaries.len());
+                let length = if random(3) == 0 { random(boundaries.len() - first) } else { random(4).min(boundaries.len() - 1 - first) };
+                let (a, b) = (boundaries[first], boundaries[first + length]);
+                let text = ["", "", "가", "x y", "새 글"][random(5)];
+                let caret = [None, Some(a), Some(b)][random(3)];
+                let result = gated(note, a..b, text, caret);
+                let case = format!("{a}..{b} {text:?} {caret:?}\n--- before\n{note}\n--- after\n{result}");
+                assert!(!visible(&result).contains(['*', '`', '~', '|', '[', ']', '<', '#', '>']), "syntax shows: {:?}\n{case}", visible(&result));
+                assert!(code_blocks(&result).iter().all(|code| !code.close.is_empty()), "a code block lost its end\n{case}");
+                let left = |blocks: Vec<Range<usize>>| blocks.into_iter().filter(|block| !(a <= block.start && block.end <= b)).count();
+                assert!(code_blocks(&result).len() >= left(code_blocks(note).into_iter().map(|code| code.bytes).collect()), "a code block is gone\n{case}");
+                assert!(table_previews(&result).len() >= left(table_previews(note).into_iter().map(|table| table.bytes).collect()), "a table is gone\n{case}");
+                let pictures = |source: &str| image_edit::markdown::images(source).into_iter().map(|image| image.bytes).collect::<Vec<_>>();
+                assert!(pictures(&result).len() >= left(pictures(note)), "an image is gone\n{case}");
+            }
+        }
+    }
+}
+
+pub unsafe fn insert_diagram(
+    text: &NSTextView,
+    selection: NSRange,
+    on_caret_line: bool,
+    destination: &str,
+    base: &Path,
+    width: f64,
+) {
+    if on_caret_line {
+        if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
+            *editor.ivars().base_directory.borrow_mut() = Some(base.to_owned());
+        }
+        let markup = image_edit::attachment_markup("다이어그램", destination, width);
+        insert_note_block(text, selection, &markup, markup.len());
+        return;
+    }
+    image_edit::insert_attachment(text,NSRange::new(selection.location,0),"다이어그램",destination,base,width);
+}
