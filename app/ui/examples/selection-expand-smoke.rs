@@ -134,6 +134,50 @@ fn main() {
             assert_eq!(state(&text, source), (String::new(), 0));
         }
 
+        // A quote or list line. The hidden prefix stays out of a text
+        // selection, so after the line's text comes the block itself; then
+        // the blocks around it and the text of the note, where it rests.
+        // Each entry is the selected text and the blocks selected as blocks.
+        let walk = |text: &NSTextView, source: &str, word: &str| {
+            show(text, source, source.find(word).unwrap());
+            let mut seen: Vec<(String, Vec<String>)> = Vec::new();
+            for _ in 0..12 {
+                press(text);
+                let blocks = editor::note_excerpt(text, "노트").map_or(Vec::new(), |excerpt| {
+                    excerpt.blocks.iter().map(|range| source[range.clone()].to_string()).collect()
+                });
+                seen.push((state(text, source).0, blocks));
+            }
+            // Twelve presses end at rest: the last steps repeat.
+            assert_eq!(seen[10], seen[11], "{source:?} never rests: {seen:?}");
+            seen.dedup();
+            seen
+        };
+        let step = |selected: &str, blocks: &[&str]| (selected.to_string(), blocks.iter().map(|block| block.to_string()).collect::<Vec<_>>());
+        for (source, word, expected) in [
+            ("앞 줄\n> 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n"]), step("", &["> 인용\n", "다음\n"]), step("앞 줄\n> 인용\n다음\n", &[])]),
+            ("앞 줄\n- 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- 인용\n"]), step("", &["- 인용\n", "다음\n"]), step("앞 줄\n- 인용\n다음\n", &[])]),
+            ("앞 줄\n1. 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["1. 인용\n"]), step("", &["1. 인용\n", "다음\n"]), step("앞 줄\n1. 인용\n다음\n", &[])]),
+            ("앞 줄\n- [ ] 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- [ ] 인용\n"]), step("", &["- [ ] 인용\n", "다음\n"]), step("앞 줄\n- [ ] 인용\n다음\n", &[])]),
+            // The quote takes the hidden blank line that ends it.
+            ("앞 줄\n> 인용\n\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n\n"]), step("앞 줄\n> 인용\n\n다음\n", &[])]),
+            // Marks around a word are taken whole, as before.
+            ("앞 줄\n> 글 **굵게** 끝\n\n다음\n", "굵게", vec![step("굵게", &[]), step("**굵게**", &[]), step("글 **굵게** 끝", &[]), step("", &["> 글 **굵게** 끝\n\n"]), step("앞 줄\n> 글 **굵게** 끝\n\n다음\n", &[])]),
+            // A note of one such line shows without its prefix, so its block
+            // is where ⌘D rests: that is the whole note already.
+            ("- 인용", "인용", vec![step("인용", &[]), step("", &["- 인용"])]),
+            ("> 인용", "인용", vec![step("인용", &[]), step("", &["> 인용"])]),
+        ] {
+            assert_eq!(walk(&text, source, word), expected, "{source:?}");
+        }
+        // The text step still leaves the prefix alone: typing keeps the quote.
+        let quoted = "앞 줄\n> 인용\n다음\n";
+        show(&text, quoted, quoted.find("인용").unwrap());
+        press(&text);
+        let selected: NSRange = msg_send![&*text, selectedRange];
+        let _: () = msg_send![&*text, insertText:&*NSString::from_str("새 글"), replacementRange:selected];
+        assert_eq!(text.string().to_string(), "앞 줄\n> 새 글\n다음\n");
+
         // A note that cannot be edited and the Markdown source view have no
         // block selection: the text grows through the paragraph to the note.
         for raw in [false, true] {

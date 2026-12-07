@@ -1527,18 +1527,37 @@ unsafe fn expand_selection(text: &NSTextView) {
     let blocks = note_structure(&source);
     let selected = editor.selected_blocks(&source, &blocks);
     let note: Vec<Range<usize>> = blocks.into_iter().map(|block| block.bytes).collect();
-    match smart_edit::grow(&source, bytes(selection), word, &note, &selected) {
-        Some(smart_edit::Grown::Text(next)) => {
-            editor.clear_block_selection();
-            select(next);
+    // The gate that keeps hidden syntax whole can settle a wider selection
+    // back onto the one shown: a line taken with its quote or list prefix
+    // shows as the line's text again. Such a step is passed over, or ⌘D would
+    // stop at the text and never reach the block.
+    let mut from = bytes(selection);
+    loop {
+        match smart_edit::grow(&source, from, word.clone(), &note, &selected) {
+            Some(smart_edit::Grown::Text(next)) => {
+                select(next.clone());
+                let shown: NSRange = msg_send![text, selectedRange];
+                if selected.is_empty() && shown == selection {
+                    from = next;
+                    continue;
+                }
+                if selected.is_empty() || bytes(shown) == next {
+                    editor.clear_block_selection();
+                } else {
+                    // The note's one line, shown without its prefix: its
+                    // block stays selected, which is the whole note already.
+                    text.setSelectedRange(selection);
+                }
+            }
+            // The blocks hold the selection now; the text keeps only a caret,
+            // as it does beside blocks chosen with the mouse.
+            Some(smart_edit::Grown::Blocks(indices)) => {
+                text.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
+                editor.select_blocks(&source, note[indices].to_vec());
+            }
+            None => {}
         }
-        // The blocks hold the selection now; the text keeps only a caret, as
-        // it does beside blocks chosen with the mouse.
-        Some(smart_edit::Grown::Blocks(indices)) => {
-            text.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
-            editor.select_blocks(&source, note[indices].to_vec());
-        }
-        None => {}
+        break;
     }
 }
 

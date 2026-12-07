@@ -1245,6 +1245,26 @@ fn main() {
         assert!(is_beside(&text, "다음") && is_below(&text, "아래"));
         undo(&text, base.path());
         assert_eq!(text.string().to_string(), under);
+        // A side quote or list item that ⌘D selected goes the way one chosen
+        // by its handle does: the column counts one line fewer, and one undo
+        // brings back the line and the count together. Beside a table too.
+        let listed = column(";beside=3", "옆 줄\n- 목록\n다음\n아래\n");
+        let counted_table = left_table.replace("{\"wrap\":true}", "{\"beside\":2,\"wrap\":true}");
+        let table_quote = format!("{counted_table}> 표 옆 인용\n\n표 옆 둘째 줄\n아래 문단\n");
+        let table_list = format!("{counted_table}- 표 옆 목록\n표 옆 둘째 줄\n아래 문단\n");
+        for (source, word, left) in [
+            (&under, "인용", column(";beside=2", "옆 줄\n다음\n아래\n")),
+            (&listed, "목록", column(";beside=2", "옆 줄\n다음\n아래\n")),
+            (&table_quote, "표 옆 인용", format!("{left_table}표 옆 둘째 줄\n아래 문단\n")),
+            (&table_list, "표 옆 목록", format!("{left_table}표 옆 둘째 줄\n아래 문단\n")),
+        ] {
+            pick(&text, source, word);
+            assert_eq!(editor::selected_block_count(&text), 1, "{word}");
+            key(&text, &window, 51, "\u{7f}");
+            assert_eq!(text.string().to_string(), left, "Backspace on the side {word} ⌘D selected");
+            undo(&text, base.path());
+            assert_eq!(text.string().to_string(), **source, "one undo brings back {word} and its place in the column");
+        }
 
         // The note ends in a quote, with or without the row under it, and
         // the caret is on its last row: a block or the image moved to that
