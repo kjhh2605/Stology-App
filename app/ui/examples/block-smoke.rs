@@ -77,6 +77,13 @@ unsafe fn key(text: &NSTextView, window: &NSWindow, code: u16, characters: &str)
         &NSString::from_str(characters), &NSString::from_str(characters), false, code).unwrap();
     text.keyDown(&event);
 }
+/// ⌘D as the window offers it to the note.
+unsafe fn command_d(text: &NSTextView, window: &NSWindow) {
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Command, 0., window.windowNumber(), None,
+        &NSString::from_str("d"), &NSString::from_str("d"), false, 2).unwrap();
+    assert!(text.performKeyEquivalent(&event), "⌘D reached the note");
+}
 unsafe fn insert(text: &NSTextView, value: &str) {
     let selection: NSRange = msg_send![text, selectedRange];
     let _: () = msg_send![text, insertText:&*NSString::from_str(value), replacementRange:selection];
@@ -496,6 +503,61 @@ fn main() {
             assert_eq!(text.string().to_string(), source);
         }
 
+        // ⌘D grows the text selection to its line and then selects the block
+        // itself. Backspace, copy, the question box and the handle take it
+        // like a block chosen with the mouse.
+        let source = "가 문단\n나 문단\n\n다 문단\n라 문단\n";
+        let to_block = |text: &NSTextView, word: &str| {
+            show(text, base.path(), source);
+            text.setSelectedRange(NSRange::new(source[..source.find(word).unwrap()].encode_utf16().count(), 0));
+            for _ in 0..6 {
+                if editor::selected_block_count(text) > 0 { return; }
+                command_d(text, &window);
+            }
+            panic!("⌘D never selected the block of {word:?}");
+        };
+        to_block(&text, "다 문단");
+        let selection: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!((editor::selected_block_count(&text), selection.length), (1, 0), "the block holds the selection, the text a caret");
+        capture(&scroll, "command-d-block");
+        let excerpt = editor::note_excerpt(&text, "노트").expect("selected block for the question box");
+        assert_eq!(excerpt.blocks.len(), 1);
+        let board = NSPasteboard::generalPasteboard();
+        let saved: Vec<_> = board.types().into_iter().flat_map(|types| types.to_vec())
+            .filter_map(|t| board.dataForType(&t).map(|d| (t, d))).collect();
+        let _: () = msg_send![&*text, copy:std::ptr::null::<objc2::runtime::AnyObject>()];
+        let copied = board.stringForType(NSPasteboardTypeString).map(|s| s.to_string());
+        board.clearContents();
+        for (t, d) in saved { board.setData_forType(Some(&d), &t); }
+        assert_eq!(copied.as_deref(), Some("다 문단\n"));
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), "가 문단\n나 문단\n\n라 문단\n", "Backspace deletes the block ⌘D selected");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), source);
+        // Escape lets go of it and leaves the text alone.
+        to_block(&text, "다 문단");
+        key(&text, &window, 53, "\u{1b}");
+        key(&text, &window, 51, "\u{7f}");
+        assert!(editor::selected_block_count(&text) == 0 && text.string().to_string().contains("라 문단"), "{:?}", text.string().to_string());
+        // Once more takes the paragraph's other line, and the handle moves both.
+        to_block(&text, "가 문단");
+        command_d(&text, &window);
+        assert_eq!(editor::selected_block_count(&text), 2);
+        let (first, end) = (rect_at(&text, &window, "가 문단"), rect_at(&text, &window, "라 문단"));
+        let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., first.origin.y + 40.), NSPoint::new(40., end.origin.y + end.size.height + 20.)]);
+        let moved = text.string().to_string();
+        let at = |needle: &str| moved.find(needle).unwrap();
+        assert!(at("라 문단") < at("가 문단") && at("가 문단") < at("나 문단"), "both lines moved below: {moved:?}");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), source);
+        // The last step is the text of the whole note, with no blocks selected.
+        to_block(&text, "가 문단");
+        command_d(&text, &window);
+        command_d(&text, &window);
+        let selection: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!((editor::selected_block_count(&text), selection.location, selection.length), (0, 0, source.encode_utf16().count()));
+
         // A rule does not depend on the block above it: typed right under a
         // text line it is the same rule, and that line stays body text.
         show(&text, base.path(), "본문\n\n---\n뒤\n");
@@ -553,6 +615,6 @@ fn main() {
         assert_eq!(tables(&text).len(), 1, "undo redraws what it restores");
         text.undoManager().unwrap().redo();
         assert!(tables(&text).is_empty(), "redo redraws too");
-        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, block handle moves, margin selection with delete/copy/undo, hidden image lines skipped");
+        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, block handle moves, margin selection with delete/copy/undo, ⌘D block selection with delete/copy/attach/move, hidden image lines skipped");
     }
 }

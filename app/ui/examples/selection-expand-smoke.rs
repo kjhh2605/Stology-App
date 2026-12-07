@@ -1,0 +1,155 @@
+//! Native expandSelection: (⌘D) regression against AppKit's real word ranges.
+//! cargo run --manifest-path app/ui/Cargo.toml --example selection-expand-smoke
+#[path = "../src/scrollbar.rs"]
+#[allow(dead_code)]
+mod scrollbar;
+#[path = "../src/font.rs"]
+mod font;
+#[path = "../src/editor.rs"]
+#[allow(dead_code)]
+mod editor;
+#[path = "../src/pdf_annotations.rs"]
+#[allow(dead_code)]
+mod pdf_annotations;
+#[path = "../src/pdf_save.rs"]
+#[allow(dead_code)]
+mod pdf_save;
+#[path = "../src/pdf_session.rs"]
+#[allow(dead_code)]
+mod pdf_session;
+
+use objc2::{msg_send, runtime::AnyObject, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+
+/// Put the caret at `|` and return what one ⌘D selects.
+unsafe fn expanded(text: &NSTextView, marked: &str) -> String {
+    let caret = marked.find('|').expect("caret mark");
+    let source = marked.replacen('|', "", 1);
+    text.setString(&NSString::from_str(&source));
+    text.setSelectedRange(NSRange::new(source[..caret].encode_utf16().count(), 0));
+    editor::style(text);
+    let _: () = msg_send![text, expandSelection:std::ptr::null::<AnyObject>()];
+    let selected: NSRange = msg_send![text, selectedRange];
+    assert_eq!(text.string().to_string(), source, "selection changed Markdown");
+    let units: Vec<u16> = source.encode_utf16().skip(selected.location).take(selected.length).collect();
+    String::from_utf16(&units).expect("selection splits a character")
+}
+
+fn main() {
+    unsafe {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let _app = NSApplication::sharedApplication(mtm);
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+        let (scroll, text) = editor::make_editor(frame);
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        window.setContentView(Some(&scroll));
+        assert!(window.makeFirstResponder(Some(&text)));
+
+        for (marked, expected) in [
+            // Inside or in front of a word: that word.
+            ("세포 호|흡은 중요하다", "호흡은"),
+            ("세포 |호흡은 중요하다", "호흡은"),
+            ("cell res|piration matters", "respiration"),
+            // At the end of a word the caret still touches it: never the space after it.
+            ("세포| 호흡은 중요하다", "세포"),
+            ("cell| respiration matters", "cell"),
+            // Punctuation after the caret.
+            ("세포 호흡|, 그리고 광합성.", "호흡"),
+            ("(cell respiration|) matters", "respiration"),
+            // End of a line and end of the note.
+            ("세포 호흡|\n다음 줄", "호흡"),
+            ("first line|\nsecond", "line"),
+            ("다음 줄|", "줄"),
+            // Punctuation is not a word: the smallest structure, never spacing alone.
+            ("세포 호흡은 중요하다.|\n다음 줄", "세포 호흡은 중요하다."),
+            ("cell,| respiration\nnext", "cell, respiration"),
+            // A sign the caret touches is taken alone; a word beside it comes first.
+            ("다음 |→ 단계", "→"),
+            ("다음 →| 단계", "→"),
+            ("좋아요 😀|", "😀"),
+            ("끝 ❤️|\n다음", "❤️"),
+            ("세포|→ 호흡", "세포"),
+            ("세포 →|호흡", "호흡"),
+            // An empty line holds nothing to select.
+            ("앞 문단\n|\n뒤 문단", ""),
+            ("앞 문단\n|", ""),
+            ("앞\n\n```rust\na\n|\nb\n```\n\n뒤", ""),
+        ] {
+            assert_eq!(expanded(&text, marked), expected, "{marked:?}");
+        }
+
+        let press = |text: &NSTextView| {
+            let _: () = msg_send![text, expandSelection:std::ptr::null::<AnyObject>()];
+        };
+        // The selected text and the number of blocks selected as blocks.
+        let state = |text: &NSTextView, source: &str| {
+            let selected: NSRange = msg_send![text, selectedRange];
+            let units: Vec<u16> = source.encode_utf16().skip(selected.location).take(selected.length).collect();
+            (String::from_utf16(&units).unwrap(), editor::selected_block_count(text))
+        };
+        let show = |text: &NSTextView, source: &str, caret: usize| {
+            text.setString(&NSString::from_str(source));
+            text.setSelectedRange(NSRange::new(source[..caret].encode_utf16().count(), 0));
+            editor::style(text);
+        };
+
+        // Text grows to the whole line, then the line is selected as a block,
+        // then the blocks of its paragraph, and last the text of the note.
+        let source = "첫 문장. 둘째 문장.\n이어지는 줄\n\n끝 문단\n";
+        show(&text, source, 0);
+        for expected in [
+            ("첫", 0),
+            ("첫 문장.", 0),
+            ("첫 문장. 둘째 문장.", 0),
+            ("", 1),
+            ("", 2),
+            (source, 0),
+            (source, 0),
+        ] {
+            press(&text);
+            assert_eq!(state(&text, source), (expected.0.to_string(), expected.1));
+        }
+
+        // Blocks chosen with the mouse grow the same way.
+        show(&text, source, 0);
+        let second = source.find("이어지는").unwrap();
+        assert!(editor::reveal_blocks(&text, &[second..source.find("\n끝").unwrap()], &["이어지는 줄".to_string()]));
+        assert_eq!(editor::selected_block_count(&text), 1);
+        press(&text);
+        assert_eq!(state(&text, source), (String::new(), 2));
+        press(&text);
+        assert_eq!(state(&text, source), (source.to_string(), 0));
+
+        // An empty line stays empty however often ⌘D is pressed.
+        show(&text, source, source.find("\n\n").unwrap() + 1);
+        for _ in 0..3 {
+            press(&text);
+            assert_eq!(state(&text, source), (String::new(), 0));
+        }
+
+        // A note that cannot be edited and the Markdown source view have no
+        // block selection: the text grows through the paragraph to the note.
+        for raw in [false, true] {
+            show(&text, source, 0);
+            if raw { editor::set_raw_view(&text, true); } else { text.setEditable(false); }
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                press(&text);
+                let (selected, blocks) = state(&text, source);
+                assert_eq!(blocks, 0);
+                seen.push(selected);
+            }
+            if raw { editor::set_raw_view(&text, false); } else { text.setEditable(true); }
+            assert!(seen.contains(&"첫 문장. 둘째 문장.\n이어지는 줄".to_string()), "{seen:?}");
+            assert_eq!(seen.last().map(String::as_str), Some(source));
+        }
+        println!("selection-expand-smoke: ok");
+    }
+}
