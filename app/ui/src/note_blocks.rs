@@ -31,11 +31,12 @@ pub enum Placement {
     Right,
 }
 
-/// An attachment and the single block that sits in the other column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An attachment and the blocks that sit in the other column.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub media: usize,
-    pub side: Option<usize>,
+    /// The side blocks, in block indices; empty when nothing sits beside it.
+    pub side: Range<usize>,
     pub placement: Placement,
 }
 
@@ -135,22 +136,135 @@ pub fn subtree(blocks: &[Block], index: usize) -> Range<usize> {
     index..end
 }
 
-/// Pair each placed attachment with the block that follows it. A rule always
-/// takes a whole row, and a block already used as a side block starts no row.
-pub fn rows(blocks: &[Block], placement: impl Fn(usize) -> Option<Placement>) -> Vec<Row> {
+/// Lines of text stack in a column. Any other block is a column on its own.
+pub fn stacks(kind: Kind) -> bool {
+    matches!(kind, Kind::Blank | Kind::Text | Kind::Item)
+}
+
+/// Give each placed attachment the blocks that follow it as its side blocks.
+/// `placed` answers the placement and how many side blocks the attachment
+/// asks for. Only lines of text stack: a column ends at the first block that
+/// is not one, which also is the whole column when it comes first. A rule
+/// always takes a whole row, and a side block starts no row of its own.
+pub fn rows(blocks: &[Block], placed: impl Fn(usize) -> Option<(Placement, usize)>) -> Vec<Row> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < blocks.len() {
-        if let Some(placement) = placement(index) {
-            let side = (placement != Placement::Full && blocks.get(index + 1).is_some_and(|b| b.kind != Kind::Rule))
-                .then_some(index + 1);
-            result.push(Row { media: index, side, placement });
-            index += 1 + usize::from(side.is_some());
+        if let Some((placement, wanted)) = placed(index) {
+            let first = index + 1;
+            let mut end = first;
+            if placement != Placement::Full && blocks.get(first).is_some_and(|b| b.kind != Kind::Rule) {
+                end += 1;
+                if stacks(blocks[first].kind) {
+                    while end - first < wanted && blocks.get(end).is_some_and(|b| stacks(b.kind)) {
+                        end += 1;
+                    }
+                }
+            }
+            result.push(Row { media: index, side: first..end, placement });
+            index = end;
         } else {
             index += 1;
         }
     }
     result
+}
+
+/// How many blocks can stack beside the attachment at `media`: the lines of
+/// text that follow it without a break.
+pub fn column_room(blocks: &[Block], media: usize) -> usize {
+    blocks[media + 1..].iter().take_while(|block| stacks(block.kind)).count()
+}
+
+/// Block order once `moving` goes in front of `target` (`None` takes them
+/// out), and the positions the moved blocks land at.
+fn order(count: usize, moving: &[usize], target: Option<usize>) -> (Vec<usize>, Range<usize>) {
+    let kept = |i: &usize| !moving.contains(i);
+    let mut order: Vec<usize> = (0..count).filter(kept).collect();
+    let mut landing = 0..0;
+    if let Some(target) = target {
+        let at = (0..target).filter(kept).count();
+        landing = at..at + moving.len();
+        order.splice(at..at, moving.iter().copied());
+    }
+    (order, landing)
+}
+
+/// How many side blocks a row has after the same move as `reordered`. A
+/// column keeps the blocks it had that stay where they follow its attachment.
+/// Moved blocks are in a column only when they were dropped into the one of
+/// `joining`, or moved along with their own attachment. An attachment moved
+/// away from its column starts over with the one block that follows it.
+/// Returns `(media, count)` for the rows whose count changes.
+pub fn side_counts(
+    blocks: &[Block],
+    rows: &[Row],
+    moving: &[usize],
+    target: Option<usize>,
+    joining: Option<usize>,
+) -> Vec<(usize, usize)> {
+    let (order, _) = order(blocks.len(), moving, target);
+    rows.iter().filter(|row| row.placement != Placement::Full).filter_map(|row| {
+        let at = order.iter().position(|block| *block == row.media)?;
+        let mut count = 0;
+        for block in &order[at + 1..] {
+            let kind = blocks[*block].kind;
+            let member = if moving.contains(block) {
+                joining == Some(row.media) || (moving.contains(&row.media) && row.side.contains(block))
+            } else {
+                row.side.contains(block)
+            };
+            if !member || kind == Kind::Rule || (count > 0 && !stacks(kind)) {
+                break;
+            }
+            count += 1;
+            if !stacks(kind) {
+                break;
+            }
+        }
+        let count = count.max(1);
+        (count != row.side.len().max(1)).then_some((row.media, count))
+    }).collect()
+}
+
+/// How many lines a column of side text holds once `edit` is replaced by
+/// `text`: lines typed, pasted or joined inside a column stay in it, so the
+/// blocks below the row never move up beside the attachment and none of the
+/// column's fall below it. `full` says a column already reaches the bottom of
+/// its attachment; lines added below its last one then start below the row.
+/// Returns the attachment's block and its count, or `None` outside a column.
+pub fn side_after_edit(
+    source: &str,
+    blocks: &[Block],
+    rows: &[Row],
+    edit: Range<usize>,
+    text: &str,
+    full: impl Fn(&Row) -> bool,
+) -> Option<(usize, usize)> {
+    let breaks = |text: &str| text.bytes().filter(|b| *b == b'\n').count();
+    let row = rows.iter().find(|row| {
+        !row.side.is_empty()
+            && stacks(blocks[row.side.start].kind)
+            && blocks[row.side.start].bytes.start <= edit.start
+            && edit.start <= blocks[row.side.end - 1].bytes.end
+    })?;
+    let start = blocks[row.side.start].bytes.start;
+    let tail = blocks[row.side.end - 1].bytes.clone();
+    // The line break that ends the column, or the end of a note without one.
+    let last = if source[..tail.end].ends_with('\n') { tail.end - 1 } else { tail.end };
+    if edit.start > last {
+        return None;
+    }
+    let kept = breaks(&source[start..edit.start]) + breaks(text);
+    let lines = if edit.end > last {
+        // The column's last line break goes: what follows joins its last line.
+        kept + usize::from(!text.ends_with('\n'))
+    } else if edit.is_empty() && edit.start >= tail.start && full(row) {
+        row.side.len()
+    } else {
+        kept + breaks(&source[edit.end..last]) + 1
+    };
+    Some((row.media, lines.max(1)))
 }
 
 /// Reorder whole blocks. `moving` holds ascending block indices and `target`
@@ -165,14 +279,7 @@ pub fn reordered(
     if moving.is_empty() || moving.iter().any(|i| *i >= blocks.len()) || target.is_some_and(|t| t > blocks.len()) {
         return None;
     }
-    let kept = |i: &usize| !moving.contains(i);
-    let mut order: Vec<usize> = (0..blocks.len()).filter(kept).collect();
-    let mut landing = 0..0;
-    if let Some(target) = target {
-        let at = (0..target).filter(kept).count();
-        landing = at..at + moving.len();
-        order.splice(at..at, moving.iter().copied());
-    }
+    let (order, landing) = order(blocks.len(), moving, target);
     if order.iter().copied().eq(0..blocks.len()) {
         return None;
     }
@@ -316,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn placed_attachments_take_exactly_one_side_block() {
+    fn a_placed_attachment_without_a_count_takes_exactly_one_side_block() {
         let source = "![a](a.png)\n\n옆\n아래\n![b](b.png)\n\n---\n![c](c.png)\n\n![d](d.png)\n\n뒤\n![e](e.png)\n";
         let blocks = parse(source, &[
             ("![a](a.png)", Kind::Image), ("![b](b.png)", Kind::Image), ("---", Kind::Rule),
@@ -325,20 +432,100 @@ mod tests {
         let placements = [Placement::Left, Placement::Right, Placement::Left, Placement::Left, Placement::Left];
         let rows = rows(&blocks, |i| {
             (blocks[i].kind == Kind::Image).then(|| {
-                placements[blocks[..i].iter().filter(|b| b.kind == Kind::Image).count()]
+                (placements[blocks[..i].iter().filter(|b| b.kind == Kind::Image).count()], 1)
             })
         });
         assert_eq!(rows, [
-            Row { media: 0, side: Some(1), placement: Placement::Left },
+            // The note written before columns stacked: one side block, the rest below.
+            Row { media: 0, side: 1..2, placement: Placement::Left },
             // A rule cannot sit beside an attachment.
-            Row { media: 3, side: None, placement: Placement::Right },
+            Row { media: 3, side: 4..4, placement: Placement::Right },
             // The second image is the first one's side block and starts no row.
-            Row { media: 5, side: Some(6), placement: Placement::Left },
+            Row { media: 5, side: 6..7, placement: Placement::Left },
             // Nothing follows the last attachment.
-            Row { media: 8, side: None, placement: Placement::Left },
+            Row { media: 8, side: 9..9, placement: Placement::Left },
         ]);
-        let full = super::rows(&blocks, |i| (i == 0).then_some(Placement::Full));
-        assert_eq!(full, [Row { media: 0, side: None, placement: Placement::Full }]);
+        let full = super::rows(&blocks, |i| (i == 0).then_some((Placement::Full, 3)));
+        assert_eq!(full, [Row { media: 0, side: 1..1, placement: Placement::Full }]);
+    }
+
+    const STACK: &str = "![a](a.png)\n\n옆1\n\n- 옆3\n아래\n```\n코드\n```\n끝\n";
+    fn stack(count: usize) -> (Vec<Block>, Vec<Row>) {
+        let blocks = parse(STACK, &[("![a](a.png)", Kind::Image), ("```\n코드\n```\n", Kind::Code)]);
+        let rows = rows(&blocks, |i| (i == 0).then_some((Placement::Left, count)));
+        (blocks, rows)
+    }
+
+    #[test]
+    fn a_column_stacks_the_counted_lines_of_text_and_nothing_else() {
+        // Paragraphs, blank lines and list items stack; the line after them stays below.
+        assert_eq!(stack(3).1, [Row { media: 0, side: 1..4, placement: Placement::Left }]);
+        // A count beyond the text ends at the first block that is not a line of text.
+        assert_eq!(stack(9).1, [Row { media: 0, side: 1..5, placement: Placement::Left }]);
+        // A code block, table or image is a column on its own, whatever the count.
+        let source = "![a](a.png)\n\n```\n코드\n```\n아래\n";
+        let blocks = parse(source, &[("![a](a.png)", Kind::Image), ("```\n코드\n```\n", Kind::Code)]);
+        assert_eq!(
+            rows(&blocks, |i| (i == 0).then_some((Placement::Right, 4))),
+            [Row { media: 0, side: 1..2, placement: Placement::Right }]
+        );
+    }
+
+    #[test]
+    fn text_edits_keep_a_column_to_its_own_lines() {
+        let (blocks, rows) = stack(3);
+        let at = |needle: &str| STACK.find(needle).unwrap();
+        let count = |edit: Range<usize>, text: &str| side_after_edit(STACK, &blocks, &rows, edit, text, |_| false);
+        let end = at("- 옆3") + "- 옆3".len();
+        // Enter at the end of the column's last line: the new line stays beside.
+        assert_eq!(count(end..end, "\n"), Some((0, 4)));
+        // Once the column reaches the bottom of its attachment, that line starts below it.
+        assert_eq!(side_after_edit(STACK, &blocks, &rows, end..end, "\n", |_| true), Some((0, 3)));
+        // A full column still keeps a line split above its last one.
+        let first = at("옆1") + "옆1".len();
+        assert_eq!(side_after_edit(STACK, &blocks, &rows, first..first, "\n", |_| true), Some((0, 4)));
+        // Enter in front of the first side line moves the whole column down a line.
+        assert_eq!(count(at("옆1")..at("옆1"), "\n"), Some((0, 4)));
+        // Joining two side lines takes one out of the column.
+        assert_eq!(count(first..first + 1, ""), Some((0, 2)));
+        // The line below joined to the last side line is that side line.
+        assert_eq!(count(end..end + 1, ""), Some((0, 3)));
+        // A selection from the column into the text below leaves its first line.
+        assert_eq!(count(first..at("아래") + 3, ""), Some((0, 1)));
+        assert_eq!(count(at("옆1")..at("아래") + 3, "가\n나\n"), Some((0, 2)));
+        // Pasted lines stay in the column they were pasted into.
+        assert_eq!(count(first..first, " 가\n나\n다"), Some((0, 5)));
+        // Text below the row, and the attachment's own lines, are not the column's.
+        assert_eq!(count(at("아래")..at("아래"), "\n"), None);
+        assert_eq!(count(0..0, "\n"), None);
+        // A column that ends the note without a line break grows at its end.
+        let open = "![a](a.png)\n\n옆1";
+        let blocks = parse(open, &[("![a](a.png)", Kind::Image)]);
+        let rows = super::rows(&blocks, |i| (i == 0).then_some((Placement::Left, 1)));
+        assert_eq!(side_after_edit(open, &blocks, &rows, open.len()..open.len(), "\n", |_| false), Some((0, 2)));
+    }
+
+    #[test]
+    fn block_moves_keep_each_column_to_the_blocks_it_had() {
+        let (blocks, rows) = stack(3);
+        // [그림, 옆1, 빈 줄, - 옆3, 아래, 코드, 끝]
+        // A side block that leaves, by a move or a deletion, takes its place in the column along.
+        assert_eq!(side_counts(&blocks, &rows, &[2], Some(7), None), [(0, 2)]);
+        assert_eq!(side_counts(&blocks, &rows, &[1, 2], None, None), [(0, 1)]);
+        // Deleting the whole column leaves the one block that then follows.
+        assert_eq!(side_counts(&blocks, &rows, &[1, 2, 3], None, None), [(0, 1)]);
+        // A move inside the column and a move below the row change no count.
+        assert!(side_counts(&blocks, &rows, &[3], Some(1), Some(0)).is_empty());
+        assert!(side_counts(&blocks, &rows, &[6], Some(4), None).is_empty());
+        // A block dropped into the column joins it; dropped at the same place below the row it does not.
+        assert_eq!(side_counts(&blocks, &rows, &[6], Some(4), Some(0)), [(0, 4)]);
+        assert_eq!(side_counts(&blocks, &rows, &[4, 6], Some(2), Some(0)), [(0, 5)]);
+        // A code block dropped into a column of text ends the column in front of it.
+        assert_eq!(side_counts(&blocks, &rows, &[5], Some(2), Some(0)), [(0, 1)]);
+        // The attachment moved away alone starts over with one side block.
+        assert_eq!(side_counts(&blocks, &rows, &[0], Some(7), None), [(0, 1)]);
+        // Moved with its column, it keeps it.
+        assert!(side_counts(&blocks, &rows, &[0, 1, 2, 3], Some(7), None).is_empty());
     }
 
     fn apply(source: &str, blocks: &[Block], moving: &[usize], target: Option<usize>) -> (String, String) {

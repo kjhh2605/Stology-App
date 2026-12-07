@@ -106,16 +106,16 @@ impl MarkdownEditor {
         } else {
             "\n"
         };
-        // An unfinished last line can sit beside an attachment. Ending it puts
-        // the caret line below the row, where the click was.
+        // An unfinished last line can end the column beside an attachment.
+        // Ending it puts the caret line below the row, where the click was,
+        // and the column keeps the lines it has.
         let (note, placed) = note_rows(&source);
-        if !source.ends_with('\n') && placed.last().is_some_and(|row| row.side == Some(note.len() - 1) && !is_attachment(&note[note.len() - 1])) {
+        if let Some(row) = placed.last().filter(|row| !source.ends_with('\n') && !row.side.is_empty() && row.side.end == note.len() && !is_attachment(&note[note.len() - 1])) {
             let floor = bottom.max(last.origin.y + last.size.height);
             let rows = 1 + ((point.y - floor) / NOTE_ROW_PITCH).floor().max(0.) as usize;
-            self.breakUndoCoalescing();
-            self.insert_block_text(&NSString::from_str(&ending.repeat(rows)), end);
-            self.breakUndoCoalescing();
-            self.setSelectedRange(NSRange::new(end.location + rows * ending.len(), 0));
+            let mut result = with_beside(&source, &note[row.media], row.side.len()).unwrap_or_else(|| source.clone());
+            result.push_str(&ending.repeat(rows));
+            commit_source(self, &result, Some(result.len()));
             return true;
         }
         // Only a block that ends the note has no line below it to click.
@@ -170,20 +170,25 @@ impl MarkdownEditor {
         let Some(index) = note_blocks::block_at(&note, byte) else {
             return false;
         };
-        let Some(row) = rows.iter().find(|r| r.media == index || r.side == Some(index)) else {
+        let Some(row) = rows.iter().find(|r| r.media == index || r.side.contains(&index)) else {
             return false;
         };
-        if let Some(side) = row.side {
+        if !row.side.is_empty() {
             // Two attachments fill the row. Text beside one keeps native clicks
-            // on its lines; below them the caret goes to the end of that block.
-            if rows.iter().any(|r| r.media == side) || row.side == Some(index) || is_attachment(&note[side]) {
+            // on its lines; below them the caret goes to the end of the column.
+            let (first, side) = (row.side.start, row.side.end - 1);
+            if rows.iter().any(|r| r.media == first) || row.side.contains(&index) || is_attachment(&note[first]) {
                 return true;
             }
             let content = source[note[side].bytes.clone()].trim_end_matches(['\r', '\n']);
             let end = source[..note[side].bytes.start + content.len()].encode_utf16().count();
             let extra_line = note[side].bytes.end == source.len() && source.ends_with('\n');
-            let below = content.is_empty()
-                || paragraph_text_bottom(self, end - 1, extra_line).is_none_or(|bottom| point.y >= bottom);
+            // An empty last line has no text to be below: the line above it has.
+            let below = if content.is_empty() {
+                side == first || paragraph_text_bottom(self, end - 1, false).is_none_or(|bottom| point.y >= bottom)
+            } else {
+                paragraph_text_bottom(self, end - 1, extra_line).is_none_or(|bottom| point.y >= bottom)
+            };
             if !below || !window.makeFirstResponder(Some(self)) {
                 return false;
             }

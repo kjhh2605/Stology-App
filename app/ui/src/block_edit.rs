@@ -8,21 +8,24 @@ fn note_rows(source: &str) -> (Vec<note_blocks::Block>, Vec<note_blocks::Row>) {
     let images = image_edit::markdown::images(source);
     let tables = table_previews(source);
     let rows = note_blocks::rows(&note, |index| match note[index].kind {
-        Kind::Image => images.iter().find(|i| note[index].bytes.contains(&i.bytes.start)).map(image_edit::placement),
-        Kind::Table => tables.iter().find(|t| note[index].bytes.contains(&t.bytes.start)).map(InlineTableSpec::placement),
+        Kind::Image => images.iter().find(|i| note[index].bytes.contains(&i.bytes.start)).map(|i| (image_edit::placement(i), i.beside)),
+        Kind::Table => tables.iter().find(|t| note[index].bytes.contains(&t.bytes.start)).map(|t| (t.placement(), t.beside())),
         _ => None,
     });
     (note, rows)
 }
 
-/// `wrap` opens the column beside a table; `side` moves the table to the right one.
+/// `wrap` opens the column beside a table; `side` moves the table to the
+/// right one. A whole row has no column, so its count of side blocks goes.
 fn set_table_placement(layout: &mut serde_json::Value, placement: Placement) {
     let Some(values) = layout.as_object_mut() else {
         return;
     };
     values.remove("wrap");
     values.remove("side");
-    if placement != Placement::Full {
+    if placement == Placement::Full {
+        values.remove("beside");
+    } else {
         values.insert("wrap".into(), true.into());
     }
     if placement == Placement::Right {
@@ -30,14 +33,19 @@ fn set_table_placement(layout: &mut serde_json::Value, placement: Placement) {
     }
 }
 
-/// The grid comment that stores a table's placement with its other layout.
-fn table_placed(table: &InlineTableSpec, placement: Placement) -> (Range<usize>, String) {
+/// The grid comment of a table after a change to the layout it stores.
+fn table_marker(table: &InlineTableSpec, change: impl FnOnce(&mut serde_json::Value)) -> (Range<usize>, String) {
     let mut layout = table.layout.clone();
-    set_table_placement(&mut layout, placement);
+    change(&mut layout);
     let cell = table.cell_ranges[0][0].start;
     let marker = table.marker.clone().unwrap_or(cell..cell);
     let empty = layout.as_object().is_none_or(|values| values.is_empty());
     (marker, if empty { String::new() } else { format!("<!--stology-grid {layout}-->") })
+}
+
+/// The grid comment that stores a table's placement with its other layout.
+fn table_placed(table: &InlineTableSpec, placement: Placement) -> (Range<usize>, String) {
+    table_marker(table, |layout| set_table_placement(layout, placement))
 }
 
 /// The note with one attachment block moved to another placement.
@@ -59,11 +67,18 @@ fn with_placement(source: &str, block: &note_blocks::Block, placement: Placement
     Some(result)
 }
 
+/// The lines of a paragraph's layout fragment. TextKit keeps none for a
+/// fragment it has not laid out since its text or attributes last changed,
+/// and answers nil where the header promises an array.
+unsafe fn fragment_lines(fragment: &NSTextLayoutFragment) -> Option<Retained<objc2_foundation::NSArray<NSTextLineFragment>>> {
+    msg_send![fragment, textLineFragments]
+}
+
 /// Bottom of the text lines of the paragraph at `index`, without the spacing
 /// below it. `extra_line` skips the caret line TextKit adds at the note's end.
 unsafe fn paragraph_text_bottom(text: &NSTextView, index: usize, extra_line: bool) -> Option<f64> {
     let fragment = layout_fragment(text, index)?;
-    let lines = fragment.textLineFragments();
+    let lines = fragment_lines(&fragment)?;
     let last = lines.count().checked_sub(1 + usize::from(extra_line && lines.count() > 1))?;
     let bounds = lines.objectAtIndex(last).typographicBounds();
     Some(text.textContainerOrigin().y + fragment.layoutFragmentFrame().origin.y + bounds.origin.y + bounds.size.height)
@@ -82,6 +97,8 @@ unsafe fn commit_source(text: &NSTextView, result: &str, caret: Option<usize>) -
         return false;
     }
     text.breakUndoCoalescing();
+    // A block edit brings the side counts it changes along.
+    let _counted = SideCounted::begin();
     editor.insert_block_text(&NSString::from_str(replacement), utf16_range(&source, span));
     if let Some(caret) = caret {
         text.setSelectedRange(NSRange::new(result[..caret].encode_utf16().count(), 0));
