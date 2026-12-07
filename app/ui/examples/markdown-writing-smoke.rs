@@ -878,10 +878,10 @@ unsafe fn typing_feel(h: &H) {
     assert!((rect_of(h, 1, 1).origin.x - right).abs() < 0.01);
 }
 
-/// The character at the end of `source` is drawn where the caret stood
-/// before it was written, and is as tall as that caret.
+/// The character that now ends the note was written at the end of `source`.
+/// It is drawn where the caret stood before, and is as tall as that caret.
 unsafe fn lands(h: &H, source: &str, caret: NSRect, what: &str) {
-    let glyph = rect_of(h, u16len(source), 1);
+    let glyph = rect_of(h, u16len(&string(h)) - 1, 1);
     assert!(
         same(glyph.origin.y, caret.origin.y) && same(glyph.size.height, caret.size.height) && (glyph.origin.x - caret.origin.x).abs() < 0.5,
         "{source:?}: {what} at {glyph:?}, the caret was {caret:?}"
@@ -910,6 +910,8 @@ unsafe fn last_line_caret(h: &H) {
         ("# 제목\n\n", false),
         ("- 항목\n\n", false),
         ("> 인용\n\n", false),
+        // Enter in a quote leaves the hidden blank line and an empty row.
+        ("> 인용\n\n\n", false),
         // F-9: below a code block and a rule.
         ("```\ncode\n```\n", false),
         ("```\ncode\n```\n\n", false),
@@ -1036,6 +1038,7 @@ unsafe fn last_line_caret(h: &H) {
     for (source, at) in [
         ("가나다\n\n", 1), ("가나다\n\n\n", 1), ("가나다\n", 1), ("가나다\n\n라마바\n\n", 1), ("가나다\r\n\r\n", 1),
         ("# 제목\n", 3), ("# 제목\n\n", 3), ("가나다\n\n## 제목\n", 1), ("- 항목\n", 3), ("- 항목\n\n", 3), ("1. 항목\n", 4), ("> 인용\n", 3),
+        ("> 인용\n\n", 3), ("> 인용\n\n\n", 3), ("> 인용\n\n다음\n", 3),
         ("가나다\n\n---\n", 1), ("가나다\n\n---\n\n", 1), ("```\ncode\n```\n", 5), ("```\ncode\n```\n\n", 5), ("```\ncode\n", 5), ("```\ncode\n\n", 5),
         ("가나다\n\n| a | b |\n| - | - |\n| 1 | 2 |\n", 1), ("가나다\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n", 1),
         ("가나다\n\n![이미지](pixel.png \"stology:width=120;wrap=0\")\n", 1), ("가나다\n\n![이미지](pixel.png \"stology:width=120;wrap=0\")\n\n", 1),
@@ -1378,6 +1381,168 @@ unsafe fn find_bar(h: &H) {
     assert!(writing == Retained::as_ptr(&h.text) as *mut AnyObject, "D-6 the keyboard did not come back to the note");
 }
 
+/// Q-1. Enter ends a quote and the caret goes one row down. The source keeps
+/// the blank line Markdown needs under the quote. The note does not show
+/// that line: it takes no row, and the caret, the arrows and Backspace take
+/// it together with the quote's own line break.
+unsafe fn quote_gap(h: &H) {
+    show(h, "가\n나", 0);
+    let row = rect_of(h, 2, 1).origin.y - rect_of(h, 0, 1).origin.y;
+    let one_row = |from: NSRect, to: NSRect| same(to.origin.y, from.origin.y + row) && same(to.size.height, from.size.height);
+
+    // At the end of a quote that ends the note.
+    let source = "> 인용";
+    show(h, source, u16len(source));
+    let quote = caret_rect(h);
+    type_keys(h, "\n");
+    assert_eq!(string(h), "> 인용\n\n");
+    assert_eq!(selection(h), NSRange::new(5, 0));
+    let below = caret_rect(h);
+    assert!(one_row(quote, below), "Enter in a quote took the caret from {quote:?} to {below:?}; a row is {row}");
+    // What is written there is drawn where the caret stood.
+    insert(h, "가");
+    spin(0.01);
+    assert_eq!(string(h), "> 인용\n\n가\n");
+    let typed = rect_of(h, 6, 1);
+    assert!(same(typed.origin.y, below.origin.y) && (typed.origin.x - below.origin.x).abs() < 0.5, "typed under a quote at {typed:?}, the caret was {below:?}");
+    show(h, "> 인용\n\n", 5);
+    let below = caret_rect(h);
+    mark(h, "ㄱ");
+    assert!(same(rect_of(h, 6, 1).origin.y, below.origin.y), "composing under a quote moved the line");
+    commit(h, "가");
+    spin(0.01);
+    assert_eq!(string(h), "> 인용\n\n가\n");
+    assert!(same(rect_of(h, 6, 1).origin.y, below.origin.y), "writing under a quote moved the line");
+    // One undo takes the key back.
+    show(h, source, u16len(source));
+    type_keys(h, "\n");
+    undo(h);
+    assert_eq!(string(h), source);
+
+    // Inside the text of a quote, above a line, and where the blank line is
+    // there already: one row down each time, on a line that is no quote.
+    for (source, at, written, caret) in [
+        ("> 앞뒤", 3, "> 앞\n\n뒤", 5),
+        ("> 인용\n다음", 4, "> 인용\n\n\n다음", 6),
+        ("> 인용\n\n다음", 4, "> 인용\n\n\n다음", 6),
+        ("> 인용\n\n", 4, "> 인용\n\n\n", 6),
+    ] {
+        show(h, source, at);
+        let quote = caret_rect(h);
+        type_keys(h, "\n");
+        assert_eq!(string(h), written, "{source:?}");
+        assert_eq!(selection(h), NSRange::new(caret, 0), "{source:?}");
+        let below = caret_rect(h);
+        assert!(one_row(quote, below), "{source:?}: Enter took the caret from {quote:?} to {below:?}");
+        insert(h, "가");
+        spin(0.01);
+        let typed = rect_of(h, caret, 1);
+        assert!(same(typed.origin.y, below.origin.y), "{source:?}: typed at {typed:?}, the caret was {below:?}");
+    }
+    // A quote line with nothing written, under a quote line: the quote ends
+    // in that row.
+    let source = "> 인용\n> ";
+    show(h, source, u16len(source));
+    let empty = caret_rect(h);
+    type_keys(h, "\n");
+    assert_eq!(string(h), "> 인용\n\n");
+    assert_eq!(selection(h), NSRange::new(5, 0));
+    assert!(same(caret_rect(h).origin.y, empty.origin.y), "ending an empty quote line moved the caret from {empty:?} to {:?}", caret_rect(h));
+
+    // The hidden line takes no row, and no key stops on it.
+    let source = "> 인용문 한 줄\n\n다음 줄입니다\n";
+    let (end, next) = (u16end(source, "한 줄"), u16pos(source, "다음"));
+    show(h, source, end);
+    assert!(same(rect_of(h, next, 1).origin.y, rect_of(h, 2, 1).origin.y + row), "the line under a quote is not one row below it");
+    cmd(h, sel!(moveRight:));
+    assert_eq!(selection(h), NSRange::new(next, 0));
+    cmd(h, sel!(moveLeft:));
+    assert_eq!(selection(h), NSRange::new(end, 0));
+    cmd(h, sel!(moveRightAndModifySelection:));
+    assert_eq!(selection(h), NSRange::new(end, next - end));
+    // ↓ and ↑ keep their column over it.
+    select(h, 5, 0);
+    let column = caret_rect(h).origin.x;
+    cmd(h, sel!(moveDown:));
+    let down = selection(h);
+    assert!(down.length == 0 && down.location > next && down.location < u16len(source) - 1, "↓ from a quote went to {down:?}");
+    assert!((caret_rect(h).origin.x - column).abs() < 10.0, "↓ from a quote left its column {column} for {:?}", caret_rect(h));
+    cmd(h, sel!(moveUp:));
+    assert_eq!(selection(h), NSRange::new(5, 0), "↑ to a quote left its column");
+    // Backspace at the start of the line below joins it to the quote, and
+    // so does fn+Delete at the end of the quote: both line breaks go.
+    for (at, key) in [(next, sel!(deleteBackward:)), (end, sel!(deleteForward:))] {
+        show(h, source, at);
+        cmd(h, key);
+        assert_eq!(string(h), "> 인용문 한 줄다음 줄입니다\n");
+        assert_eq!(selection(h), NSRange::new(end, 0));
+        undo(h);
+        assert_eq!(string(h), source);
+        // Undo selects what it brought back. Those line breaks show no
+        // selection, so the caret stands below them: typing takes nothing.
+        spin(0.01);
+        assert_eq!(selection(h), NSRange::new(next, 0), "after undo the hidden line breaks are selected");
+    }
+    // A click on the line below is on that line.
+    show(h, source, 0);
+    let below = rect_of(h, next, 1);
+    click(h, NSPoint::new(below.origin.x + 1.0, below.origin.y + below.size.height / 2.0));
+    assert_eq!(selection(h), NSRange::new(next, 0));
+
+    // The blank line that ends the note under a quote is the row to write
+    // on: it is shown, the caret does not go below it, and what is written
+    // on it stays in its row, under the blank line the source keeps.
+    let source = "> 인용\n\n";
+    show(h, source, 4);
+    let quote = caret_rect(h);
+    cmd(h, sel!(moveDown:));
+    assert_eq!(selection(h), NSRange::new(5, 0));
+    let below = caret_rect(h);
+    assert!(one_row(quote, below), "the blank line that ends a note under a quote is at {below:?}");
+    for key in [sel!(moveDown:), sel!(moveRight:), sel!(moveToEndOfDocument:)] {
+        cmd(h, key);
+        assert_eq!(selection(h), NSRange::new(5, 0), "the caret went below the row to write on");
+    }
+    // Enter there is one row more and no row below it.
+    cmd(h, sel!(insertNewline:));
+    assert_eq!(string(h), "> 인용\n\n\n");
+    assert_eq!(selection(h), NSRange::new(7, 0));
+    let lower = caret_rect(h);
+    assert!(one_row(below, lower), "Enter on the row under a quote took the caret from {below:?} to {lower:?}");
+    insert(h, "가");
+    spin(0.01);
+    assert_eq!(string(h), "> 인용\n\n\n가");
+    assert!(same(rect_of(h, 7, 1).origin.y, lower.origin.y), "typed two rows under a quote at {:?}, the caret was {lower:?}", rect_of(h, 7, 1));
+    // With no blank line the empty last line is that row.
+    let source = "> 인용\n";
+    show(h, source, 5);
+    let below = caret_rect(h);
+    assert!(one_row(quote, below), "the empty last line under a quote is at {below:?}");
+    insert(h, "가");
+    spin(0.01);
+    assert_eq!(string(h), "> 인용\n\n가");
+    assert!(same(rect_of(h, 6, 1).origin.y, below.origin.y), "typed under a quote at {:?}, the caret was {below:?}", rect_of(h, 6, 1));
+    // The row is given up with Backspace, as Enter made it.
+    show(h, "> 인용\n\n", 5);
+    cmd(h, sel!(deleteBackward:));
+    assert_eq!(string(h), "> 인용\n");
+    assert_eq!(selection(h), NSRange::new(4, 0));
+    // Text put right under a quote is left as it was written.
+    let source = "> 인용\n다음\n";
+    show(h, source, 0);
+    assert!(same(rect_of(h, 5, 1).origin.y, rect_of(h, 2, 1).origin.y + row));
+    select(h, 5, 0);
+    cmd(h, sel!(deleteBackward:));
+    assert_eq!(string(h), "> 인용다음\n");
+    // A table typed by hand after Enter in a quote is a table as soon as
+    // its second line says so. The caret leaves the grid then, and not for
+    // the quote: nothing more is written into it.
+    show(h, "> 인용", u16len("> 인용"));
+    type_keys(h, "\n| a | b |\n|---|---|");
+    spin(0.02);
+    assert!(string(h).starts_with("> 인용\n\n| a | b |\n|---|-"), "a table typed under a quote: {:?}", string(h));
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         PANICS.fetch_add(1, Ordering::SeqCst);
@@ -1409,7 +1574,7 @@ fn main() {
             73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0, 239, 154, 95, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ]).unwrap();
         let h = H { text, window, pictures };
-        let checks: [(&str, unsafe fn(&H)); 23] = [
+        let checks: [(&str, unsafe fn(&H)); 24] = [
             ("X-1 single tilde", single_tilde),
             ("P-1 restyled lines", restyled_lines),
             ("E-1 Tab over a selection", selection_tab),
@@ -1428,6 +1593,7 @@ fn main() {
             ("I-1 I-3 picture blocks", picture_blocks),
             ("F-1 to F-11 typing feel", typing_feel),
             ("F-1 F-9 caret on the last line", last_line_caret),
+            ("Q-1 the blank line under a quote", quote_gap),
             ("T-4 T-5 table rows and columns", table_shape),
             ("D-14 source view", raw_view),
             ("N-1 N-2 N-6 link box", link_box),

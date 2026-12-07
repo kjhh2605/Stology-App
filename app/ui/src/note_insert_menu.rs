@@ -134,6 +134,15 @@ fn note_block_edit(
                     .len();
         }
     }
+    // A table is one only under a blank line; under a quote or a list item
+    // it would be read as more of their text. `table_shortcut` writes it so too.
+    if block.starts_with('|') {
+        let above = &source[..start];
+        let blank_above = above.strip_suffix('\n').is_none_or(|head| head.rsplit('\n').next().unwrap_or("").trim().is_empty());
+        if !replacement.is_empty() || !blank_above {
+            replacement.push_str(newline);
+        }
+    }
     let caret = start + replacement.len() + block[..block_caret].replace('\n', newline).len();
     replacement.push_str(&block.replace('\n', newline));
     if let Some(opener) = reopen {
@@ -223,6 +232,32 @@ mod note_insert_tests {
         }
     }
 
+    /// The table of the menu is a table wherever the caret was: under a
+    /// quote or a list item it needs the blank line it gets, and after
+    /// Enter in a quote that line is there already.
+    #[test]
+    fn a_table_from_the_menu_has_a_blank_line_above_it() {
+        for (input, expected) in [
+            ("> q¦", "> q\n\n"),
+            ("> q\n¦", "> q\n\n"),
+            ("> q\n\n¦\n", "> q\n\n"),
+            ("> q\n\n¦\n뒤", "> q\n\n"),
+            ("- q¦", "- q\n\n"),
+            ("1. q\n¦", "1. q\n\n"),
+            ("앞¦\n뒤", "앞\n\n"),
+            ("앞\r\n¦", "앞\r\n\r\n"),
+            ("¦", ""),
+            ("앞\n\n¦", "앞\n\n"),
+        ] {
+            let (source, _) = insert(input, EMPTY_NOTE_TABLE, EMPTY_NOTE_TABLE.len());
+            assert_eq!(table_previews(&source).len(), 1, "{input:?} gave {source:?}");
+            let table = table_previews(&source).remove(0).bytes.start;
+            assert_eq!(&source[..table], expected, "{input:?}");
+        }
+        // Code needs none.
+        assert_eq!(insert("> q¦", "```text\n\n```\n", 8).0, "> q\n```text\n\n```\n");
+    }
+
     #[test]
     fn inserting_after_the_last_code_line_does_not_leave_an_empty_panel() {
         let (source, _) = insert(
@@ -233,7 +268,7 @@ mod note_insert_tests {
         assert_eq!(code_blocks(&source).len(), 1);
         assert_eq!(
             source,
-            format!("```rust\none();\n```\n{EMPTY_NOTE_TABLE}after")
+            format!("```rust\none();\n```\n\n{EMPTY_NOTE_TABLE}after")
         );
     }
 

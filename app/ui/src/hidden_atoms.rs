@@ -29,6 +29,16 @@ pub enum Kind {
     /// A table drawn as a grid, with its blank line. Like `Drawn`; and in
     /// Markdown it is a table only under a blank line or under plain text.
     Table,
+    /// The line break of a quote line with the blank line under it, which
+    /// Markdown needs to end the quote and the note does not show. It is
+    /// crossed and deleted as the one line break the reader sees.
+    Gap,
+    /// The end of a note that ends in a quote: the quote's line break and
+    /// the blank line under it, if there is one. `row` is where the empty
+    /// line under the quote starts, and that is where the writer types: the
+    /// caret does not go below it, and what is written there gets the blank
+    /// line that ends the quote.
+    Tail { row: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +172,8 @@ impl Structure {
                 let cluster = self.cluster(index);
                 cluster.start < at && at < cluster.end
             }
-            Kind::Object => bytes.start < at && at < bytes.end,
+            Kind::Object | Kind::Gap => bytes.start < at && at < bytes.end,
+            Kind::Tail { row } => *row < at,
             Kind::Fence { .. } | Kind::Drawn | Kind::Table => {
                 (bytes.start < at && at < bytes.end) || (at == bytes.start && !self.opens_empty_block(index))
             }
@@ -172,6 +183,21 @@ impl Structure {
 
     pub fn rests(&self, at: usize) -> bool {
         self.blocker(at).is_none()
+    }
+
+    /// The quote's line break and the hidden blank line under it, when `at`
+    /// is on that line.
+    pub fn gap_at(&self, at: usize) -> Option<Range<usize>> {
+        let atom = &self.atoms[self.blocker(at)?];
+        (atom.kind == Kind::Gap).then(|| atom.bytes.clone())
+    }
+
+    /// The line breaks under a quote that `range` selects, when it selects
+    /// nothing else.
+    pub fn gap_holding(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        self.atoms.iter()
+            .find(|atom| atom.kind == Kind::Gap && atom.bytes.start <= range.start && range.end <= atom.bytes.end)
+            .map(|atom| atom.bytes.clone())
     }
 
     /// The drawn block that ends where the caret stands at the start of the
@@ -264,6 +290,14 @@ impl Structure {
                     _ if forward => end,
                     _ => start,
                 },
+                Kind::Gap => {
+                    if forward || motion == Motion::Point {
+                        end
+                    } else {
+                        start
+                    }
+                }
+                Kind::Tail { row } => *row,
                 Kind::Fence { .. } | Kind::Drawn | Kind::Table => {
                     if motion == Motion::Point {
                         // The foot of a code panel is the end of its code.
@@ -293,7 +327,7 @@ impl Structure {
     fn reach(&self, source: &str, from: usize, to: usize, motion: Motion, step: Step) -> usize {
         if let Some(index) = self.blocker(to) {
             let Atom { bytes, kind } = &self.atoms[index];
-            if is_line(kind) {
+            if is_line(kind) || matches!(kind, Kind::Tail { .. }) {
                 return if to == bytes.start || to < from { bytes.start } else { bytes.end };
             }
         }
@@ -348,7 +382,8 @@ impl Structure {
                     Kind::Prefix if end >= line_end(source, bytes.start) && source[..line_end(source, bytes.start)].ends_with('\n') => bytes.start,
                     Kind::Prefix => bytes.end,
                     Kind::Mark { .. } => self.cluster(index).start,
-                    Kind::Object | Kind::Fence { .. } | Kind::Drawn | Kind::Table => bytes.start,
+                    Kind::Object | Kind::Gap | Kind::Fence { .. } | Kind::Drawn | Kind::Table => bytes.start,
+                    Kind::Tail { row } => *row,
                 };
             }
             if let Some(index) = self.blocker(end) {
@@ -399,6 +434,9 @@ impl Structure {
     ///    line with a prefix, that prefix is dropped.
     /// 7. A table keeps a blank line above it when an edit would put other
     ///    text there: under a list item or a quote it would stop being one.
+    /// 8. Text written on the empty line under the quote that ends the note
+    ///    gets a blank line above it: right under the quote it would be
+    ///    read as more of the quote.
     pub fn guard(&self, source: &str, range: Range<usize>, text: &str, caret: Option<usize>, step: Step) -> Guarded {
         let whole_characters = source.is_char_boundary(range.start.min(source.len())) && source.is_char_boundary(range.end.min(source.len()));
         if self.atoms.is_empty() || range.end > source.len() || range.start > range.end || !whole_characters {
@@ -501,7 +539,7 @@ impl Structure {
                                 (a, b) = (cluster.end, step(cluster.end, true));
                             }
                         }
-                        Kind::Object if bytes.start == a && b <= bytes.end => b = bytes.end,
+                        Kind::Object | Kind::Gap if bytes.start == a && b <= bytes.end => b = bytes.end,
                         _ => {}
                     }
                 }
@@ -518,7 +556,7 @@ impl Structure {
                                 (a, b) = (step(cluster.start, false), cluster.start);
                             }
                         }
-                        Kind::Object if bytes.end == b && bytes.start <= a => a = bytes.start,
+                        Kind::Object | Kind::Gap if bytes.end == b && bytes.start <= a => a = bytes.start,
                         _ => {}
                     }
                 }
@@ -538,7 +576,7 @@ impl Structure {
         let cut = |at: usize| {
             self.index_at(at)
                 .map(|index| &self.atoms[index])
-                .filter(|atom| atom.kind != Kind::Prefix && atom.bytes.start < at && at < atom.bytes.end)
+                .filter(|atom| !matches!(atom.kind, Kind::Prefix | Kind::Tail { .. }) && atom.bytes.start < at && at < atom.bytes.end)
                 .map(|atom| atom.bytes.clone())
         };
         if let Some(atom) = cut(a) {
@@ -588,10 +626,10 @@ impl Structure {
         let mut kept: Vec<(Range<usize>, bool)> = Vec::new();
         for atom in self.atoms.iter().filter(|atom| atom.bytes.start < b && a < atom.bytes.end) {
             let stays = match &atom.kind {
-                Kind::Prefix => false,
+                Kind::Prefix | Kind::Tail { .. } => false,
                 Kind::Mark { span, .. } => !inside(span, a, b),
                 Kind::Fence { block, .. } => !inside(block, a, b),
-                Kind::Object | Kind::Drawn | Kind::Table => !inside(&atom.bytes, a, b),
+                Kind::Object | Kind::Gap | Kind::Drawn | Kind::Table => !inside(&atom.bytes, a, b),
             };
             if stays {
                 kept.push((atom.bytes.start.max(a)..atom.bytes.end.min(b), is_line(&atom.kind)));
@@ -618,6 +656,11 @@ impl Structure {
                 }
             }
         }
+        // Shortened so, the range may end between the two line breaks under
+        // a quote: it lets go of both.
+        if let Some(gap) = self.index_at(b).map(|index| &self.atoms[index]).filter(|atom| atom.kind == Kind::Gap && atom.bytes.start < b && b < atom.bytes.end) {
+            b = gap.bytes.start.max(a);
+        }
         if a == range.start && b == range.end && replacement == text {
             Guarded::Same
         } else if source[a..b] == replacement {
@@ -635,6 +678,18 @@ impl Structure {
             caret: at + text.len(),
         };
         let hidden_line_at = |at: usize| self.index_at(at).is_some_and(|i| self.atoms[i].bytes.start == at && is_line(&self.atoms[i].kind));
+        // Rule 8. Below the blank line that ends the note the text stays
+        // where the caret was put, a row lower.
+        let tail = self.atoms.last().filter(|atom| matches!(atom.kind, Kind::Tail { row } if at == row || at == atom.bytes.end));
+        if let Some(tail) = tail.filter(|_| !text.is_empty()) {
+            // Enter on that blank line is one more row: the line stays the
+            // one that ends the quote, and the caret stands below it.
+            let end = tail.bytes.end;
+            if at < end && matches!(text, "\n" | "\r\n") {
+                return Guarded::Edit { range: end..end, replacement: text.to_owned(), caret: end + text.len() };
+            }
+            return Guarded::Edit { range: at..at, replacement: format!("{breaks}{text}"), caret: at + breaks.len() + text.len() };
+        }
         match self.blocker(at) {
             Some(_) if hidden_line_at(at) => own_line(at),
             Some(_) => {
@@ -873,5 +928,46 @@ mod tests {
         assert_eq!(apply(source, &s, 18..19, "", Some(19)).0, "가나");
         assert_eq!(apply(source, &s, 3..5, "", Some(3)).0, "가나");
         assert_eq!(apply(source, &s, 0..8, "", None).0, "![그림](a.png)나");
+    }
+
+    #[test]
+    fn the_blank_line_under_a_quote_is_one_line_break() {
+        let source = "> q\n\n다음";
+        let s = Structure::new(vec![prefix(source, "> "), Atom { bytes: 3..5, kind: Kind::Gap }]);
+        let step = by_char(source);
+        let (quote, hidden, below) = (3, 4, 5);
+        assert!(s.rests(quote) && !s.rests(hidden) && s.rests(below) && s.gap_at(hidden) == Some(quote..below) && s.gap_at(below).is_none());
+        // Every key goes from the end of the quote to the line below and back.
+        for motion in [Motion::Char, Motion::Line, Motion::Jump] {
+            assert_eq!(s.rest(source, quote, hidden, motion, &step), below, "{motion:?}");
+            assert_eq!(s.rest(source, below, hidden, motion, &step), quote, "{motion:?}");
+        }
+        assert_eq!(s.rest(source, 0, hidden, Motion::Point, &step), below);
+        // ⇧→ takes the line break whole.
+        assert_eq!(s.select(source, quote..quote, quote..hidden, Motion::Char, &step), quote..below);
+        // Backspace on the line below and fn+Delete at the end of the quote
+        // join the two lines: both line breaks go.
+        assert_eq!(apply(source, &s, hidden..below, "", Some(below)), ("> q다음".to_owned(), Some(quote)));
+        assert_eq!(apply(source, &s, quote..hidden, "", Some(quote)), ("> q다음".to_owned(), Some(quote)));
+        // A selection that ends between them leaves both.
+        assert_eq!(apply(source, &s, 2..hidden, "", None).0, "> \n\n다음");
+        assert_eq!(apply(source, &s, hidden..source.len(), "", None).0, "> q\n\n");
+        // The quote goes with its blank line.
+        assert_eq!(s.guard(source, 0..below, "", None, &step), Guarded::Same);
+        // Writing at either side of it is writing in that line.
+        assert_eq!(s.guard(source, quote..quote, "x", None, &step), Guarded::Same);
+        assert_eq!(s.guard(source, below..below, "x", None, &step), Guarded::Same);
+
+        // Above a hidden line there is nothing to join: the blank line stays.
+        let source = "> q\n\n```\n코드\n```";
+        let block = 5..source.len();
+        let s = Structure::new(vec![
+            prefix(source, "> "),
+            Atom { bytes: 3..5, kind: Kind::Gap },
+            Atom { bytes: 5..9, kind: Kind::Fence { block: block.clone(), opening: true } },
+            Atom { bytes: 16..19, kind: Kind::Fence { block, opening: false } },
+        ]);
+        assert_eq!(apply(source, &s, 3..4, "", Some(3)), (source.to_owned(), None));
+        assert_eq!(s.rest(source, 9, 8, Motion::Char, &by_char(source)), 3);
     }
 }

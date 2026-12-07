@@ -135,6 +135,38 @@ fn main() {
             assert_eq!(text.string().to_string(), continued);
             check_caret(continued);
         }
+        // Enter ends a quote and goes one row down. The source keeps the
+        // blank line that ends the quote, so a table written there, by hand
+        // or from the menu, is a table.
+        show("가나");
+        let first = check_caret("paragraph");
+        let _: () = msg_send![&*text, insertNewline:std::ptr::null::<AnyObject>()];
+        let row = check_caret("next paragraph").origin.y - first.origin.y;
+        show("> 인용");
+        let quote = check_caret("quote");
+        let _: () = msg_send![&*text, insertNewline:std::ptr::null::<AnyObject>()];
+        assert_eq!(text.string().to_string(), "> 인용\n\n");
+        let below = check_caret("below a quote");
+        assert!((below.origin.y - quote.origin.y - row).abs() < 0.5, "Enter in a quote: {quote:?} to {below:?}, a row is {row}");
+        native_insert(&text, "| a | b |\n|---|---|\n| 1 | 2 |");
+        editor::style_with_base(&text, Some(&directory));
+        assert_eq!(table_count(&text), 1, "a table typed after Enter in a quote: {:?}", text.string().to_string());
+        for (source, written) in [
+            ("> 인용", "> 인용\n\n|  |  |\n| --- | --- |\n|  |  |\n\n"),
+            ("- 항목", "- 항목\n\n|  |  |\n| --- | --- |\n|  |  |\n\n"),
+        ] {
+            show(source);
+            let _: () = msg_send![&*text, insertNoteTable:std::ptr::null::<AnyObject>()];
+            editor::style_with_base(&text, Some(&directory));
+            assert_eq!(text.string().to_string(), written);
+            assert_eq!(table_count(&text), 1, "a table from the menu under {source:?}");
+        }
+        show("> 인용");
+        let _: () = msg_send![&*text, insertNewline:std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&*text, insertNoteTable:std::ptr::null::<AnyObject>()];
+        editor::style_with_base(&text, Some(&directory));
+        assert_eq!(text.string().to_string(), "> 인용\n\n|  |  |\n| --- | --- |\n|  |  |\n\n");
+        assert_eq!(table_count(&text), 1, "a table from the menu after Enter in a quote");
         // Deleting all a wrapper holds takes the wrapper with it, so nothing
         // hidden is left behind. Typing over the same selection keeps it.
         for (source, typed) in [

@@ -16,7 +16,8 @@ pub enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// Whole source lines. Tables and images keep their one blank separator.
+    /// Whole source lines. Tables and images keep their one blank separator,
+    /// and a quote line the hidden blank line under it (see `join_gaps`).
     pub bytes: Range<usize>,
     pub kind: Kind,
     /// Leading whitespace of a list item. Deeper items move with their parent.
@@ -103,6 +104,19 @@ pub fn blocks(source: &str, structures: &[(Range<usize>, Kind)]) -> Vec<Block> {
     result
 }
 
+/// Count each of `gaps`, the hidden blank lines under quotes, to the quote
+/// line above it: the two move, go and are copied together, and the blank
+/// line has no handle of its own.
+pub fn join_gaps(blocks: &mut Vec<Block>, gaps: &[Range<usize>]) {
+    for gap in gaps {
+        let Some(index) = blocks.iter().position(|block| block.bytes == *gap).filter(|index| *index > 0) else { continue };
+        if blocks[index - 1].bytes.end == gap.start {
+            blocks[index - 1].bytes.end = gap.end;
+            blocks.remove(index);
+        }
+    }
+}
+
 pub fn block_at(blocks: &[Block], byte: usize) -> Option<usize> {
     blocks
         .iter()
@@ -165,19 +179,35 @@ pub fn reordered(
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
     let mut result = String::with_capacity(source.len() + 8);
     let mut moved = 0..0;
+    let quoted = |index: usize| {
+        blocks[index].kind == Kind::Text && source[blocks[index].bytes.clone()].trim_start_matches([' ', '\t']).starts_with("> ")
+    };
     for (position, block) in order.iter().enumerate() {
         if position == landing.start {
             moved.start = result.len();
         }
-        let text = &source[blocks[*block].bytes.clone()];
-        result.push_str(text);
+        let mut text = &source[blocks[*block].bytes.clone()];
         let last = position + 1 == order.len();
+        // The blank line under a quote parts it from what follows. At the
+        // end of the note nothing does, and the line would be a row there.
+        if let Some(line) = text.split_inclusive('\n').next().filter(|line| last && quoted(*block) && blank(&text[line.len()..])) {
+            text = line;
+        }
+        result.push_str(text);
         if !last && !text.ends_with('\n') {
             result.push_str(newline);
         }
         // A table swallows the next line unless a blank line ends it.
         if !last && blocks[*block].kind == Kind::Table && !blank(result.rsplit_terminator('\n').next().unwrap_or("")) {
             result.push_str(newline);
+        }
+        // So does a quote: a line that comes to stand right under one is
+        // read as more of it. What stood there already stays as written.
+        if let Some(next) = order.get(position + 1).copied().filter(|next| *next != *block + 1) {
+            let swallowed = matches!(blocks[next].kind, Kind::Table | Kind::Image) || (blocks[next].kind == Kind::Text && !quoted(next));
+            if quoted(*block) && swallowed && !blank(result.rsplit_terminator('\n').next().unwrap_or("")) {
+                result.push_str(newline);
+            }
         }
         if position + 1 == landing.end {
             moved.end = result.len();
@@ -238,6 +268,29 @@ mod tests {
         assert_eq!(blocks.iter().map(|b| b.bytes.len()).sum::<usize>(), source.len());
         assert_eq!(block_at(&blocks, source.find("옆").unwrap()), Some(3));
         assert_eq!(block_at(&blocks, source.len()), Some(7));
+    }
+
+    #[test]
+    fn a_quote_keeps_the_hidden_blank_line_under_it() {
+        let source = "> 인용\n\n다음\n\n끝";
+        let mut blocks = parse(source, &[]);
+        // The second blank line is the writer's: it is no gap.
+        join_gaps(&mut blocks, &[9..10]);
+        assert_eq!(texts(source, &blocks), ["> 인용\n\n", "다음\n", "\n", "끝"]);
+        assert_eq!(blocks[0].kind, Kind::Text);
+        // The quote moves and goes with that line, so what follows it
+        // is not read as more of the quote.
+        assert_eq!(reordered(source, &blocks, &[0], Some(4)).unwrap().0, "다음\n\n끝\n> 인용\n");
+        assert_eq!(reordered(source, &blocks, &[1, 2, 3], None).unwrap().0, "> 인용\n");
+        assert_eq!(reordered(source, &blocks, &[1], Some(0)).unwrap().0, "다음\n> 인용\n\n\n끝");
+        assert_eq!(reordered(source, &blocks, &[0], None).unwrap().0, "다음\n\n끝");
+        // A quote without that line gets one where a block comes to stand
+        // under it; the line that was put there by hand stays as it is.
+        let source = "> 인용\n바로 아래\n끝\n> 마지막";
+        let blocks = parse(source, &[]);
+        assert_eq!(reordered(source, &blocks, &[2], Some(4)).unwrap().0, "> 인용\n바로 아래\n> 마지막\n\n끝\n");
+        assert_eq!(reordered(source, &blocks, &[1], None).unwrap().0, "> 인용\n\n끝\n> 마지막");
+        assert_eq!(reordered(source, &blocks, &[3], Some(0)).unwrap().0, "> 마지막\n> 인용\n바로 아래\n끝\n");
     }
 
     #[test]

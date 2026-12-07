@@ -438,6 +438,64 @@ fn main() {
         assert!(text.string().to_string().contains("!나 문단") || text.string().to_string().contains("나 문단!"), "{:?}", text.string().to_string());
         let _ = caret(&text, &window);
 
+        // A quote and the hidden blank line under it are one block. They
+        // move, go and are copied together, so what comes to stand under
+        // the quote is never read as more of it.
+        let source = "가 문단\n> 인용\n\n다 문단\n라 문단\n";
+        show(&text, base.path(), source);
+        let (quote, third, last) = (rect_at(&text, &window, "인용"), rect_at(&text, &window, "다 문단"), rect_at(&text, &window, "라 문단"));
+        assert!((third.origin.y - quote.origin.y - (last.origin.y - third.origin.y)).abs() < 0.5, "the blank line under a quote takes room: {quote:?} {third:?} {last:?}");
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        assert!((handle.frame().origin.y - quote.origin.y).abs() < 14., "{:?} beside {quote:?}", handle.frame());
+        // Between the quote and the next line there is no block to hover.
+        let between = handle_at(&text, &window, NSPoint::new(third.origin.x + 30., third.origin.y - 3.));
+        assert!((between.frame().origin.y - quote.origin.y).abs() < 14. || (between.frame().origin.y - third.origin.y).abs() < 14., "a handle of its own for the hidden line: {:?}", between.frame());
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., third.origin.y + 20.), NSPoint::new(40., last.origin.y + last.size.height + 30.)]);
+        // At the end of the note the quote parts from nothing: the line goes.
+        assert_eq!(text.string().to_string(), "가 문단\n다 문단\n라 문단\n> 인용\n", "a quote moves to the end without its blank line");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), source);
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[]);
+        let board = NSPasteboard::generalPasteboard();
+        let saved: Vec<_> = board.types().into_iter().flat_map(|types| types.to_vec())
+            .filter_map(|t| board.dataForType(&t).map(|d| (t, d))).collect();
+        let _: () = msg_send![&*text, copy:std::ptr::null::<objc2::runtime::AnyObject>()];
+        let copied = board.stringForType(NSPasteboardTypeString).map(|s| s.to_string());
+        board.clearContents();
+        for (t, d) in saved { board.setData_forType(Some(&d), &t); }
+        assert_eq!(copied.as_deref(), Some("> 인용\n\n"));
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), "가 문단\n다 문단\n라 문단\n", "a quote goes with its blank line");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), source);
+        // A block moved under the quote stands a row below it.
+        let first = rect_at(&text, &window, "가 문단");
+        let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., quote.origin.y + 20.), NSPoint::new(40., third.origin.y + 2.)]);
+        assert_eq!(text.string().to_string(), "> 인용\n\n가 문단\n다 문단\n라 문단\n");
+        undo(&text, base.path());
+        // The note ends with a quote: with the blank line that ends it, shown
+        // as the row to write on, and with the empty row Enter leaves below
+        // the hidden one. A block moved to that end stands under the quote.
+        for (source, moved) in [
+            ("가 문단\n나 문단\n> 인용\n\n", "나 문단\n> 인용\n\n가 문단\n"),
+            ("가 문단\n나 문단\n> 인용\n\n\n", "나 문단\n> 인용\n\n\n가 문단\n"),
+            ("가 문단\n나 문단\n> 인용\n", "나 문단\n> 인용\n\n가 문단\n"),
+        ] {
+            show(&text, base.path(), source);
+            let (first, quote) = (rect_at(&text, &window, "가 문단"), rect_at(&text, &window, "인용"));
+            let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+            drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., quote.origin.y), NSPoint::new(40., quote.origin.y + 160.)]);
+            assert_eq!(text.string().to_string(), moved, "{source:?}");
+            let (quote, landed) = (rect_at(&text, &window, "인용"), rect_at(&text, &window, "가 문단"));
+            assert!(landed.origin.y > quote.origin.y, "{source:?}: {landed:?} under {quote:?}");
+            let _ = caret(&text, &window);
+            undo(&text, base.path());
+            assert_eq!(text.string().to_string(), source);
+        }
+
         // A rule does not depend on the block above it: typed right under a
         // text line it is the same rule, and that line stays body text.
         show(&text, base.path(), "본문\n\n---\n뒤\n");
