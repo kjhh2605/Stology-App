@@ -56,7 +56,8 @@ pub static EXCEPTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// they reach `catch_unwind`, which aborts on them.
 pub fn guarded<R>(fallback: R, action: impl FnOnce() -> R) -> R {
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    match catch_unwind(AssertUnwindSafe(|| objc2::exception::catch(AssertUnwindSafe(action)))) {
+    GUARDED.with(|depth| depth.set(depth.get() + 1));
+    let result = match catch_unwind(AssertUnwindSafe(|| objc2::exception::catch(AssertUnwindSafe(action)))) {
         Ok(Ok(value)) => value,
         Ok(Err(exception)) => {
             EXCEPTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -65,7 +66,27 @@ pub fn guarded<R>(fallback: R, action: impl FnOnce() -> R) -> R {
         }
         // The panic hook has already reported the message and the location.
         Err(_) => fallback,
+    };
+    let outermost = GUARDED.with(|depth| {
+        depth.set(depth.get().saturating_sub(1));
+        depth.get() == 0
+    });
+    // What a change to the text left for the end of the whole action: every
+    // offset the action computed is used by now (see side_columns.rs).
+    if outermost && SIDE_PLAN.with(|plan| plan.borrow().as_ref().is_some_and(|plan| plan.changed)) {
+        settle_side_plan();
     }
+    result
+}
+
+/// Not generic, so that `guarded` can run it under itself.
+fn settle_side_plan() {
+    guarded((), || unsafe { settle_side_count() });
+}
+
+thread_local! {
+    /// How many `guarded` actions are running inside one another.
+    static GUARDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -612,7 +633,14 @@ define_class!(
         }
         #[unsafe(method(shouldChangeTextInRanges:replacementStrings:))]
         fn should_change_text(&self, ranges: Option<&objc2_foundation::NSArray<objc2_foundation::NSValue>>, texts: Option<&objc2_foundation::NSArray<NSString>>) -> bool {
-            guarded(false, || unsafe { self.on_change(ranges, texts) })
+            guarded(false, || unsafe {
+                self.plan_side_count(ranges, texts);
+                let allowed = self.on_change(ranges, texts);
+                if !allowed {
+                    drop_unmade_side_plan();
+                }
+                allowed
+            })
         }
         #[unsafe(method(doCommandBySelector:))]
         fn do_command(&self, command: objc2::runtime::Sel) { guarded((), || unsafe {
@@ -727,6 +755,7 @@ define_class!(
             // Writing puts the handle away until the pointer moves again.
             if let Some(handle) = self.subviews().into_iter().find_map(|v| v.downcast::<BlockHandle>().ok()) { handle.setHidden(true); }
             let _: () = msg_send![super(self), didChangeText];
+            SIDE_PLAN.with(|plan| if let Some(plan) = plan.borrow_mut().as_mut() { plan.changed = true; });
             let base = self.ivars().base_directory.borrow().clone();
             style_with_base(self, base.as_deref());
             if !self.raw() { self.settle_caret(); }
@@ -767,7 +796,7 @@ define_class!(
             // Each paragraph is its own undo step.
             let marked: bool = msg_send![self, hasMarkedText];
             if !marked { self.breakUndoCoalescing(); }
-            if self.raw() || !(empty_heading_enter(self) || input_command(self, markdown_input::Command::Enter)) {
+            if self.raw() || !(self.leave_side_column() || empty_heading_enter(self) || input_command(self, markdown_input::Command::Enter)) {
                 let _: () = msg_send![super(self), insertNewline:sender];
             }
         })}
@@ -1254,6 +1283,11 @@ impl MarkdownEditor {
         let pass = || -> bool { msg_send![super(self), shouldChangeTextInRanges:ranges, replacementStrings:texts] };
         // A change of attributes carries no text.
         let (Some(asked), Some(wanted)) = (ranges, texts) else { return pass() };
+        // Undo and redo put back what stood there, hidden syntax included:
+        // every gate has let that text through once.
+        if self.undoManager().is_some_and(|undo| undo.isUndoing() || undo.isRedoing()) {
+            return pass();
+        }
         let marked: bool = msg_send![self, hasMarkedText];
         if OwnEdit::active() || marked || self.ivars().composing.get() || !self.isEditable() || asked.count() != wanted.count() {
             return pass();
@@ -2875,8 +2909,8 @@ fn arrange_rows(
         _ => None,
     }).collect();
     let rows = note_blocks::rows(&note, |index| attachments[index].map(|a| match a {
-        Attachment::Image(i) => image_edit::placement(&images[i].link),
-        Attachment::Table(t) => tables[t].placement(),
+        Attachment::Image(i) => (image_edit::placement(&images[i].link), images[i].link.beside),
+        Attachment::Table(t) => (tables[t].placement(), tables[t].beside()),
     }));
     let half = ((body + COLUMN_GAP) / 2.0).round();
     let narrow = (body - COLUMN_GAP - MIN_COLUMN_WIDTH).max(80.0);
@@ -2892,9 +2926,11 @@ fn arrange_rows(
             Attachment::Image(i) => images[i].fit(x, limit),
             Attachment::Table(t) => tables[t].fit(x, limit, handle_room),
         };
-        let beside = row.side.and_then(|side| attachments[side]);
+        // The column is one attachment, or the lines of text that stack in it.
+        let first = (!row.side.is_empty()).then_some(row.side.start);
+        let beside = first.and_then(|side| attachments[side]);
         let mut text = None;
-        match (row.placement, beside, row.side) {
+        match (row.placement, beside, first) {
             (Placement::Left, Some(side), _) => {
                 let width = fit(media, 0.0, narrow);
                 fit(side, width + COLUMN_GAP, body - width - COLUMN_GAP);
@@ -2930,12 +2966,13 @@ fn arrange_rows(
             Attachment::Image(i) => images[i].spacing = spacing,
             Attachment::Table(t) => tables[t].spacing = spacing,
         };
-        reserved(media, if row.side.is_some() { 0.0 } else { room });
+        reserved(media, if first.is_some() { 0.0 } else { room });
         if let Some(side) = beside {
             reserved(side, room);
         }
-        if let Some((side, left, right)) = text {
-            sides.push(SideText { bytes: note[side].bytes.clone(), left, right, anchor, reserve: room });
+        if let Some((_, left, right)) = text {
+            let bytes = note[row.side.start].bytes.start..note[row.side.end - 1].bytes.end;
+            sides.push(SideText { bytes, left, right, anchor, reserve: room });
         }
     }
     sides
@@ -3154,6 +3191,8 @@ pub unsafe fn replace_document(text: &NSTextView, new: &str) {
     let selection: NSRange = msg_send![text, selectedRange];
     text.breakUndoCoalescing();
     let _own = OwnEdit::begin();
+    // The new text brings its own side counts: it is not typed into a column.
+    let _counted = SideCounted::begin();
     let allowed: bool = msg_send![text, shouldChangeTextInRange:range, replacementString:&*replacement];
     if !allowed {
         return;
@@ -4104,7 +4143,9 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
                 };
                 let missing = bottom.map_or(0.0, |bottom| top.origin.y + side.reserve - bottom);
                 if missing > 0.5 {
-                    let content = source[side.bytes.clone()].trim_end_matches(['\r', '\n']);
+                    // The column's last line, which may be an empty one.
+                    let column = &source[side.bytes.clone()];
+                    let content = column.strip_suffix('\n').map_or(column, |rest| rest.strip_suffix('\r').unwrap_or(rest));
                     let last = side.bytes.start + content.rfind('\n').map_or(0, |n| n + 1);
                     adjust_paragraphs(&storage, &source, last..side.bytes.end, |style| {
                         style.setParagraphSpacing(style.paragraphSpacing() + missing);
@@ -4850,6 +4891,7 @@ include!("table_controls.rs");
 include!("table_grid.rs");
 include!("block_caret.rs");
 include!("block_edit.rs");
+include!("side_columns.rs");
 include!("block_handles.rs");
 include!("link_edit.rs");
 
@@ -4936,6 +4978,11 @@ impl InlineTableSpec {
         } else {
             Placement::Left
         }
+    }
+
+    /// How many of the following blocks sit beside a placed table.
+    fn beside(&self) -> usize {
+        self.layout["beside"].as_u64().map_or(1, |count| (count as usize).clamp(1, 9999))
     }
 
     /// Everything a grid's views depend on apart from where the grid sits.

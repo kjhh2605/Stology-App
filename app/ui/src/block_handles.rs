@@ -63,12 +63,14 @@ define_class!(
                 }
             }
         }
+        // Under `guarded` like the editor's own entry points: a panic that
+        // unwound into AppKit's event loop would end the app.
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) { unsafe { self.begin_drag(event); } }
+        fn mouse_down(&self, event: &NSEvent) { guarded((), || unsafe { self.begin_drag(event); }) }
         #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, event: &NSEvent) { unsafe { self.continue_drag(event); } }
+        fn mouse_dragged(&self, event: &NSEvent) { guarded((), || unsafe { self.continue_drag(event); }) }
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) { unsafe { self.finish_drag(); } }
+        fn mouse_up(&self, _event: &NSEvent) { guarded((), || unsafe { self.finish_drag(); }) }
     }
 );
 
@@ -79,6 +81,9 @@ enum BlockDrop {
     Before(usize),
     /// Beside this attachment, which then takes the given placement.
     Beside(usize, Placement),
+    /// Into the column of text beside this attachment, in front of this block
+    /// (the block after the column for its end).
+    Column(usize, usize),
 }
 
 /// A block's outline and the height of its first line.
@@ -92,6 +97,15 @@ impl MarkdownEditor {
     /// Outline of every block in view coordinates. Attachments use their
     /// overlay; text uses its lines without the spacing around them.
     unsafe fn block_boxes(&self, source: &str, note: &[note_blocks::Block]) -> Vec<Option<BlockBox>> {
+        // A caret that comes to the note's empty last line has that line laid
+        // out again (`lay_out_last_line`), and TextKit lays out only what it
+        // shows. Blocks are measured between styling passes, so lay the note
+        // out first: a fragment left without layout has no lines to measure.
+        if let Some(manager) = self.textLayoutManager() {
+            if let Some(content) = manager.textContentManager() {
+                manager.ensureLayoutForRange(&content.documentRange());
+            }
+        }
         let mut overlays = Vec::new();
         for child in self.subviews() {
             if let Some(image) = child.downcast_ref::<InlineImage>() {
@@ -116,7 +130,7 @@ impl MarkdownEditor {
             let content = source[block.bytes.clone()].trim_end_matches(['\r', '\n']);
             let length = content.encode_utf16().count();
             let first = layout_fragment(self, units)?;
-            let line = first.textLineFragments().firstObject()?.typographicBounds();
+            let line = fragment_lines(&first)?.firstObject()?.typographicBounds();
             let top = origin.y + first.layoutFragmentFrame().origin.y + line.origin.y;
             let extra_line = index + 1 == note.len() && source.ends_with('\n');
             let bottom = paragraph_text_bottom(self, units + length.saturating_sub(1), extra_line)?;
@@ -271,12 +285,15 @@ impl MarkdownEditor {
 
     unsafe fn delete_selected_blocks(&self) -> bool {
         let source = self.string().to_string();
-        let note = note_structure(&source);
+        let (note, rows) = note_rows(&source);
         let selected = self.selected_blocks(&source, &note);
-        let Some((result, _)) = note_blocks::reordered(&source, &note, &selected, None) else {
+        // A column loses the lines deleted from it, not the text below it.
+        let counted = recounted(&source, &note, &rows, &selected, None, None);
+        let (base, blocks) = counted.as_ref().map_or((source.as_str(), &note), |(counted, blocks)| (counted.as_str(), blocks));
+        let Some((result, _)) = note_blocks::reordered(base, blocks, &selected, None) else {
             return false;
         };
-        let caret = note[selected[0]].bytes.start.min(result.len());
+        let caret = blocks[selected[0]].bytes.start.min(result.len());
         self.clear_block_selection();
         commit_source(self, &result, Some(caret))
     }
@@ -377,7 +394,8 @@ impl MarkdownEditor {
 }
 
 /// Choose the drop for a pointer position. Attachments take a block beside
-/// them at their left and right edges; everywhere else blocks go between rows.
+/// them at their left and right edges, a column of text takes lines of text
+/// between its own; everywhere else blocks go between rows.
 fn block_drop(
     note: &[note_blocks::Block],
     rows: &[note_blocks::Row],
@@ -385,9 +403,13 @@ fn block_drop(
     moving: &[usize],
     point: NSPoint,
 ) -> Option<BlockDrop> {
+    let first = *moving.first()?;
+    let last = *moving.last()?;
+    let contiguous = last + 1 - first == moving.len();
     for row in rows {
         // Two attachments already fill their row.
-        let Some(outline) = boxes[row.media].filter(|_| !moving.contains(&row.media) && !row.side.is_some_and(|side| is_attachment(&note[side]))) else {
+        let filled = !row.side.is_empty() && is_attachment(&note[row.side.start]);
+        let Some(outline) = boxes[row.media].filter(|_| !moving.contains(&row.media) && !filled) else {
             continue;
         };
         let rect = outline.rect;
@@ -397,7 +419,7 @@ fn block_drop(
             continue;
         }
         let edge = 32.0_f64.min(rect.size.width / 4.0);
-        let free = row.side.is_none_or(|side| moving.contains(&side));
+        let free = row.side.clone().all(|side| moving.contains(&side));
         let right = rect.origin.x + rect.size.width;
         if point.x >= right - edge && (free || point.x < right) {
             return Some(BlockDrop::Beside(row.media, Placement::Left));
@@ -407,30 +429,55 @@ fn block_drop(
             return Some(BlockDrop::Beside(row.media, Placement::Right));
         }
     }
+    // Lines of text dropped on a column of text go between its lines.
+    let column = |row: &&note_blocks::Row| !row.side.is_empty() && note_blocks::stacks(note[row.side.start].kind) && !moving.contains(&row.media);
+    if moving.iter().all(|index| note_blocks::stacks(note[*index].kind)) {
+        for row in rows.iter().filter(column) {
+            let (Some(media), Some(top), Some(bottom)) = (boxes[row.media], boxes[row.side.start], boxes[row.side.end - 1]) else {
+                continue;
+            };
+            let floor = (media.rect.origin.y + media.rect.size.height).max(bottom.rect.origin.y + bottom.rect.size.height);
+            let across = point.x >= top.rect.origin.x && point.x < top.rect.origin.x + top.rect.size.width;
+            if !across || point.y < media.rect.origin.y.min(top.rect.origin.y) || point.y >= floor {
+                continue;
+            }
+            let at = row.side.clone()
+                .find(|index| boxes[*index].is_some_and(|b| point.y < b.rect.origin.y + b.rect.size.height / 2.0))
+                .unwrap_or(row.side.end);
+            let inside = moving.iter().all(|index| row.side.contains(index));
+            return (!(inside && contiguous && (first..=last + 1).contains(&at))).then_some(BlockDrop::Column(row.media, at));
+        }
+    }
     // A side block shares its row, so only the row's first block is a boundary.
-    let side = |index: &usize| rows.iter().any(|row| row.side == Some(*index));
+    let side = |index: &usize| rows.iter().any(|row| row.side.contains(index));
     let target = (0..note.len())
         .filter(|index| !side(index))
         .find(|index| boxes[*index].is_some_and(|b| point.y < b.rect.origin.y + b.rect.size.height / 2.0))
         .unwrap_or(note.len());
-    let first = *moving.first()?;
-    let last = *moving.last()?;
-    let contiguous = last + 1 - first == moving.len();
-    (!(contiguous && (first..=last + 1).contains(&target)) && !moving.contains(&target)).then_some(BlockDrop::Before(target))
+    // A line dropped below its row leaves the column even where it stays in place.
+    let leaves = rows.iter().filter(column).any(|row| row.side.len() > 1 && moving.iter().any(|index| row.side.contains(index)));
+    (!(contiguous && !leaves && (first..=last + 1).contains(&target)) && !moving.contains(&target)).then_some(BlockDrop::Before(target))
 }
 
 /// The note after the drop and the byte range the moved blocks land in.
-fn dropped(source: &str, note: &[note_blocks::Block], moving: &[usize], drop: BlockDrop, width: f64) -> Option<(String, Range<usize>)> {
+fn dropped(source: &str, note: &[note_blocks::Block], rows: &[note_blocks::Row], moving: &[usize], drop: BlockDrop, width: f64) -> Option<(String, Range<usize>)> {
     match drop {
-        BlockDrop::Before(target) => note_blocks::reordered(source, note, moving, Some(target)),
+        BlockDrop::Before(target) => moved_blocks(source, note, rows, moving, Some(target), None),
+        BlockDrop::Column(media, at) => moved_blocks(source, note, rows, moving, Some(at), Some(media)),
         BlockDrop::Beside(media, placement) => {
             // Only the attachment's markup changes length, so indices hold.
             let placed = with_placement(source, &note[media], placement, width)?;
-            let blocks = note_structure(&placed);
+            let (blocks, mut placed_rows) = note_rows(&placed);
             if blocks.len() != note.len() {
                 return None;
             }
-            match note_blocks::reordered(&placed, &blocks, moving, Some(media + 1)) {
+            // A whole-row attachment had no column: the dropped blocks open it.
+            if rows.iter().any(|row| row.media == media && row.placement == Placement::Full) {
+                if let Some(row) = placed_rows.iter_mut().find(|row| row.media == media) {
+                    row.side = media + 1..media + 1;
+                }
+            }
+            match moved_blocks(&placed, &blocks, &placed_rows, moving, Some(media + 1), Some(media)) {
                 Some(result) => Some(result),
                 // Already right after the attachment: only the placement changes.
                 None => (placed != source).then(|| {
@@ -549,6 +596,16 @@ impl BlockHandle {
                 let x = if placement == Placement::Left { outline.rect.origin.x + outline.rect.size.width + COLUMN_GAP / 2.0 } else { outline.rect.origin.x - 5.0 };
                 NSRect::new(NSPoint::new(x - 1.0, outline.rect.origin.y), NSSize::new(2.0, outline.rect.size.height))
             }),
+            BlockDrop::Column(media, at) => drag.rows.iter().find(|row| row.media == media).and_then(|row| {
+                let column = boxes[row.side.start]?.rect;
+                let y = if at < row.side.end {
+                    boxes[at]?.rect.origin.y - 4.0
+                } else {
+                    let last = boxes[row.side.end - 1]?.rect;
+                    last.origin.y + last.size.height + 4.0
+                };
+                Some(NSRect::new(NSPoint::new(column.origin.x, y), NSSize::new(column.size.width, 2.0)))
+            }),
         });
         if editor.ivars().block_drop.replace(line) != line {
             text.setNeedsDisplay(true);
@@ -581,7 +638,7 @@ impl BlockHandle {
             Some(BlockDrop::Beside(media, _)) => drag.boxes[media].map_or(280.0, |b| b.rect.size.width),
             _ => 280.0,
         };
-        let Some((result, landed)) = drag.drop.and_then(|drop| dropped(&drag.source, &drag.note, &drag.moving, drop, width)) else {
+        let Some((result, landed)) = drag.drop.and_then(|drop| dropped(&drag.source, &drag.note, &drag.rows, &drag.moving, drop, width)) else {
             return;
         };
         editor.clear_block_selection();
@@ -624,12 +681,12 @@ mod block_tests {
     fn placement_is_stored_in_the_existing_image_and_table_metadata() {
         let source = format!("{IMAGE}\n\n| 가 | 나 |\n| --- | --- |\n| 1 | 2 |\n");
         let (note, rows) = note_rows(&source);
-        assert!(rows.iter().all(|row| row.placement == Placement::Full && row.side.is_none()));
+        assert!(rows.iter().all(|row| row.placement == Placement::Full && row.side.is_empty()));
         let right = with_placement(&source, &note[0], Placement::Right, 200.0).unwrap();
         assert!(right.starts_with("![그림](<a.png> \"stology:width=200;x=1.000;wrap=1\")\n\n| 가 |"), "{right}");
         let (note, rows) = note_rows(&right);
         // The right-hand image takes the table as its side block.
-        assert_eq!(rows, [note_blocks::Row { media: 0, side: Some(1), placement: Placement::Right }]);
+        assert_eq!(rows, [note_blocks::Row { media: 0, side: 1..2, placement: Placement::Right }]);
         let table = with_placement(&right, &note[1], Placement::Right, 0.0).unwrap();
         assert!(table.contains("| <!--stology-grid {\"side\":\"right\",\"wrap\":true}-->가 | 나 |"), "{table}");
         let note = note_structure(&table);
@@ -660,11 +717,11 @@ mod block_tests {
         // The page margin and the image's top and bottom quarters stay boundaries.
         assert!(at(10., 100.) == Some(BlockDrop::Before(2)));
         assert!(at(215., 45.) == Some(BlockDrop::Before(1)));
-        let (result, landed) = dropped(&source, &note, &[3], BlockDrop::Beside(1, Placement::Left), 200.0).unwrap();
+        let (result, landed) = dropped(&source, &note, &rows, &[3], BlockDrop::Beside(1, Placement::Left), 200.0).unwrap();
         assert_eq!(result, format!("가\n{}\n\n다\n나\n", IMAGE.replace("wrap=0", "wrap=1")));
         assert_eq!(&result[landed], "다\n");
         // A block already after the attachment only needs the placement.
-        let (result, landed) = dropped(&source, &note, &[2], BlockDrop::Beside(1, Placement::Right), 200.0).unwrap();
+        let (result, landed) = dropped(&source, &note, &rows, &[2], BlockDrop::Beside(1, Placement::Right), 200.0).unwrap();
         assert_eq!(result, format!("가\n{}\n\n나\n다\n", IMAGE.replace("x=0.000;wrap=0", "x=1.000;wrap=1")));
         assert_eq!(&result[landed], "나\n");
         // A filled row keeps its side block unless the drop is on the image's own edge.

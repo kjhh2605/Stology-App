@@ -22,6 +22,10 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSDictionary, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
 use std::path::Path;
 
+/// Panics so far. The editor drops an action that panics and keeps running,
+/// so a check that only reads the note afterwards can pass over one.
+static PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 unsafe fn overlays(text: &NSTextView, class: &objc2::runtime::AnyClass) -> Vec<NSRect> {
     let mut frames: Vec<_> = text.subviews().iter().filter(|v| v.isKindOfClass(class)).map(|v| v.frame()).collect();
     frames.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y).then(a.origin.x.total_cmp(&b.origin.x)));
@@ -116,6 +120,11 @@ unsafe fn capture(scroll: &NSScrollView, name: &str) {
 
 fn main() {
     unsafe {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            report(info);
+        }));
         let mtm = MainThreadMarker::new().unwrap();
         let _app = NSApplication::sharedApplication(mtm);
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 700.));
@@ -407,6 +416,367 @@ fn main() {
         undo(&text, base.path());
         assert_eq!(text.string().to_string(), source);
 
+        // A note that ends with a blank line. Where the caret goes restyles
+        // that line between passes and leaves it without layout; blocks are
+        // measured all the same. A block dropped beside or below the image
+        // lands there and stays selected, so Backspace takes it.
+        let source = format!("가 문단\n{}\n\n나 문단\n\n", image("x=0.000;wrap=0"));
+        for (beside, moved) in [(true, "x=0.000;wrap=1"), (false, "x=0.000;wrap=0")] {
+            show(&text, base.path(), &source);
+            let picture = images(&text)[0];
+            let first = rect_at(&text, &window, "가 문단");
+            let below = rect_at(&text, &window, "나 문단");
+            let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+            let drop = if beside {
+                NSPoint::new(picture.origin.x + picture.size.width - 6., picture.origin.y + picture.size.height / 2.)
+            } else {
+                NSPoint::new(40., below.origin.y + 2.)
+            };
+            drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., first.origin.y + 40.), drop]);
+            assert_eq!(text.string().to_string(), format!("{}\n\n가 문단\n나 문단\n\n", image(moved)), "the block moved next to the image");
+            key(&text, &window, 51, "\u{7f}");
+            assert_eq!(text.string().to_string(), format!("{}\n\n나 문단\n\n", image(moved)), "the moved block was selected");
+        }
+        // The caret leaves the end of that note without a pass in between.
+        // The image still moves between blocks and the handle still appears.
+        show(&text, base.path(), &source);
+        text.setSelectedRange(NSRange::new(0, 0));
+        let view = image_view(&text);
+        let start = mid(view.frame());
+        let dy = rect_at(&text, &window, "가 문단").origin.y - view.frame().origin.y;
+        for (kind, progress) in [(NSEventType::LeftMouseDown, 0.), (NSEventType::LeftMouseDragged, 0.5), (NSEventType::LeftMouseDragged, 1.), (NSEventType::LeftMouseUp, 1.)] {
+            let event = mouse(&window, kind, text.convertPoint_toView(NSPoint::new(start.x, start.y + dy * progress), None));
+            match kind {
+                NSEventType::LeftMouseDown => view.mouseDown(&event),
+                NSEventType::LeftMouseDragged => view.mouseDragged(&event),
+                _ => view.mouseUp(&event),
+            }
+        }
+        assert_eq!(text.string().to_string(), format!("{}\n\n가 문단\n나 문단\n\n", image("x=0.000;wrap=0")), "the image moved above the first block");
+        show(&text, base.path(), &source);
+        let below = rect_at(&text, &window, "나 문단");
+        text.setSelectedRange(NSRange::new(0, 0));
+        let handle = handle_at(&text, &window, NSPoint::new(below.origin.x + 30., below.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., below.origin.y - 20.), NSPoint::new(40., 2.)]);
+        assert_eq!(text.string().to_string(), format!("나 문단\n가 문단\n{}\n\n\n", image("x=0.000;wrap=0")), "the block moved to the top");
+        assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on an exception");
+        assert_eq!(PANICS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on a panic");
+
+        // A column of side text. Enter beside an attachment stacks the next
+        // line beside it, and the attachment counts the lines it holds
+        // (`beside`). A note written before that opens as it was: one side
+        // block, the rest below, and opening it never edits the file.
+        let caret_after = |text: &NSTextView, needle: &str| {
+            let source = text.string().to_string();
+            let at = source.find(needle).unwrap_or_else(|| panic!("{needle:?} in {source:?}")) + needle.len();
+            text.setSelectedRange(NSRange::new(source[..at].encode_utf16().count(), 0));
+        };
+        let caret_before = |text: &NSTextView, needle: &str| {
+            let source = text.string().to_string();
+            let at = source.find(needle).unwrap_or_else(|| panic!("{needle:?} in {source:?}"));
+            text.setSelectedRange(NSRange::new(source[..at].encode_utf16().count(), 0));
+        };
+        let enter = |text: &NSTextView| key(text, &window, 36, "\r");
+        let old = format!("{}\n\n옆 첫 줄\n아래 문단\n", image("x=0.000;wrap=1"));
+        show(&text, base.path(), &old);
+        assert_eq!(text.string().to_string(), old, "opening a note written before columns does not edit it");
+        let picture = images(&text)[0];
+        let (right, bottom) = (picture.origin.x + picture.size.width, picture.origin.y + picture.size.height);
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom, "and its second block is still below the row");
+        caret_after(&text, "옆 첫 줄");
+        enter(&text);
+        assert_eq!(text.string().to_string(), format!("{}\n\n옆 첫 줄\n\n아래 문단\n", image("x=0.000;wrap=1;beside=2")));
+        let first = rect_at(&text, &window, "옆 첫 줄");
+        let line = caret(&text, &window);
+        assert!(line.origin.x >= right + 20. && line.origin.y > first.origin.y && line.origin.y < first.origin.y + 40., "the caret is beside the image, right under the line: {line:?} under {first:?}");
+        insert(&text, "둘째 줄");
+        let second = rect_at(&text, &window, "둘째 줄");
+        assert!(second.origin.x >= right + 20. && (second.origin.y - line.origin.y).abs() < 8., "typing stays where the caret was: {second:?} after {line:?}");
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom && rect_at(&text, &window, "아래 문단").origin.x < 40., "the text below stays below");
+        capture(&scroll, "column-two-lines");
+        // Undo takes the line and the count back together.
+        while text.string().to_string() != old && text.undoManager().unwrap().canUndo() {
+            undo(&text, base.path());
+        }
+        assert_eq!(text.string().to_string(), old);
+        show(&text, base.path(), &old);
+        caret_after(&text, "옆 첫 줄");
+        enter(&text);
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), old, "one undo takes back Enter and the count it wrote");
+
+        // Enter keeps stacking lines until the column reaches the bottom of
+        // the image. From then on Enter on its last line starts below the row.
+        show(&text, base.path(), &old);
+        let beside_count = |text: &NSTextView| {
+            let source = text.string().to_string();
+            source.find("beside=").map_or(1, |at| source[at + 7..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<usize>().unwrap())
+        };
+        let mut last = "옆 첫 줄".to_owned();
+        let mut stacked = 1;
+        for number in 2..12 {
+            caret_after(&text, &last);
+            enter(&text);
+            last = format!("{number}번 줄");
+            insert(&text, &last);
+            if beside_count(&text) == stacked {
+                break;
+            }
+            stacked = beside_count(&text);
+            assert_eq!(stacked, number);
+            let line = rect_at(&text, &window, &last);
+            assert!(line.origin.x >= right + 20. && line.origin.y < bottom, "line {number} is beside the image: {line:?}");
+        }
+        assert!((3..10).contains(&stacked), "the column fills at the image's height: {stacked}");
+        let outside = rect_at(&text, &window, &last);
+        assert!(outside.origin.x < 40. && outside.origin.y >= bottom, "the line after a full column is below the image: {outside:?}");
+        assert!(text.string().to_string().ends_with(&format!("{last}\n아래 문단\n")), "{:?}", text.string().to_string());
+        capture(&scroll, "column-full");
+        // A line split above the last one stays in the full column.
+        caret_after(&text, "옆 첫 줄");
+        enter(&text);
+        assert_eq!(beside_count(&text), stacked + 1);
+
+        // Enter on the empty last line of a column leaves the column.
+        show(&text, base.path(), &old);
+        caret_after(&text, "옆 첫 줄");
+        enter(&text);
+        enter(&text);
+        assert_eq!(text.string().to_string(), format!("{}\n\n옆 첫 줄\n\n아래 문단\n", image("x=0.000;wrap=1")), "the empty line is the first block below the row");
+        let line = caret(&text, &window);
+        assert!(line.origin.x < 40. && line.origin.y >= bottom, "and the caret is on it, below the image: {line:?}");
+        insert(&text, "밖에 쓴 글");
+        assert!(text.string().to_string().ends_with("옆 첫 줄\n밖에 쓴 글\n아래 문단\n"));
+        assert!(rect_at(&text, &window, "밖에 쓴 글").origin.y >= bottom);
+        // The only side line, left empty, stays the side block: writing goes on below.
+        let source = format!("{}\n\n\n아래 문단\n", image("x=0.000;wrap=1"));
+        show(&text, base.path(), &source);
+        caret_before(&text, "\n아래 문단");
+        enter(&text);
+        insert(&text, "밖");
+        assert_eq!(text.string().to_string(), format!("{}\n\n\n밖\n아래 문단\n", image("x=0.000;wrap=1")));
+        assert!(rect_at(&text, &window, "밖").origin.y >= bottom && rect_at(&text, &window, "밖").origin.x < 40.);
+
+        // An empty line inside the column is a line of the column: it stays,
+        // and Enter on it adds another one beside the image.
+        let spaced = format!("{}\n\n첫 줄\n\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=3"));
+        show(&text, base.path(), &spaced);
+        assert_eq!(text.string().to_string(), spaced);
+        let third = rect_at(&text, &window, "셋째 줄");
+        assert!(third.origin.x >= right + 20. && third.origin.y < bottom && third.origin.y - rect_at(&text, &window, "첫 줄").origin.y > 40., "the empty line keeps its room: {third:?}");
+        caret_before(&text, "\n셋째 줄");
+        enter(&text);
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n\n\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=4")));
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom);
+
+        // One undo takes Enter back with the count it changed, digit for digit.
+        show(&text, base.path(), &spaced);
+        caret_after(&text, "첫 줄");
+        enter(&text);
+        assert!(text.string().to_string().contains("beside=4"));
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), spaced, "undo restores the line and the count");
+        text.undoManager().unwrap().redo();
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n\n\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=4")), "redo writes both again");
+
+        // In the app, undo and redo put text back through the editor's
+        // change gate (a view in a window that was never shown skips it, so
+        // the undo steps above do not exercise the gate). The gate lets them
+        // through unchanged: a count is inside the picture's hidden markup,
+        // where typing is turned away to the text after it.
+        show(&text, base.path(), &spaced);
+        let digit = spaced[..spaced.find("beside=3").unwrap() + 7].encode_utf16().count();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let answer = asked.clone();
+        let replay = block2::RcBlock::new(move |target: std::ptr::NonNull<objc2::runtime::AnyObject>| {
+            let allowed: bool = msg_send![target.as_ptr(), shouldChangeTextInRange:NSRange::new(digit, 1), replacementString:&*NSString::from_str("2")];
+            answer.set(Some(allowed));
+        });
+        let manager = text.undoManager().unwrap();
+        let _: () = msg_send![&*manager, registerUndoWithTarget:&*text, handler:&*replay];
+        manager.undo();
+        assert_eq!(asked.get(), Some(true), "undo may put a count back");
+        assert_eq!(text.string().to_string(), spaced, "and the gate writes nothing of its own");
+        text.didChangeText();
+
+        // Lines joined, deleted or pasted inside a column keep the text below
+        // it below: the count follows the lines.
+        let three = format!("{}\n\n첫 줄\n둘째 줄\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=3"));
+        show(&text, base.path(), &three);
+        caret_before(&text, "둘째 줄");
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄둘째 줄\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=2")));
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom && rect_at(&text, &window, "셋째 줄").origin.y < bottom);
+        show(&text, base.path(), &three);
+        let (from, to) = (three.find("줄\n둘째").unwrap(), three.find("째 줄\n아래").unwrap());
+        text.setSelectedRange(NSRange::new(three[..from].encode_utf16().count(), three[from..to].encode_utf16().count()));
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 째 줄\n아래 문단\n", image("x=0.000;wrap=1")));
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom);
+        show(&text, base.path(), &three);
+        caret_after(&text, "둘째 줄");
+        insert(&text, " 가\n나\n다");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n둘째 줄 가\n나\n다\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=5")));
+        // The last side line joined to the line below takes that line up.
+        show(&text, base.path(), &three);
+        caret_before(&text, "아래 문단");
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n둘째 줄\n셋째 줄아래 문단\n", image("x=0.000;wrap=1;beside=3")));
+
+        // List items stack like any line of text; Enter goes through the
+        // editor's own list command.
+        let list = format!("{}\n\n- 첫 항목\n아래 문단\n", image("x=0.000;wrap=1"));
+        show(&text, base.path(), &list);
+        caret_after(&text, "첫 항목");
+        enter(&text);
+        insert(&text, "둘째 항목");
+        assert_eq!(text.string().to_string(), format!("{}\n\n- 첫 항목\n- 둘째 항목\n아래 문단\n", image("x=0.000;wrap=1;beside=2")));
+        let item = rect_at(&text, &window, "둘째 항목");
+        assert!(item.origin.x >= right + 20. && item.origin.y < bottom && rect_at(&text, &window, "아래 문단").origin.y >= bottom, "{item:?}");
+
+        // The same on the left of an image placed right.
+        let source = format!("{}\n\n왼 첫 줄\n아래 문단\n", image("x=1.000;wrap=1"));
+        show(&text, base.path(), &source);
+        let picture = images(&text)[0];
+        caret_after(&text, "왼 첫 줄");
+        enter(&text);
+        insert(&text, "왼 둘째 줄");
+        assert_eq!(text.string().to_string(), format!("{}\n\n왼 첫 줄\n왼 둘째 줄\n아래 문단\n", image("x=1.000;wrap=1;beside=2")));
+        let second = rect_at(&text, &window, "왼 둘째 줄");
+        assert!(second.origin.x < 40. && second.origin.y < picture.origin.y + picture.size.height && rect_at(&text, &window, "아래 문단").origin.y >= picture.origin.y + picture.size.height, "{second:?}");
+
+        // A column that ends the note without a line break: Enter opens the
+        // next line of the column there, not the line below the row.
+        let source = format!("{}\n\n옆 끝줄", image("x=0.000;wrap=1"));
+        show(&text, base.path(), &source);
+        let picture = images(&text)[0];
+        enter(&text);
+        assert_eq!(text.string().to_string(), format!("{}\n\n옆 끝줄\n\n", image("x=0.000;wrap=1;beside=2")));
+        // Before anything is typed the caret is on the column's next line,
+        // right under the line above. For an empty paragraph that ends the
+        // note, `firstRectForCharacterRange` reports the page's left edge
+        // whatever the paragraph's indent is (x = 30 here), while the app
+        // draws the caret at the indent: so the row is read from the caret
+        // and the column from the paragraph the caret is in.
+        let line = caret(&text, &window);
+        let above = rect_at(&text, &window, "옆 끝줄");
+        assert!(line.origin.y > above.origin.y && line.origin.y < above.origin.y + 40. && line.origin.y < picture.origin.y + picture.size.height, "the caret is right under the side line: {line:?} under {above:?}");
+        let storage = text.textStorage().unwrap();
+        let indent = |at: usize| {
+            let style: Option<Retained<NSParagraphStyle>> = msg_send![&*storage, attribute:NSParagraphStyleAttributeName, atIndex:at, effectiveRange:std::ptr::null_mut::<NSRange>()];
+            style.map_or(0., |style| style.firstLineHeadIndent())
+        };
+        let now = text.string().to_string();
+        let selection: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(selection.location, now.encode_utf16().count() - 1, "the caret is on the empty line, not past the note's last line break");
+        let column = indent(now[..now.find("옆 끝줄").unwrap()].encode_utf16().count());
+        assert!(column >= picture.size.width + 20. && indent(selection.location) == column, "the empty line is in the column: {} of {column}", indent(selection.location));
+        insert(&text, "새 줄");
+        let typed = rect_at(&text, &window, "새 줄");
+        assert!(text.string().to_string().ends_with("옆 끝줄\n새 줄\n") && typed.origin.x >= right + 20. && (typed.origin.y - line.origin.y).abs() < 8., "{typed:?} after {line:?}");
+
+        // Only lines of text stack. A code block, a table or a picture in the
+        // middle ends the column, and first after the attachment it is the
+        // whole column. A rule never sits beside an attachment.
+        let source = format!("{}\n\n첫 줄\n```\ncode\n```\n아래 문단\n", image("x=0.000;wrap=1;beside=4"));
+        show(&text, base.path(), &source);
+        let picture = images(&text)[0];
+        let bottom = picture.origin.y + picture.size.height;
+        assert!(rect_at(&text, &window, "첫 줄").origin.y < bottom && rect_at(&text, &window, "code").origin.y >= bottom && rect_at(&text, &window, "code").origin.x < 80.);
+        let source = format!("{}\n\n```\ncode\n```\n아래 문단\n", image("x=0.000;wrap=1;beside=4"));
+        show(&text, base.path(), &source);
+        assert!(rect_at(&text, &window, "code").origin.x > right && rect_at(&text, &window, "아래 문단").origin.y >= bottom && rect_at(&text, &window, "아래 문단").origin.x < 40.);
+        let source = format!("{}\n\n첫 줄\n\n---\n아래 문단\n", image("x=0.000;wrap=1;beside=4"));
+        show(&text, base.path(), &source);
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom && rect_at(&text, &window, "아래 문단").origin.x < 40.);
+        assert_eq!(text.string().to_string(), source, "a count the note cannot fill is left alone");
+        // A block that cannot stack, put into a column, ends it for good.
+        show(&text, base.path(), &three);
+        caret_after(&text, "첫 줄");
+        insert(&text, "\n```\ncode\n```");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n```\ncode\n```\n둘째 줄\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1")));
+        assert!(rect_at(&text, &window, "code").origin.y >= bottom && rect_at(&text, &window, "둘째 줄").origin.x < 40.);
+
+        // Block handles: a line dropped among the lines of a column joins it,
+        // and a line dropped below the row leaves it.
+        let two = format!("{}\n\n첫 줄\n둘째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=2"));
+        show(&text, base.path(), &two);
+        let picture = images(&text)[0];
+        let (right, bottom) = (picture.origin.x + picture.size.width, picture.origin.y + picture.size.height);
+        let below = rect_at(&text, &window, "아래 문단");
+        let second = rect_at(&text, &window, "둘째 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(below.origin.x + 30., below.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(right + 120., bottom - 6.), NSPoint::new(right + 120., second.origin.y + second.size.height + 12.)]);
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n둘째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=3")), "dropped at the end of the column");
+        assert!(rect_at(&text, &window, "아래 문단").origin.x >= right + 20. && rect_at(&text, &window, "아래 문단").origin.y < bottom);
+        key(&text, &window, 53, "\u{1b}");
+        let first = rect_at(&text, &window, "첫 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+        assert!(handle.frame().origin.x > right - 10., "a side line has its handle in its own column: {:?}", handle.frame());
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., bottom + 10.), NSPoint::new(40., bottom + 60.)]);
+        assert_eq!(text.string().to_string(), format!("{}\n\n둘째 줄\n아래 문단\n첫 줄\n", image("x=0.000;wrap=1;beside=2")), "dropped below the row");
+        assert!(rect_at(&text, &window, "첫 줄").origin.y >= bottom && rect_at(&text, &window, "첫 줄").origin.x < 40.);
+        key(&text, &window, 53, "\u{1b}");
+        // Between two lines of the column.
+        let (top, target) = (rect_at(&text, &window, "둘째 줄"), rect_at(&text, &window, "아래 문단"));
+        let handle = handle_at(&text, &window, NSPoint::new(40., rect_at(&text, &window, "첫 줄").origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(right + 120., bottom - 6.), NSPoint::new(right + 120., (top.origin.y + target.origin.y) / 2. + 6.)]);
+        assert_eq!(text.string().to_string(), format!("{}\n\n둘째 줄\n첫 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=3")), "dropped between the column's lines");
+        while text.undoManager().unwrap().canUndo() { undo(&text, base.path()); }
+        assert_eq!(text.string().to_string(), two, "undo takes every move and its count back");
+
+        // A selected side block is deleted with its place in the column, in
+        // one undo step.
+        show(&text, base.path(), &three);
+        let second = rect_at(&text, &window, "둘째 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(second.origin.x + 30., second.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[]);
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), format!("{}\n\n첫 줄\n셋째 줄\n아래 문단\n", image("x=0.000;wrap=1;beside=2")));
+        assert!(rect_at(&text, &window, "아래 문단").origin.y >= bottom);
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), three);
+
+        // The placement menu moves the image and keeps the column; a whole
+        // row has no column and drops the count. Deleting the image leaves
+        // its side lines as ordinary text.
+        let view = image_view(&text);
+        let menu: Retained<NSMenu> = msg_send![&*view, menuForEvent:&*mouse(&window, NSEventType::RightMouseDown, NSPoint::ZERO)];
+        menu.performActionForItemAtIndex(2);
+        assert_eq!(text.string().to_string(), three.replace("x=0.000;wrap=1;beside=3", "x=1.000;wrap=1;beside=3"));
+        let picture = images(&text)[0];
+        assert!(rect_at(&text, &window, "셋째 줄").origin.x < 40. && rect_at(&text, &window, "셋째 줄").origin.y < picture.origin.y + picture.size.height);
+        let view = image_view(&text);
+        let menu: Retained<NSMenu> = msg_send![&*view, menuForEvent:&*mouse(&window, NSEventType::RightMouseDown, NSPoint::ZERO)];
+        menu.performActionForItemAtIndex(0);
+        assert_eq!(text.string().to_string(), three.replace("x=0.000;wrap=1;beside=3", "x=0.000;wrap=0"));
+        show(&text, base.path(), &three);
+        let view = image_view(&text);
+        let menu: Retained<NSMenu> = msg_send![&*view, menuForEvent:&*mouse(&window, NSEventType::RightMouseDown, NSPoint::ZERO)];
+        menu.performActionForItemAtIndex(4);
+        let plain = text.string().to_string();
+        assert!(images(&text).is_empty() && plain.ends_with("첫 줄\n둘째 줄\n셋째 줄\n아래 문단\n") && !plain.contains("stology"), "{plain:?}");
+        assert!(rect_at(&text, &window, "셋째 줄").origin.x < 40.);
+
+        // Text beside a table stacks the same way; the table's grid comment
+        // holds the count.
+        let left_table = "| <!--stology-grid {\"wrap\":true}-->가 | 나 |\n| --- | --- |\n| 1 | 2 |\n\n";
+        let source = format!("{left_table}표 옆 첫 줄\n아래 문단\n");
+        show(&text, base.path(), &source);
+        assert_eq!(text.string().to_string(), source);
+        let grid = tables(&text)[0];
+        caret_after(&text, "표 옆 첫 줄");
+        enter(&text);
+        insert(&text, "표 옆 둘째 줄");
+        assert_eq!(text.string().to_string(), format!("{}표 옆 첫 줄\n표 옆 둘째 줄\n아래 문단\n", left_table.replace("{\"wrap\":true}", "{\"beside\":2,\"wrap\":true}")));
+        let second = rect_at(&text, &window, "표 옆 둘째 줄");
+        assert!(second.origin.x > grid.origin.x + grid.size.width && second.origin.y < grid.origin.y + grid.size.height, "{second:?} beside {grid:?}");
+        assert!(rect_at(&text, &window, "아래 문단").origin.x < 40. && rect_at(&text, &window, "아래 문단").origin.y >= grid.origin.y + grid.size.height - 24.);
+        while text.undoManager().unwrap().canUndo() { undo(&text, base.path()); }
+        assert_eq!(text.string().to_string(), source);
+        assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on an exception");
+        assert_eq!(PANICS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on a panic");
+
         // A drag from the page margin selects whole blocks; Escape lets go,
         // Backspace deletes them in one undo step and copy takes their Markdown.
         let source = "가 문단\n나 문단\n다 문단\n라 문단\n";
@@ -495,6 +865,6 @@ fn main() {
         assert_eq!(tables(&text).len(), 1, "undo redraws what it restores");
         text.undoManager().unwrap().redo();
         assert!(tables(&text).is_empty(), "redo redraws too");
-        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, block handle moves, margin selection with delete/copy/undo, hidden image lines skipped");
+        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, columns of side text (Enter, full column, leaving, joins, pastes, lists, tables, handles, delete, placement, undo), block handle moves, block and image moves in a note that ends with a blank line, margin selection with delete/copy/undo, hidden image lines skipped");
     }
 }

@@ -12,6 +12,9 @@ pub struct ImageLink {
     pub x: f64,
     pub y: f64,
     pub wrap: bool,
+    /// How many of the following blocks sit in the column beside a placed
+    /// image. Written only when it is more than the one a placed image always has.
+    pub beside: usize,
 }
 impl ImageLink {
     pub fn markdown(&self, destination: &str, width: f64, x: f64, wrap: bool) -> String {
@@ -19,6 +22,7 @@ impl ImageLink {
     }
     pub fn markdown_at(&self, destination: &str, width: f64, x: f64, wrap: bool, y: f64) -> String {
         let vertical = if y.abs() >= 0.5 { format!(";y={y:.0}") } else { String::new() };
+        let beside = if wrap && self.beside > 1 { format!(";beside={}", self.beside) } else { String::new() };
         let title = self.title.split("stology:").next().unwrap_or("").trim();
         let title = if title.is_empty() {
             String::new()
@@ -26,7 +30,7 @@ impl ImageLink {
             format!("{} ", title.replace('"', "&quot;"))
         };
         format!(
-            "![{}](<{}> \"{}stology:width={:.0};x={:.3};wrap={}{vertical}\")",
+            "![{}](<{}> \"{}stology:width={:.0};x={:.3};wrap={}{beside}{vertical}\")",
             self.alt.replace(']', "\\]"),
             destination,
             title,
@@ -67,6 +71,7 @@ pub fn images(source: &str) -> Vec<ImageLink> {
                 x: 0.0,
                 y: 0.0,
                 wrap: false,
+                beside: 1,
             };
             if let Some((_, metadata)) = image.title.split_once("stology:") {
                 for field in metadata.split(';') {
@@ -89,6 +94,7 @@ pub fn images(source: &str) -> Vec<ImageLink> {
                             }
                             "y" => image.y = value.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.).clamp(-1_000_000., 1_000_000.),
                             "wrap" => image.wrap = value == "1",
+                            "beside" => image.beside = value.parse::<usize>().map_or(1, |n| n.clamp(1, 9999)),
                             _ => (),
                         }
                     }
@@ -163,6 +169,15 @@ mod tests {
         assert_eq!(restored.width, Some(237.0));
         assert_eq!(restored.x, 0.7);
         assert!(restored.wrap);
+        assert_eq!(restored.beside, 1);
+        assert!(!markup.contains("beside"), "one side block is what a placed image has without the key");
+        let stacked = ImageLink { beside: 3, ..restored.clone() };
+        let counted = stacked.markdown(&stacked.destination, 237.0, 0.7, true);
+        assert!(counted.ends_with("wrap=1;beside=3\")"), "{counted}");
+        assert_eq!(images(&counted).remove(0).beside, 3);
+        // A whole-row image has no column to count.
+        assert!(!stacked.markdown(&stacked.destination, 237.0, 0.0, false).contains("beside"));
+        assert_eq!(images("![a](a.png \"stology:width=90;x=0.000;wrap=1;beside=x\")").remove(0).beside, 1);
         let moved = rebase(&markup, "", "a/b");
         assert!(moved.contains("../../이미지/"));
         assert_eq!(rebase(&moved, "a/b", ""), markup);

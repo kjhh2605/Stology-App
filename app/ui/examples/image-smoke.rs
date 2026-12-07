@@ -250,6 +250,23 @@ fn main() {
         assert!(relocated.ends_with("\n\n셋째 문단"));
         text.undoManager().unwrap().undo();
         assert_eq!(text.string().to_string(), paragraphs);
+        // An image with a column of side lines, dragged away alone, leaves the
+        // column behind: where it lands it has one side block, as a newly
+        // placed image has. Undo puts the image and its count back.
+        let column = format!("{}\n\n첫 줄\n둘째 줄\n셋째 줄\n넷째 문단\n다섯째 문단",
+            source.split_once("\n\n").unwrap().0.replace("wrap=1", "wrap=1;beside=3"));
+        text.setString(&NSString::from_str(&column));
+        editor::style_with_base(&text, Some(&base));
+        text.undoManager().unwrap().removeAllActions();
+        let picture = image(&text).frame();
+        let third = rect_of(&text, &window, "셋째 줄");
+        assert!(third.origin.x >= picture.origin.x + picture.size.width && third.origin.y < picture.origin.y + picture.size.height, "three lines beside the image: {third:?}");
+        let fifth = rect_of(&text, &window, "다섯째 문단").origin.y + 4. - picture.origin.y;
+        assert!(drag_body(&image(&text), &window, 0., fifth));
+        let relocated = text.string().to_string();
+        assert!(relocated.starts_with("첫 줄\n둘째 줄\n셋째 줄\n넷째 문단\n![") && relocated.ends_with("wrap=1\")\n\n다섯째 문단"), "{relocated}");
+        text.undoManager().unwrap().undo();
+        assert_eq!(text.string().to_string(), column);
         // Code blocks and tables are single blocks: the image lands in front of one, never inside.
         for protected in ["```rust\nlet a = 1;\n```", "| 항목 | 값 |\n|---|---|\n| 가 | 나 |"] {
             let link = source.split_once("\n\n").unwrap().0;
@@ -393,6 +410,6 @@ fn main() {
             text.undoManager().unwrap().undo();
             assert_eq!(text.string().to_string(), diagram);
         }
-        println!("PASS: paste / relative image / column geometry / left, right and whole-row placement / block moves / legacy offset / delete / undo / read-only");
+        println!("PASS: paste / relative image / column geometry / left, right and whole-row placement / block moves / an image leaving its column of side lines / legacy offset / delete / undo / read-only");
     }
 }

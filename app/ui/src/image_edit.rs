@@ -671,8 +671,10 @@ define_class!(
                 }
             }
         }}
+        // A press, a drag and a release run under `guarded` like the editor's
+        // own entry points: a panic that unwound into AppKit would end the app.
         #[unsafe(method(mouseDown:))]
-        fn down(&self,event:&NSEvent) {unsafe {
+        fn down(&self,event:&NSEvent) {guarded((),||unsafe {
             let Some(text)=self.ivars().text.load() else {return;};
             if !text.isEditable() {return;}
             if event.clickCount()==2 && self.open_diagram(){return;}
@@ -683,9 +685,9 @@ define_class!(
             self.ivars().drag.set(Some((text.convertPoint_fromView(event.locationInWindow(),None),self.content_frame(),resize)));
             INTERACTING.with(|v|v.set(true));
             if let Some(handle)=resize {resize_cursor(handle).set();} else {NSCursor::closedHandCursor().set();}
-        }}
+        })}
         #[unsafe(method(mouseDragged:))]
-        fn dragged(&self,event:&NSEvent) {unsafe {
+        fn dragged(&self,event:&NSEvent) {guarded((),||unsafe {
             let Some((start,original,resize))=self.ivars().drag.get() else {return;};
             let Some(text)=self.ivars().text.load() else {return;};
             if resize.is_none() { text.autoscroll(event); }
@@ -712,9 +714,9 @@ define_class!(
             if resize.is_none() && changed { self.preview_move(&text, original, frame); }
             if let Some(handle)=resize {resize_cursor(handle).set();} else {NSCursor::closedHandCursor().set();}
             let _: ()=msg_send![self,setNeedsDisplay:true];
-        }}
+        })}
         #[unsafe(method(mouseUp:))]
-        fn up(&self,_event:&NSEvent) {unsafe {
+        fn up(&self,_event:&NSEvent) {guarded((),||unsafe {
             let _keep=Retained::retain(self as *const Self as *mut Self);
             let drag=self.ivars().drag.replace(None);
             INTERACTING.with(|v|v.set(false));
@@ -733,7 +735,7 @@ define_class!(
                 text.setSelectedRange(NSRange::new(source[..after].encode_utf16().count(),0));
                 if let Some(window)=text.window(){window.makeFirstResponder(Some(&text));}
             }
-        }}
+        })}
         #[unsafe(method(rightMouseDown:))]
         fn right_down(&self,event:&NSEvent) {unsafe {
             let _keep=Retained::retain(self as *const Self as *mut Self);
@@ -880,7 +882,9 @@ impl InlineImage {
         let mut selected = link.bytes.start;
         if let Some(target) = self.target(original, frame) {
             // Only the link changed length, so the same block indices apply.
-            let (moved, landed) = note_blocks::reordered(&result, &note_structure(&result), &[own], Some(target.index))?;
+            // An image moved away alone leaves its column behind.
+            let (blocks, rows) = super::note_rows(&result);
+            let (moved, landed) = super::moved_blocks(&result, &blocks, &rows, &[own], Some(target.index), None)?;
             selected = landed.start + moved[landed].find("![").unwrap_or(0);
             result = moved;
         }
@@ -916,6 +920,8 @@ impl InlineImage {
         let delta = replacement.encode_utf16().count() as isize - old.length as isize;
         INTERACTING.with(|v| v.set(false));
         text.breakUndoCoalescing();
+        // A move or a placement brings its side counts along.
+        let _counted = super::SideCounted::begin();
         super::own_insert(&text, replacement, old);
         text.breakUndoCoalescing();
         let restored = if selection.location >= old.location + old.length {
