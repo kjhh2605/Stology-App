@@ -27,6 +27,22 @@ window.presentAnswer = async function(html, finished){
     measure();
   }
 };
-// No navigation, including links embedded in diagram labels.
-document.addEventListener('click', e => { if(e.target.closest('a')) e.preventDefault(); });
+// The view itself never navigates. A click on a link in the answer text becomes a
+// navigation request, which the app refuses and hands to the browser
+// (chat_rich_text.rs). Links embedded in diagram labels do nothing.
+const answerLink = node => { const a = node.closest('a.link'); return a && !a.closest('.diagram') ? a : null; };
+document.addEventListener('click', e => { if (e.target.closest('a') && !answerLink(e.target)) e.preventDefault(); });
+// A streaming answer is redrawn while the pointer is down, and a press whose link
+// was replaced before the release produces no click. Releasing in place on the
+// redrawn link with the same address clicks it.
+let pressed = null;
+document.addEventListener('mousedown', e => {
+  const a = e.button === 0 ? answerLink(e.target) : null;
+  pressed = a && {link: a, x: e.clientX, y: e.clientY};
+});
+document.addEventListener('mouseup', e => {
+  const was = pressed, a = e.button === 0 ? answerLink(e.target) : null;
+  pressed = null;
+  if (was && a && !was.link.isConnected && a.href === was.link.href && Math.abs(e.clientX - was.x) < 4 && Math.abs(e.clientY - was.y) < 4) a.click();
+});
 measure();

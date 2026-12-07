@@ -1,22 +1,29 @@
 //! Local, read-only presentation. Stored/copyable answers remain Markdown.
 use super::*;
-use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream};
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
 
 pub fn content(source: &str) -> String {
     let mut diagram = false;
-    let events = Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS).map(|e| match e {
+    let mut anchor = false;
+    let parser = Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS);
+    let events = link_bare_urls(TextMergeStream::new(parser)).into_iter().map(|e| match e {
         // Model HTML is text, never executable markup. Remote images are alt text.
         Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
         Event::Start(Tag::Image { .. }) => Event::Html("<span class=\"image-alt\">".into()),
         Event::End(TagEnd::Image) => Event::Html("</span>".into()),
-        Event::Start(Tag::Link { dest_url, .. }) => {
-            let mut escaped = String::new();
-            html::push_html(&mut escaped, [Event::Text(dest_url)].into_iter());
-            Event::Html(format!("<span class=\"link\">{escaped} · ").into())
+        // 웹 주소만 누를 수 있는 링크가 된다. 메일 주소를 비롯한 그 밖의 주소는 글자로만 남는다.
+        Event::Start(Tag::Link { link_type, dest_url, .. }) => {
+            anchor = web_link(&dest_url);
+            let mut address = String::new();
+            html::push_html(&mut address, [Event::Text(dest_url)].into_iter());
+            let open = if anchor { format!("<a class=\"link\" href=\"{}\">", address.replace('"', "&quot;")) } else { "<span class=\"link\">".to_owned() };
+            // 주소가 곧 글자인 링크는 주소를 한 번만 보인다.
+            let shown = if matches!(link_type, LinkType::Autolink | LinkType::Email) { String::new() } else { format!("{address} · ") };
+            Event::Html(format!("{open}{shown}").into())
         }
-        Event::End(TagEnd::Link) => Event::Html("</span>".into()),
+        Event::End(TagEnd::Link) => Event::Html(if anchor { "</a>" } else { "</span>" }.into()),
         Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if info.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("mermaid")) => {
             diagram = true;
             Event::Html("<pre class=\"diagram-source\"><code>".into())
@@ -31,6 +38,70 @@ pub fn content(source: &str) -> String {
     mark_wide_ordered_lists(&mut events);
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
+    out
+}
+/// 글에 그대로 적힌 http(s) 주소의 범위. 한글 조사나 문장 부호가 바로 붙는 일이 많아
+/// 주소는 ASCII 글자에서 끝나고, 끝의 문장 부호와 짝 없는 닫는 괄호는 뺀다.
+fn bare_urls(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("://").map(|i| i + from) {
+        let scheme = ["https", "http"].iter().find_map(|scheme| {
+            let start = at.checked_sub(scheme.len()).filter(|start| *start >= from)?;
+            (text.as_bytes()[start..at].eq_ignore_ascii_case(scheme.as_bytes()) && !text[..start].ends_with(char::is_alphanumeric)).then_some(start)
+        });
+        from = at + 3;
+        let Some(start) = scheme else { continue };
+        let rest = &text[from..];
+        let mut end = from + rest.find(|c: char| !c.is_ascii_graphic() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
+        while end > from {
+            let url = &text[start..end];
+            let unpaired = |open: char, close: char| url.matches(close).count() > url.matches(open).count();
+            let trailing = match url.as_bytes()[end - start - 1] {
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*' | b'_' | b'~' => true,
+                b')' => unpaired('(', ')'),
+                b']' => unpaired('[', ']'),
+                _ => false,
+            };
+            if !trailing { break }
+            end -= 1;
+        }
+        if end > from {
+            found.push(start..end);
+            from = end;
+        }
+    }
+    found
+}
+/// 글에 그대로 적힌 http(s) 주소를 `<주소>` 자동 링크와 같은 링크로 바꾼다.
+/// 코드와 이미 링크·그림인 글은 그대로 둔다.
+fn link_bare_urls<'a>(events: impl Iterator<Item = Event<'a>>) -> Vec<Event<'a>> {
+    let mut out = Vec::new();
+    let mut literal = 0usize;
+    for event in events {
+        match &event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => literal += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => literal -= 1,
+            Event::Text(text) if literal == 0 => {
+                let urls = bare_urls(text);
+                if !urls.is_empty() {
+                    let mut at = 0;
+                    for url in urls {
+                        if url.start > at { out.push(Event::Text(text[at..url.start].to_owned().into())); }
+                        let address: CowStr = text[url.clone()].to_owned().into();
+                        out.push(Event::Start(Tag::Link { link_type: LinkType::Autolink, dest_url: address.clone(), title: "".into(), id: "".into() }));
+                        out.push(Event::Text(address));
+                        out.push(Event::End(TagEnd::Link));
+                        at = url.end;
+                    }
+                    if at < text.len() { out.push(Event::Text(text[at..].to_owned().into())); }
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(event);
+    }
     out
 }
 /// 번호 표지는 목록 왼쪽 여백 안에 그려진다. 마지막 번호가 두 자리 이상인 목록만
@@ -59,8 +130,48 @@ fn shell() -> String {
 html,body{{margin:0;padding:0;background:transparent;color:#252735;font:13px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}}
 #answer{{display:flow-root}}p{{margin:0 0 10px}}h1,h2,h3,h4,h5,h6{{line-height:1.4;margin:16px 0 8px;font-weight:700}}h1{{font-size:20px}}h2{{font-size:17px}}h3{{font-size:15px}}h4,h5,h6{{font-size:13px}}#answer>:first-child{{margin-top:0}}#answer>:last-child{{margin-bottom:0}}
 ul,ol{{padding-left:22px;margin:8px 0}}ol.digits-2{{padding-left:30px}}ol.digits-3{{padding-left:38px}}li{{margin:4px 0}}li>p{{margin:0}}blockquote{{border-left:3px solid #a6a3d7;margin:10px 0;padding:2px 10px;color:#626274}}code{{font:12px/1.6 ui-monospace,monospace;background:#ececf4;padding:2px 4px;border-radius:4px}}pre{{background:#eeeef5;border-radius:8px;padding:10px;overflow:auto;white-space:pre;margin:10px 0}}pre code{{padding:0;background:none}}table{{border-collapse:collapse;font-size:12px;width:100%;margin:10px 0}}th,td{{border:1px solid #d8d8e6;padding:6px;text-align:left;min-width:32px}}th{{background:#eeeef6}}hr{{border:0;border-top:1px solid #d8d8e6;margin:14px 0}}.link{{color:#5554a0}}.diagram{{overflow:auto;margin:10px 0;padding:8px;background:#f7f7fc;border-radius:8px}}.diagram svg{{max-width:100%;height:auto;display:block;margin:auto}}summary{{color:#777;font-size:11px;cursor:pointer}}.notice{{font-size:11px;color:#777}}
+a.link{{text-decoration:none;cursor:pointer}}a.link:hover{{text-decoration:underline}}
 </style></head><body><main id="answer"></main><script nonce="stology">{}</script><script nonce="stology">{}</script></body></html>"#,
         include_str!("../../assets/chat/mermaid.min.js").replace("</script", "<\\/script"), include_str!("chat_rich_text.js"))
+}
+/// 답변에서 누르면 브라우저로 넘기는 주소. 노트의 `열기`와 달리 메일 주소는 열지 않는다.
+fn web_link(address: &str) -> bool {
+    crate::editor::written_as(address, &["https://", "http://"])
+}
+/// 답변 뷰가 받은 이동 요청의 처리. 뷰는 처음 싣는 자기 문서 말고는 어디로도
+/// 이동하지 않고, 사용자가 누른 웹 링크만 기본 브라우저로 넘긴다.
+#[derive(Debug, PartialEq)]
+enum Navigation { Load, OpenInBrowser, Refuse }
+fn navigation(link_clicked: bool, url: &str) -> Navigation {
+    match link_clicked {
+        true if web_link(url) => Navigation::OpenInBrowser,
+        false if url == "about:blank" => Navigation::Load,
+        _ => Navigation::Refuse,
+    }
+}
+thread_local! {
+    // WKWebView는 대리자를 약하게 잡는다. 상태가 없어 모든 답변 뷰가 하나를 같이 쓴다.
+    static NAVIGATION: Retained<AnyObject> = unsafe {
+        const LINK_ACTIVATED: isize = 0;
+        const CANCEL: isize = 0;
+        const ALLOW: isize = 1;
+        extern "C" fn decide(_this: &AnyObject, _cmd: Sel, _web: &AnyObject, action: &AnyObject, handler: &block2::Block<dyn Fn(isize)>) {
+            unsafe {
+                let kind: isize = msg_send![action, navigationType];
+                let request: Retained<AnyObject> = msg_send![action, request];
+                let url: Option<Retained<NSURL>> = msg_send![&request, URL];
+                let address = url.as_ref().and_then(|url| url.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+                let decision = navigation(kind == LINK_ACTIVATED, &address);
+                handler.call((if decision == Navigation::Load { ALLOW } else { CANCEL },));
+                if let Some(url) = url.filter(|_| decision == Navigation::OpenInBrowser) {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+            }
+        }
+        let mut builder = objc2::runtime::ClassBuilder::new(c"StologyAnswerNavigation", NSObject::class()).expect("unique class");
+        builder.add_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:), decide as extern "C" fn(_, _, _, _, _));
+        msg_send![builder.register(), new]
+    };
 }
 thread_local! {
     static DATA_STORE: Retained<AnyObject> = unsafe {
@@ -108,6 +219,7 @@ impl RichText {
         let alloc: objc2::rc::Allocated<NSView> = msg_send![cls, alloc];
         let view: Retained<NSView> = msg_send![alloc, initWithFrame:rect(0.,0.,240.,24.) configuration:&*config];
         let _: () = msg_send![&view, setValue:&*NSNumber::new_bool(false) forKey:&*NSString::from_str("drawsBackground")];
+        NAVIGATION.with(|delegate| { let _: () = msg_send![&view, setNavigationDelegate:&**delegate]; });
         let _: Option<Retained<AnyObject>> = msg_send![&view, loadHTMLString:&*NSString::from_str(&shell()) baseURL:std::ptr::null::<NSURL>()];
         Self { view, sent: String::new(), height: 24., ready: false }
     }
@@ -140,6 +252,61 @@ mod tests {
         let html = content("<script>alert(1)</script>\n\n![alt](https://example.org/a.png) [click](javascript:alert%281%29)");
         for forbidden in ["<script", "<img", "href=", "src="] { assert!(!html.contains(forbidden),"{html}"); }
         assert!(html.contains("&lt;script&gt;"));
+    }
+    #[test] fn web_links_become_clickable() {
+        let html = content("[문서](https://example.com/a?b=1&c=2) <https://auto.example> [대문자](HTTP://example.org)");
+        for expected in [
+            "<a class=\"link\" href=\"https://example.com/a?b=1&amp;c=2\">https://example.com/a?b=1&amp;c=2 · 문서</a>",
+            "<a class=\"link\" href=\"https://auto.example\">https://auto.example</a>",
+            "<a class=\"link\" href=\"HTTP://example.org\">HTTP://example.org · 대문자</a>",
+        ] { assert!(html.contains(expected), "{expected}: {html}"); }
+    }
+    #[test] fn mail_addresses_stay_plain_text_in_answers() {
+        let html = content("[메일](mailto:b@example.com) <a@example.com> mailto:c@example.com");
+        assert!(!html.contains("<a ") && !html.contains("href="), "{html}");
+        for shown in ["<span class=\"link\">mailto:b@example.com · 메일</span>", "<span class=\"link\">a@example.com</span>", "mailto:c@example.com"] { assert!(html.contains(shown), "{shown}: {html}"); }
+        assert!(!web_link("mailto:b@example.com") && !web_link("MAILTO:b@example.com"));
+    }
+    #[test] fn other_addresses_stay_plain_text() {
+        let html = content("[a](javascript:alert%281%29) [b](file:///etc/passwd) [c](../note.md) [d](data:text/html,x) [e](#top) <ftp://files.example>");
+        assert!(!html.contains("<a ") && !html.contains("href="), "{html}");
+        for shown in ["file:///etc/passwd · b", "../note.md · c", "<span class=\"link\">ftp://files.example</span>"] { assert!(html.contains(shown), "{shown}: {html}"); }
+    }
+    #[test] fn a_link_address_cannot_add_attributes() {
+        let html = content("[q](https://example.com/\"onmouseover=\"alert(1))");
+        assert!(html.contains("href=\"https://example.com/&quot;onmouseover=&quot;alert(1)\">"), "{html}");
+    }
+    #[test] fn written_urls_become_links_without_the_text_around_them() {
+        let html = content("자세한 내용은 https://example.com/docs을 보세요. (HTTPS://example.org/a_(b)?x=1&y=2) **http://example.net/.**");
+        for expected in [
+            "내용은 <a class=\"link\" href=\"https://example.com/docs\">https://example.com/docs</a>을 보세요.",
+            "(<a class=\"link\" href=\"HTTPS://example.org/a_(b)?x=1&amp;y=2\">HTTPS://example.org/a_(b)?x=1&amp;y=2</a>)",
+            "<strong><a class=\"link\" href=\"http://example.net/\">http://example.net/</a>.</strong>",
+        ] { assert!(html.contains(expected), "{expected}: {html}"); }
+        assert_eq!(html.matches("<a ").count(), 3, "{html}");
+        for (text, urls) in [("https://", vec![]), ("xhttp://example.com", vec![]), ("a http://b.example, https://c.example/d!", vec!["http://b.example", "https://c.example/d"])] {
+            assert_eq!(bare_urls(text).into_iter().map(|r| &text[r]).collect::<Vec<_>>(), urls, "{text:?}");
+        }
+    }
+    #[test] fn urls_in_code_and_existing_links_are_left_alone() {
+        let html = content("`https://code.example` [https://label.example](https://dest.example)\n\n```\nhttps://block.example\n```\n");
+        assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        assert!(html.contains("href=\"https://dest.example\">https://dest.example · https://label.example</a>"), "{html}");
+    }
+    #[test] fn the_answer_view_only_loads_itself_and_hands_clicked_links_to_the_browser() {
+        for (clicked, url, expected) in [
+            (false, "about:blank", Navigation::Load),
+            (true, "https://example.com/a", Navigation::OpenInBrowser),
+            (true, "http://example.com/", Navigation::OpenInBrowser),
+            (true, "mailto:a@example.com", Navigation::Refuse),
+            (true, "file:///etc/passwd", Navigation::Refuse),
+            (true, "javascript:alert(1)", Navigation::Refuse),
+            (true, "about:blank", Navigation::Refuse),
+            (true, "", Navigation::Refuse),
+            // 스크립트나 차트가 일으킨 이동은 주소가 무엇이든 따르지 않는다.
+            (false, "https://example.com/a", Navigation::Refuse),
+            (false, "file:///etc/passwd", Navigation::Refuse),
+        ] { assert_eq!(navigation(clicked, url), expected, "{clicked} {url:?}"); }
     }
     fn numbered(start: u64, count: u64) -> String {
         (start..start + count).map(|n| format!("{n}. 항목\n")).collect()

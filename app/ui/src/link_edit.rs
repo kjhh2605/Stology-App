@@ -114,12 +114,19 @@ fn link_address(typed: &str) -> Option<String> {
     Some(address.replace(' ', "%20").replace('(', "%28").replace(')', "%29"))
 }
 
+/// Whether an address is written out in full under one of `schemes`
+/// (`"https://"`, `"mailto:"`), with something after the scheme.
+pub(crate) fn written_as(address: &str, schemes: &[&str]) -> bool {
+    let lower = address.trim().to_ascii_lowercase();
+    schemes.iter().any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+}
+
 /// Whether `열기` hands an address a link already holds to the system. Only
 /// one written out as a web or mail address: `script.py` or `v1.2.md` in a
-/// link is a file beside the note, not a host to look up.
+/// link is a file beside the note, not a host to look up. AI answers open
+/// web addresses only (`chat_rich_text.rs`).
 fn opens(address: &str) -> bool {
-    let lower = address.trim().to_ascii_lowercase();
-    ["https://", "http://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+    written_as(address, &["https://", "http://", "mailto:"])
 }
 
 const LINK_BOX_SIZE: NSSize = NSSize { width: 348.0, height: 34.0 };
@@ -411,7 +418,10 @@ fn only_written_web_and_mail_addresses_open() {
     for (address, opened) in [
         ("https://example.com/a", true),
         ("HTTP://example.com", true),
+        // AI 답변과 달리 노트의 `열기`는 메일 주소도 연다.
         ("mailto:a@example.com", true),
+        ("MAILTO:a@example.com", true),
+        ("mailto:", false),
         ("example.com", false),
         ("script.py", false),
         ("paper.tex", false),
