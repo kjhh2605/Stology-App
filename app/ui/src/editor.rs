@@ -1420,13 +1420,41 @@ unsafe fn expand_selection(text: &NSTextView) {
     if marked || !text.isSelectable() || text.selectedRanges().count() != 1 { return; }
     let source = text.string().to_string();
     let selection: NSRange = msg_send![text, selectedRange];
-    let word = text.selectionRangeForProposedRange_granularity(selection, NSSelectionGranularity::SelectByWord);
     let bytes = |range: NSRange| byte_for_utf16(&source, range.location)
         ..byte_for_utf16(&source, range.location.saturating_add(range.length));
-    if let Some(next) = smart_edit::expand(&source, bytes(selection), bytes(word)) {
+    let word_at = |range: NSRange| bytes(text.selectionRangeForProposedRange_granularity(range, NSSelectionGranularity::SelectByWord));
+    let word = if selection.length > 0 { word_at(selection) } else {
+        let caret = bytes(selection).start;
+        let before = composed_step(&source)(caret, false);
+        smart_edit::caret_word(&source, caret, word_at(selection), word_at(utf16_range(&source, before..before)))
+            .unwrap_or(caret..caret)
+    };
+    let select = |next: Range<usize>| {
         let range = utf16_range(&source, next);
         text.setSelectedRange(range);
         text.scrollRangeToVisible(range);
+    };
+    // Blocks are selected only where they can be acted on: a drawn note that
+    // can be edited. Elsewhere the text selection grows to the whole note.
+    let Some(editor) = text.downcast_ref::<MarkdownEditor>().filter(|editor| text.isEditable() && !editor.raw()) else {
+        if let Some(next) = smart_edit::expand(&source, bytes(selection), word) { select(next); }
+        return;
+    };
+    let blocks = note_structure(&source);
+    let selected = editor.selected_blocks(&source, &blocks);
+    let note: Vec<Range<usize>> = blocks.into_iter().map(|block| block.bytes).collect();
+    match smart_edit::grow(&source, bytes(selection), word, &note, &selected) {
+        Some(smart_edit::Grown::Text(next)) => {
+            editor.clear_block_selection();
+            select(next);
+        }
+        // The blocks hold the selection now; the text keeps only a caret, as
+        // it does beside blocks chosen with the mouse.
+        Some(smart_edit::Grown::Blocks(indices)) => {
+            text.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
+            editor.select_blocks(&source, note[indices].to_vec());
+        }
+        None => {}
     }
 }
 
