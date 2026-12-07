@@ -1381,6 +1381,72 @@ unsafe fn find_bar(h: &H) {
     assert!(writing == Retained::as_ptr(&h.text) as *mut AnyObject, "D-6 the keyboard did not come back to the note");
 }
 
+/// Q-2. The bar of a quote beside a picture or a table stands beside the
+/// rows of the quote. The last line of a column holds the row open down to
+/// the end of the attachment, and that room is not the quote's: the bar is
+/// what it is with another line of the column under the quote.
+unsafe fn quote_bars_beside(h: &H) {
+    let count = |lines: usize| if lines > 1 { lines.to_string() } else { String::new() };
+    let picture = |x: &str, lines: usize| {
+        let beside = count(lines);
+        format!("![이미지](pixel.png \"stology:width=120;x={x};wrap=1{}{beside}\")\n\n", if beside.is_empty() { "" } else { ";beside=" })
+    };
+    let table = |side: &str, lines: usize| {
+        let beside = count(lines);
+        format!("| <!--stology-grid {{{}{beside}{}{side}\"wrap\":true}}-->가 | 나 |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\n", if beside.is_empty() { "" } else { "\"beside\":" }, if beside.is_empty() { "" } else { "," })
+    };
+    let attachments: [(&str, &dyn Fn(usize) -> String); 4] = [
+        ("a picture on the left", &|lines| picture("0.000", lines)),
+        ("a picture on the right", &|lines| picture("1.000", lines)),
+        ("a table on the left", &|lines| table("", lines)),
+        ("a table on the right", &|lines| table("\"side\":\"right\",", lines)),
+    ];
+    let long = "> 옆 칸의 너비보다 긴 인용문은 칸 안에서 접히고 접힌 줄도 인용의 줄이라 선이 그 줄까지 내려옵니다 그리고 한 번 더 접힙니다";
+    for (beside, attachment) in attachments {
+        for quote in ["> 인용", long, "> 가 인용\n> 나 인용"] {
+            let lines: Vec<&str> = quote.lines().map(|line| &line[2..]).collect();
+            // The bars of the quote with `rest` under it and `more` lines of
+            // the column below it, the caret at the top of the note or at
+            // its end: one a line, each beside the rows of its line and no
+            // further.
+            let measure = |rest: &str, more: usize, at_end: bool| {
+                let source = format!("{}{quote}{rest}", attachment(lines.len() + more));
+                show_with_pictures(h, &source, if at_end { u16len(&source) } else { 0 });
+                let bars = editor::quote_bars(&h.text);
+                assert_eq!(bars.len(), lines.len(), "{beside}, {source:?}: {bars:?}");
+                for (bar, line) in bars.iter().zip(&lines) {
+                    let (first, last) = (rect_of(h, u16pos(&source, line), 1), rect_of(h, u16end(&source, line) - 1, 1));
+                    let (top, bottom, end) = (bar.origin.y, bar.origin.y + bar.size.height, last.origin.y + last.size.height);
+                    assert!(
+                        top > first.origin.y - 4.5 && top < first.origin.y + 2.5 && bottom > end - 2.5 && bottom < end + 8.5,
+                        "{beside}, {source:?}: the bar of {line:?} runs from {top} to {bottom}, its rows from {} to {end}", first.origin.y,
+                    );
+                }
+                (source, bars)
+            };
+            let (_, wanted) = measure("\n\n옆 줄\n아래\n", 1, false);
+            if quote == long {
+                assert!(wanted[0].size.height > 50.0, "{beside}: the long quote does not wrap: {wanted:?}");
+            }
+            // Right above the text below the row, with its hidden blank line,
+            // above a list, and at the end of the note without and with the
+            // row to write on.
+            for (rest, at_end) in ["\n아래\n", "\n\n아래\n", "\n- 항목\n", "\n", "\n\n"].into_iter().flat_map(|rest| [(rest, false), (rest, true)]) {
+                let (source, bars) = measure(rest, 0, at_end);
+                for (bar, wanted) in bars.iter().zip(&wanted) {
+                    assert!(
+                        same(bar.origin.x, wanted.origin.x) && same(bar.origin.y, wanted.origin.y) && same(bar.size.height, wanted.size.height),
+                        "{beside}, {source:?}, the caret at the end {at_end}: the bar of the column's last quote is {bar:?}, with a line under it {wanted:?}",
+                    );
+                }
+            }
+            // A quote that nothing follows, not even a line break.
+            measure("", 0, false);
+            measure("", 0, true);
+        }
+    }
+}
+
 /// Q-1. Enter ends a quote and the caret goes one row down. The source keeps
 /// the blank line Markdown needs under the quote. The note does not show
 /// that line: it takes no row, and the caret, the arrows and Backspace take
@@ -1574,7 +1640,7 @@ fn main() {
             73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0, 239, 154, 95, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ]).unwrap();
         let h = H { text, window, pictures };
-        let checks: [(&str, unsafe fn(&H)); 24] = [
+        let checks: [(&str, unsafe fn(&H)); 25] = [
             ("X-1 single tilde", single_tilde),
             ("P-1 restyled lines", restyled_lines),
             ("E-1 Tab over a selection", selection_tab),
@@ -1594,6 +1660,7 @@ fn main() {
             ("F-1 to F-11 typing feel", typing_feel),
             ("F-1 F-9 caret on the last line", last_line_caret),
             ("Q-1 the blank line under a quote", quote_gap),
+            ("Q-2 quote bars beside a picture or a table", quote_bars_beside),
             ("T-4 T-5 table rows and columns", table_shape),
             ("D-14 source view", raw_view),
             ("N-1 N-2 N-6 link box", link_box),

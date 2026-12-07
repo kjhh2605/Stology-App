@@ -145,6 +145,12 @@ thread_local! {
 pub fn take_restyled_lines() -> usize {
     RESTYLED_LINES.with(|lines| lines.replace(0))
 }
+/// The bars drawn beside the note's quotes, in the text view's coordinates,
+/// in the order of their lines. Read by the regression examples.
+#[allow(dead_code)]
+pub unsafe fn quote_bars(text: &NSTextView) -> Vec<NSRect> {
+    text.downcast_ref::<MarkdownEditor>().map_or_else(Vec::new, |editor| editor.ivars().quote_bars.borrow().clone())
+}
 /// Code blocks highlighted from scratch since the last call: a key in one
 /// block costs that block. Read by the performance example.
 #[allow(dead_code)]
@@ -4228,6 +4234,9 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
     let caret = byte_for_utf16(&source, selection.location);
     follow_typing_attributes(text);
     keep_end_row(text, false);
+    // The room a column's last line holds open below itself, down to the end
+    // of its attachment: the bytes of that line and how much it is.
+    let mut held_open: Vec<(Range<usize>, f64)> = Vec::new();
     // Attribute edits can invalidate multiple downstream TextKit 2 fragments.
     // Complete that reflow synchronously before attaching views to fragments.
     if let Some(manager) = text.textLayoutManager() {
@@ -4261,7 +4270,6 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
             }
             // A side block shorter than its attachment still ends the row
             // below it. Later rows only move down, so one pass is enough.
-            let mut grown = false;
             for side in &sides {
                 let Some(top) = layout_fragment_rect(text, side.anchor) else { continue };
                 let end = utf16_offset(&source, side.bytes.end);
@@ -4286,10 +4294,12 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
                     adjust_paragraphs(&storage, &source, last..side.bytes.end, |style| {
                         style.setParagraphSpacing(style.paragraphSpacing() + missing);
                     });
-                    grown = true;
+                    // TextKit lays out no room below a line that ends the
+                    // note without a line break.
+                    held_open.push((last..side.bytes.end, if column.ends_with('\n') { missing } else { 0.0 }));
                 }
             }
-            if grown {
+            if !held_open.is_empty() {
                 manager.ensureLayoutForRange(&document);
             }
         }
@@ -4335,10 +4345,13 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
                 ));
             }
             if block.quote_depth > 0 {
-                // The bar stands beside the quote, not beside the empty line
-                // that ends the note below it.
+                // The bar stands beside the quote: not beside the empty line
+                // that ends the note below it, nor beside the room the last
+                // line of a column holds open down to the end of its
+                // attachment.
+                let held = held_open.iter().find(|(line, _)| line.contains(&block.prefix.start)).map_or(0.0, |(_, room)| *room);
                 let height = layout_fragment(text, utf16_offset(&source, block.prefix.start))
-                    .map_or(frame.size.height, |fragment| paragraph_height(&fragment));
+                    .map_or(frame.size.height, |fragment| paragraph_height(&fragment)) - held;
                 for depth in 0..block.quote_depth {
                     native.ivars().quote_bars.borrow_mut().push(NSRect::new(
                         NSPoint::new(
