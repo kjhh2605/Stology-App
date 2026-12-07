@@ -149,7 +149,7 @@ impl MarkdownEditor {
         }
     }
 
-    /// Before a change to the text: when it adds or removes lines inside a
+    /// Before a change to the text: when it adds or removes blocks inside a
     /// column of side text, note the count the attachment has to carry
     /// afterwards. It is written once the action that makes the change is
     /// over (`settle_side_count`), because the count stands before the
@@ -169,14 +169,24 @@ impl MarkdownEditor {
         if range.location.saturating_add(range.length) > whole.length() {
             return;
         }
-        // Only a line break put in or taken out changes how many lines a column holds.
-        if !text.contains('\n') && (range.length == 0 || !whole.substringWithRange(range).to_string().contains('\n')) {
+        // Only a change that makes other blocks of the lines can change how
+        // many of them a column holds. The line it is in tells.
+        let line = whole.lineRangeForRange(range);
+        let lines = whole.substringWithRange(line).to_string();
+        let above = if line.location == 0 { String::new() } else { whole.substringWithRange(whole.lineRangeForRange(NSRange::new(line.location - 1, 0))).to_string() };
+        let within = byte_for_utf16(&lines, range.location - line.location)..byte_for_utf16(&lines, range.location + range.length - line.location);
+        if !note_blocks::regroups(&above, &lines, within, &text) {
             return;
         }
         let source = whole.to_string();
         let (note, rows) = note_rows(&source);
-        let edit = byte_for_utf16(&source, range.location)..byte_for_utf16(&source, range.location + range.length);
-        let Some((media, count)) = note_blocks::side_after_edit(&source, &note, &rows, edit, &text, |row| self.side_column_full(row)) else {
+        let selection: NSRange = msg_send![self, selectedRange];
+        let change = note_blocks::Change {
+            range: byte_for_utf16(&source, range.location)..byte_for_utf16(&source, range.location + range.length),
+            text: &text,
+            caret: (selection.length == 0).then(|| byte_for_utf16(&source, selection.location)),
+        };
+        let Some((media, count)) = note_blocks::side_after_edit(&source, &note, &rows, &change, note_structure, |row| self.side_column_full(row)) else {
             return;
         };
         let text_view: &NSTextView = self;

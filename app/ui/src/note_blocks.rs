@@ -227,21 +227,50 @@ pub fn side_counts(
     }).collect()
 }
 
-/// How many lines a column of side text holds once `edit` is replaced by
-/// `text`: lines typed, pasted or joined inside a column stay in it, so the
-/// blocks below the row never move up beside the attachment and none of the
-/// column's fall below it. `full` says a column already reaches the bottom of
-/// its attachment; lines added below its last one then start below the row.
-/// Returns the attachment's block and its count, or `None` outside a column.
+/// A change to the text of a note: `text` goes where `range` was. `caret` is
+/// where the writer stood when it was made.
+pub struct Change<'a> {
+    pub range: Range<usize>,
+    pub text: &'a str,
+    pub caret: Option<usize>,
+}
+
+/// Whether writing `text` over `edit` of `line`, which stands under the line
+/// `above`, can change which lines are blocks. A line break put in or taken
+/// out does. So does a line that starts or stops being a quote, or the blank
+/// line under one: the note hides that line and counts it to the quote (see
+/// `join_gaps`).
+pub fn regroups(above: &str, line: &str, edit: Range<usize>, text: &str) -> bool {
+    if text.contains('\n') || line[edit.clone()].contains('\n') {
+        return true;
+    }
+    let quote = |parts: [&str; 3]| {
+        let mut rest = parts.into_iter().flat_map(str::chars).skip_while(|c| matches!(c, ' ' | '\t'));
+        rest.next() == Some('>') && rest.next() == Some(' ')
+    };
+    let empty = |parts: [&str; 3]| parts.into_iter().all(blank);
+    let (was, now) = ([&line[..edit.start], &line[edit.clone()], &line[edit.end..]], [&line[..edit.start], text, &line[edit.end..]]);
+    quote(was) != quote(now) || (empty(was) != empty(now) && quote([above, "", ""]))
+}
+
+/// How many blocks a column of side text holds once `change` is made: lines
+/// typed, pasted or joined inside a column stay in it, so the blocks below
+/// the row never move up beside the attachment and none of the column's fall
+/// below it. `structure` gives the blocks of the changed note: a quote and
+/// the hidden blank line under it are one, so the count is taken from them
+/// and not from the line breaks. `full` says a column already reaches the
+/// bottom of its attachment; lines added below its last one then start below
+/// the row. Returns the attachment's block and its count, or `None` outside
+/// a column.
 pub fn side_after_edit(
     source: &str,
     blocks: &[Block],
     rows: &[Row],
-    edit: Range<usize>,
-    text: &str,
+    change: &Change,
+    structure: impl Fn(&str) -> Vec<Block>,
     full: impl Fn(&Row) -> bool,
 ) -> Option<(usize, usize)> {
-    let breaks = |text: &str| text.bytes().filter(|b| *b == b'\n').count();
+    let (edit, text) = (change.range.clone(), change.text);
     let row = rows.iter().find(|row| {
         !row.side.is_empty()
             && stacks(blocks[row.side.start].kind)
@@ -252,19 +281,35 @@ pub fn side_after_edit(
     let tail = blocks[row.side.end - 1].bytes.clone();
     // The line break that ends the column, or the end of a note without one.
     let last = if source[..tail.end].ends_with('\n') { tail.end - 1 } else { tail.end };
-    if edit.start > last {
+    // Enter at the end of a quote writes its line break behind the blank line
+    // that ends the quote, and so behind the column that the quote ends. The
+    // line it opens is the next one of the column the caret was in.
+    let behind = edit.is_empty() && edit.start == tail.end && last < tail.end
+        && change.caret.is_some_and(|caret| tail.start <= caret && caret < tail.end);
+    if edit.start > last && !behind {
         return None;
     }
-    let kept = breaks(&source[start..edit.start]) + breaks(text);
-    let lines = if edit.end > last {
-        // The column's last line break goes: what follows joins its last line.
-        kept + usize::from(!text.ends_with('\n'))
-    } else if edit.is_empty() && edit.start >= tail.start && full(row) {
-        row.side.len()
-    } else {
-        kept + breaks(&source[edit.end..last]) + 1
-    };
-    Some((row.media, lines.max(1)))
+    if edit.is_empty() && edit.start >= tail.start && full(row) {
+        return Some((row.media, row.side.len()));
+    }
+    let mut changed = String::with_capacity(source.len() + text.len());
+    changed.push_str(&source[..edit.start]);
+    changed.push_str(text);
+    changed.push_str(&source[edit.end..]);
+    // Where the column ends now: at the line break that ended it, or, when
+    // that one went, in the line that what followed it has joined.
+    let joined = behind || edit.end > last;
+    let end = if joined { edit.start + text.len() } else { last + text.len() - edit.len() };
+    // A line that starts right there is the column's last one, unless the
+    // change itself ended the column with a line break.
+    let open = !(joined && text.ends_with('\n'));
+    let count = structure(&changed)
+        .iter()
+        .filter(|block| start <= block.bytes.start && (block.bytes.start < end || (open && block.bytes.start == end)))
+        .count()
+        // The empty last line of a note is no block, and a line all the same.
+        + usize::from(open && end == changed.len() && changed.ends_with('\n'));
+    Some((row.media, count.max(1)))
 }
 
 /// Reorder whole blocks. `moving` holds ascending block indices and `target`
@@ -309,9 +354,11 @@ pub fn reordered(
             result.push_str(newline);
         }
         // So does a quote: a line that comes to stand right under one is
-        // read as more of it. What stood there already stays as written.
+        // read as more of it, and an empty one as the hidden line that ends
+        // it, a row and a block less. What stood there already stays as
+        // written.
         if let Some(next) = order.get(position + 1).copied().filter(|next| *next != *block + 1) {
-            let swallowed = matches!(blocks[next].kind, Kind::Table | Kind::Image) || (blocks[next].kind == Kind::Text && !quoted(next));
+            let swallowed = matches!(blocks[next].kind, Kind::Table | Kind::Image | Kind::Blank) || (blocks[next].kind == Kind::Text && !quoted(next));
             if quoted(*block) && swallowed && !blank(result.rsplit_terminator('\n').next().unwrap_or("")) {
                 result.push_str(newline);
             }
@@ -398,6 +445,12 @@ mod tests {
         assert_eq!(reordered(source, &blocks, &[2], Some(4)).unwrap().0, "> 인용\n바로 아래\n> 마지막\n\n끝\n");
         assert_eq!(reordered(source, &blocks, &[1], None).unwrap().0, "> 인용\n\n끝\n> 마지막");
         assert_eq!(reordered(source, &blocks, &[3], Some(0)).unwrap().0, "> 마지막\n> 인용\n바로 아래\n끝\n");
+        // An empty line that comes to stand under such a quote stays a row:
+        // right under it, it would be the hidden line that ends the quote.
+        let source = "> 인용\n바로 아래\n\n끝\n";
+        let blocks = parse(source, &[]);
+        assert_eq!(reordered(source, &blocks, &[1], Some(4)).unwrap().0, "> 인용\n\n\n끝\n바로 아래\n");
+        assert_eq!(reordered(source, &blocks, &[1], None).unwrap().0, "> 인용\n\n\n끝\n");
     }
 
     #[test]
@@ -475,15 +528,21 @@ mod tests {
     fn text_edits_keep_a_column_to_its_own_lines() {
         let (blocks, rows) = stack(3);
         let at = |needle: &str| STACK.find(needle).unwrap();
-        let count = |edit: Range<usize>, text: &str| side_after_edit(STACK, &blocks, &rows, edit, text, |_| false);
+        let marks = [("![a](a.png)", Kind::Image), ("```\n코드\n```\n", Kind::Code)];
+        let after = |source: &str, range: Range<usize>, text: &str, full: bool| {
+            let blocks = parse(source, &marks[..1 + usize::from(source.contains("```"))]);
+            let rows = super::rows(&blocks, |i| (i == 0).then_some((Placement::Left, 3)));
+            side_after_edit(source, &blocks, &rows, &Change { range, text, caret: None }, |changed| parse(changed, &marks[..1 + usize::from(changed.contains("```"))]), |_| full)
+        };
+        let count = |edit: Range<usize>, text: &str| after(STACK, edit, text, false);
         let end = at("- 옆3") + "- 옆3".len();
         // Enter at the end of the column's last line: the new line stays beside.
         assert_eq!(count(end..end, "\n"), Some((0, 4)));
         // Once the column reaches the bottom of its attachment, that line starts below it.
-        assert_eq!(side_after_edit(STACK, &blocks, &rows, end..end, "\n", |_| true), Some((0, 3)));
+        assert_eq!(after(STACK, end..end, "\n", true), Some((0, 3)));
         // A full column still keeps a line split above its last one.
         let first = at("옆1") + "옆1".len();
-        assert_eq!(side_after_edit(STACK, &blocks, &rows, first..first, "\n", |_| true), Some((0, 4)));
+        assert_eq!(after(STACK, first..first, "\n", true), Some((0, 4)));
         // Enter in front of the first side line moves the whole column down a line.
         assert_eq!(count(at("옆1")..at("옆1"), "\n"), Some((0, 4)));
         // Joining two side lines takes one out of the column.
@@ -500,9 +559,76 @@ mod tests {
         assert_eq!(count(0..0, "\n"), None);
         // A column that ends the note without a line break grows at its end.
         let open = "![a](a.png)\n\n옆1";
-        let blocks = parse(open, &[("![a](a.png)", Kind::Image)]);
-        let rows = super::rows(&blocks, |i| (i == 0).then_some((Placement::Left, 1)));
-        assert_eq!(side_after_edit(open, &blocks, &rows, open.len()..open.len(), "\n", |_| false), Some((0, 2)));
+        assert_eq!(after(open, open.len()..open.len(), "\n", false), Some((0, 2)));
+        assert_eq!(after(open, open.len() - 1..open.len() - 1, "\n", false), Some((0, 2)));
+    }
+
+    /// A quote and the hidden blank line under it are one block of a column,
+    /// whatever makes or unmakes them: the count follows the blocks.
+    #[test]
+    fn a_quote_in_a_column_counts_once_with_its_hidden_line() {
+        let image = "![a](a.png)\n\n";
+        let count = |body: &str, beside: usize, range: Range<usize>, text: &str, caret: Option<usize>, full: bool| {
+            let source = format!("{image}{body}");
+            let structure = |source: &str| {
+                let mut blocks = parse(source, &[("![a](a.png)", Kind::Image)]);
+                // As the editor finds them: the blank line under a quote line, unless it ends the note.
+                let mut gaps = Vec::new();
+                for (index, block) in blocks.iter().enumerate() {
+                    let quote = block.kind == Kind::Text && source[block.bytes.clone()].starts_with("> ");
+                    if let Some(under) = blocks.get(index + 1).filter(|under| quote && under.kind == Kind::Blank && under.bytes.end < source.len()) {
+                        gaps.push(under.bytes.clone());
+                    }
+                }
+                join_gaps(&mut blocks, &gaps);
+                blocks
+            };
+            let blocks = structure(&source);
+            let rows = rows(&blocks, |i| (i == 0).then_some((Placement::Left, beside)));
+            let shifted = |at: usize| at + image.len();
+            let change = Change { range: shifted(range.start)..shifted(range.end), text, caret: caret.map(shifted) };
+            side_after_edit(&source, &blocks, &rows, &change, structure, |_| full).map(|(_, count)| count)
+        };
+        let quote = "> 인용".len();
+        // Enter at the end of a quote puts in the blank line that ends it and
+        // the line to write on: one block more, and the text below stays below.
+        assert_eq!(count("> 인용\n아래\n", 1, quote..quote, "\n\n", Some(quote), false), Some(2));
+        assert_eq!(count("> 인용\n아래\n", 1, quote..quote, "\n\n", Some(quote), true), Some(1));
+        // With that blank line there already, the line break goes behind it:
+        // behind the column, when the quote is its last line.
+        let behind = "> 인용\n\n".len();
+        assert_eq!(count("> 인용\n\n아래\n", 1, behind..behind, "\n", Some(quote), false), Some(2));
+        assert_eq!(count("> 인용\n\n아래\n", 1, behind..behind, "\n", Some(quote), true), Some(1));
+        assert_eq!(count("> 인용\n", 1, "> 인용\n".len().."> 인용\n".len(), "\n", Some(quote), false), Some(2));
+        // The same line break from a caret on the line below is that line's.
+        assert_eq!(count("> 인용\n\n아래\n", 1, behind..behind, "\n", Some(behind), false), None);
+        // Lines under the quote: Enter after them counts blocks, not line breaks.
+        let next = "> 인용\n\n다음".len();
+        assert_eq!(count("> 인용\n\n다음\n아래\n", 2, next..next, "\n", Some(next), false), Some(3));
+        // Backspace on the line under the quote takes both line breaks.
+        assert_eq!(count("> 인용\n\n다음\n아래\n", 2, quote..behind, "", Some(behind), false), Some(1));
+        assert_eq!(count("옆\n> 인용\n\n아래\n", 2, "옆\n".len() + quote.."옆\n".len() + behind, "", None, false), Some(2));
+        // A line that becomes a quote hides the blank line under it, and one
+        // that stops being a quote shows it again: a line less, a line more.
+        assert_eq!(count("옆\n인용\n\n아래\n", 3, "옆\n".len().."옆\n".len(), "> ", None, false), Some(2));
+        assert_eq!(count("옆\n> 인용\n\n아래\n", 2, "옆\n".len().."옆\n> ".len(), "", None, false), Some(3));
+        // Below the column that blank line was no line of it, and is none now.
+        assert_eq!(count("옆\n인용\n\n아래\n", 2, "옆\n".len().."옆\n".len(), "> ", None, false), Some(2));
+        // Text written on the row under the quote that ends the note gets the
+        // blank line that ends the quote in front of it.
+        let row = "> 인용\n".len();
+        assert_eq!(count("> 인용\n\n", 2, row..row, "\n새 글", Some(row), false), Some(2));
+    }
+
+    #[test]
+    fn only_line_breaks_and_quotes_regroup_lines() {
+        assert!(regroups("", "가나\n", 1..1, "\n") && regroups("", "가\n", 3..4, ""));
+        assert!(!regroups("> 위\n", "가나\n", 3..3, "다") && !regroups("", "> 가\n", 5..5, "나"));
+        // The mark of a quote written or taken away, with or without an indent.
+        assert!(regroups("", ">가\n", 1..1, " ") && regroups("", "  > 가\n", 2..4, "") && regroups("", "> 가\n", 1..2, ""));
+        assert!(!regroups("", "가\n", 0..0, ">") && !regroups("", "가 > 나\n", 4..6, ""));
+        // The line under a quote that is emptied is the blank line under it.
+        assert!(regroups("> 위\n", "가\n", 0..3, "") && regroups("> 위\n", "\n", 0..0, "가") && !regroups("위\n", "가\n", 0..3, ""));
     }
 
     #[test]

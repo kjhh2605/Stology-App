@@ -985,6 +985,301 @@ fn main() {
         assert_eq!(tables(&text).len(), 1, "undo redraws what it restores");
         text.undoManager().unwrap().redo();
         assert!(tables(&text).is_empty(), "redo redraws too");
-        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, columns of side text (Enter, full column, leaving, joins, pastes, lists, tables, handles, delete, placement, undo), block handle moves, block and image moves in a note that ends with a blank line, margin selection with delete/copy/undo, ⌘D block selection with delete/copy/attach/move, hidden image lines skipped");
+        // Quotes in a column of side text. A quote and the hidden blank line
+        // under it are one block, and the attachment counts blocks: that
+        // line is never a line of its own beside it, and the text below the
+        // row never moves up into the column.
+        let column = |count: &str, body: &str| format!("{}\n\n{body}", image(&format!("x=0.000;wrap=1{count}")));
+        let is_beside = |text: &NSTextView, needle: &str| {
+            let (line, picture) = (rect_at(text, &window, needle), images(text)[0]);
+            line.origin.x >= picture.origin.x + picture.size.width + 20. && line.origin.y < picture.origin.y + picture.size.height
+        };
+        let is_below = |text: &NSTextView, needle: &str| {
+            let (line, picture) = (rect_at(text, &window, needle), images(text)[0]);
+            line.origin.x < 40. && line.origin.y >= picture.origin.y + picture.size.height
+        };
+        let rewind = |text: &NSTextView, to: &str| {
+            while text.string().to_string() != to && text.undoManager().unwrap().canUndo() {
+                undo(text, base.path());
+            }
+            assert_eq!(text.string().to_string(), to, "undo takes the text and the count back together");
+        };
+        let (right, bottom) = (225., 144.);
+        // Enter at the end of a quote: the blank line that ends it and the
+        // line to write on. One block more beside the image.
+        let lone = column("", "> 인용\n아래\n");
+        show(&text, base.path(), &lone);
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"));
+        caret_after(&text, "인용");
+        enter(&text);
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n\n아래\n"), "Enter in a side quote counts the quote and the new line");
+        let (quote, line) = (rect_at(&text, &window, "인용"), caret(&text, &window));
+        assert!(line.origin.x >= right + 20. && line.origin.y > quote.origin.y && line.origin.y < quote.origin.y + 40., "the caret is beside the image, a row under the quote: {line:?} under {quote:?}");
+        assert!(is_below(&text, "아래"), "the text below the row stays below");
+        insert(&text, "새 글");
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n새 글\n아래\n"));
+        assert!(is_beside(&text, "새 글") && is_below(&text, "아래"));
+        capture(&scroll, "column-quote");
+        rewind(&text, &lone);
+        show(&text, base.path(), &lone);
+        caret_after(&text, "인용");
+        enter(&text);
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), lone, "one undo takes back Enter in a quote and the count it wrote");
+        // Enter inside the quote's text: the rest is the next line of the column.
+        show(&text, base.path(), &lone);
+        caret_after(&text, "> 인");
+        enter(&text);
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인\n\n용\n아래\n"));
+        assert!(is_beside(&text, "용\n") && is_below(&text, "아래"));
+        // Shift+Enter keeps writing the quote, on the column's next line.
+        show(&text, base.path(), &lone);
+        caret_after(&text, "인용");
+        let _: () = msg_send![&*text, insertLineBreak:std::ptr::null::<objc2::runtime::AnyObject>()];
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n> \n아래\n"));
+        assert!(is_below(&text, "아래"));
+
+        // The quote is the column's last line and has its blank line: the
+        // line break Enter writes goes behind that line, behind the column,
+        // and the line it opens is the column's next one all the same.
+        let ends = column(";beside=2", "옆 줄\n> 인용\n\n아래\n");
+        show(&text, base.path(), &ends);
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"), "the hidden line under the column's last quote is no line of its own");
+        caret_after(&text, "인용");
+        enter(&text);
+        assert_eq!(text.string().to_string(), column(";beside=3", "옆 줄\n> 인용\n\n\n아래\n"));
+        let (quote, line) = (rect_at(&text, &window, "인용"), caret(&text, &window));
+        assert!(line.origin.x >= right + 20. && line.origin.y > quote.origin.y && line.origin.y < quote.origin.y + 40., "the caret is in the column, under the quote: {line:?} under {quote:?}");
+        assert!(is_below(&text, "아래"));
+        // Enter on that empty line leaves the column, as under any side line.
+        enter(&text);
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n> 인용\n\n\n아래\n"));
+        let line = caret(&text, &window);
+        assert!(line.origin.x < 40. && line.origin.y >= bottom, "the caret is below the image: {line:?}");
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"));
+        rewind(&text, &ends);
+        // In a column that reaches the bottom of the image, that line starts
+        // below the row.
+        let filled = column(";beside=4", "가 줄\n나 줄\n다 줄\n> 인용\n아래\n");
+        show(&text, base.path(), &filled);
+        assert!(is_beside(&text, "인용"));
+        caret_after(&text, "인용");
+        enter(&text);
+        assert_eq!(text.string().to_string(), column(";beside=4", "가 줄\n나 줄\n다 줄\n> 인용\n\n\n아래\n"));
+        let line = caret(&text, &window);
+        assert!(line.origin.x < 40. && line.origin.y >= bottom, "the line after a full column is below the image: {line:?}");
+        rewind(&text, &filled);
+
+        // A line that becomes a quote hides the blank line under it. When
+        // that line was one of the column's, the column has a line less; the
+        // text below does not move up into its place. Undone, or with the
+        // mark taken away again, the blank line is back in the column.
+        let plain = column(";beside=3", "옆 줄\n인용\n\n아래\n");
+        let marked = column(";beside=2", "옆 줄\n> 인용\n\n아래\n");
+        show(&text, base.path(), &plain);
+        caret_before(&text, "인용");
+        insert(&text, ">");
+        insert(&text, " ");
+        assert_eq!(text.string().to_string(), marked, "the hidden line is no longer counted");
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"), "and the text below stays below");
+        rewind(&text, &plain);
+        show(&text, base.path(), &marked);
+        caret_before(&text, "인용");
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), plain, "the line shown again is a line of the column");
+        assert!(is_below(&text, "아래"));
+        rewind(&text, &marked);
+        // Below the column, the blank line was no line of it and is none now.
+        show(&text, base.path(), &column(";beside=2", "옆 줄\n인용\n\n아래\n"));
+        caret_before(&text, "인용");
+        insert(&text, ">");
+        insert(&text, " ");
+        assert_eq!(text.string().to_string(), marked);
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"));
+
+        // Backspace on the line under a quote takes the hidden line with the
+        // line break: one block less in the column, or the same blocks when
+        // the line joined was the first one below the row.
+        let under = column(";beside=3", "옆 줄\n> 인용\n\n다음\n아래\n");
+        show(&text, base.path(), &under);
+        assert!(is_beside(&text, "다음") && is_below(&text, "아래"));
+        caret_before(&text, "다음");
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n> 인용다음\n아래\n"));
+        assert!(is_beside(&text, "다음") && is_below(&text, "아래"));
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), under, "one undo puts the line, its hidden line and the count back");
+        let edge = column(";beside=2", "옆 줄\n> 인용\n\n아래\n끝 문단\n");
+        show(&text, base.path(), &edge);
+        caret_before(&text, "아래");
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n> 인용아래\n끝 문단\n"));
+        assert!(is_beside(&text, "아래") && is_below(&text, "끝 문단"));
+        rewind(&text, &edge);
+
+        // The block handle takes a quote with its hidden line into a column
+        // and out of it. At the end of the note the quote parts from nothing
+        // and the line goes.
+        let outside = column(";beside=2", "옆 줄\n둘째 줄\n> 인용\n\n아래\n");
+        show(&text, base.path(), &outside);
+        let (first, second, quote) = (rect_at(&text, &window, "옆 줄"), rect_at(&text, &window, "둘째 줄"), rect_at(&text, &window, "인용"));
+        assert!(quote.origin.y >= bottom);
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(right + 120., bottom - 6.), NSPoint::new(right + 120., (first.origin.y + second.origin.y) / 2. + 6.)]);
+        assert_eq!(text.string().to_string(), column(";beside=3", "옆 줄\n> 인용\n\n둘째 줄\n아래\n"), "a quote dropped between the column's lines is one more block of it");
+        assert!(is_beside(&text, "인용") && is_beside(&text, "둘째 줄") && is_below(&text, "아래"));
+        key(&text, &window, 53, "\u{1b}");
+        let quote = rect_at(&text, &window, "인용");
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., bottom + 10.), NSPoint::new(40., bottom + 90.)]);
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n둘째 줄\n아래\n> 인용\n"), "dropped below the row it leaves the column");
+        assert!(is_beside(&text, "둘째 줄") && is_below(&text, "아래") && rect_at(&text, &window, "인용").origin.y >= bottom);
+        key(&text, &window, 53, "\u{1b}");
+        rewind(&text, &outside);
+        // A side line taken from between a quote and an empty line: the
+        // empty line stays a line of the column and does not become the
+        // quote's hidden one, which would leave the column a block short.
+        let bare = column(";beside=3", "> 인용\n가 줄\n\n아래\n");
+        show(&text, base.path(), &bare);
+        assert!(is_beside(&text, "가 줄") && is_below(&text, "아래"));
+        let line = rect_at(&text, &window, "가 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(line.origin.x + 30., line.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., bottom + 10.), NSPoint::new(40., bottom + 90.)]);
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n\n아래\n가 줄\n"));
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래") && is_below(&text, "가 줄"));
+        key(&text, &window, 53, "\u{1b}");
+        rewind(&text, &bare);
+        let line = rect_at(&text, &window, "가 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(line.origin.x + 30., line.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[]);
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n\n아래\n"), "and so when the line is deleted");
+        assert!(is_below(&text, "아래"));
+        rewind(&text, &bare);
+
+        // The note ends in the column's quote. The blank line that ends the
+        // quote is shown there, as the row to write on: it is the column's
+        // next line, and what is written on it stays beside the image.
+        for open in ["> 인용", "> 인용\n"] {
+            let open = column("", open);
+            show(&text, base.path(), &open);
+            caret_after(&text, "인용");
+            enter(&text);
+            assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n"), "{open:?}");
+            let (quote, line) = (rect_at(&text, &window, "인용"), caret(&text, &window));
+            assert!(line.origin.y > quote.origin.y && line.origin.y < quote.origin.y + 40., "{open:?}: the caret is a row under the quote: {line:?} under {quote:?}");
+            insert(&text, "새 글");
+            assert_eq!(text.string().to_string(), column(";beside=2", "> 인용\n\n새 글\n"), "{open:?}");
+            let written = rect_at(&text, &window, "새 글");
+            assert!(is_beside(&text, "새 글") && (written.origin.y - line.origin.y).abs() < 8., "{open:?}: writing stays where the caret was: {written:?} after {line:?}");
+            rewind(&text, &open);
+        }
+
+        // Beside a table the quote counts the same way, in the grid comment.
+        let source = format!("{left_table}> 표 옆 인용\n아래 문단\n");
+        show(&text, base.path(), &source);
+        let grid = tables(&text)[0];
+        caret_after(&text, "표 옆 인용");
+        enter(&text);
+        insert(&text, "표 옆 둘째 줄");
+        assert_eq!(text.string().to_string(), format!("{}> 표 옆 인용\n\n표 옆 둘째 줄\n아래 문단\n", left_table.replace("{\"wrap\":true}", "{\"beside\":2,\"wrap\":true}")));
+        let second = rect_at(&text, &window, "표 옆 둘째 줄");
+        assert!(second.origin.x > grid.origin.x + grid.size.width && second.origin.y < grid.origin.y + grid.size.height, "{second:?} beside {grid:?}");
+        assert!(rect_at(&text, &window, "아래 문단").origin.x < 40. && rect_at(&text, &window, "아래 문단").origin.y >= grid.origin.y + grid.size.height - 24.);
+        rewind(&text, &source);
+
+        // ⌘D in a column: the side line it selects goes, or moves, with its
+        // place in the column, like one chosen with the mouse.
+        let stacked = column(";beside=3", "옆 줄\n둘째 줄\n셋째 줄\n아래\n");
+        let pick = |text: &NSTextView, source: &str, word: &str| {
+            show(text, base.path(), source);
+            text.setSelectedRange(NSRange::new(source[..source.find(word).unwrap()].encode_utf16().count(), 0));
+            for _ in 0..6 {
+                if editor::selected_block_count(text) > 0 { return; }
+                command_d(text, &window);
+            }
+            panic!("⌘D never selected the block of {word:?}");
+        };
+        pick(&text, &stacked, "둘째 줄");
+        assert_eq!(editor::selected_block_count(&text), 1);
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n셋째 줄\n아래\n"), "Backspace on a side line ⌘D selected");
+        assert!(is_beside(&text, "셋째 줄") && is_below(&text, "아래"));
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), stacked);
+        pick(&text, &stacked, "둘째 줄");
+        let second = rect_at(&text, &window, "둘째 줄");
+        let handle = handle_at(&text, &window, NSPoint::new(second.origin.x + 30., second.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., bottom + 10.), NSPoint::new(40., bottom + 90.)]);
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n셋째 줄\n아래\n둘째 줄\n"), "the handle moves the side line ⌘D selected out of the column");
+        assert!(is_beside(&text, "셋째 줄") && is_below(&text, "아래") && is_below(&text, "둘째 줄"));
+        key(&text, &window, 53, "\u{1b}");
+        rewind(&text, &stacked);
+        // Once more takes the lines around it, the one below the row too.
+        pick(&text, &stacked, "둘째 줄");
+        command_d(&text, &window);
+        let taken = editor::selected_block_count(&text);
+        assert!(taken > 1, "{taken}");
+        key(&text, &window, 51, "\u{7f}");
+        let left = text.string().to_string();
+        assert!(!left.contains("둘째 줄") && left.contains("![그림]"), "{left:?}");
+        let (remaining, counted) = (["옆 줄", "셋째 줄"].iter().filter(|line| left.contains(**line)).count(), beside_count(&text));
+        assert!(counted == remaining.max(1) && (!left.contains("아래") || is_below(&text, "아래")), "{taken} blocks went, {remaining} side lines stay: {left:?}");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), stacked);
+        // The side line under a quote, selected so, goes the same way; and a
+        // side quote selected by its handle goes with its hidden line, as
+        // the one block of the column it is.
+        pick(&text, &under, "다음");
+        assert_eq!(editor::selected_block_count(&text), 1);
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n> 인용\n\n아래\n"));
+        assert!(is_beside(&text, "인용") && is_below(&text, "아래"));
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), under);
+        let quote = rect_at(&text, &window, "인용");
+        let handle = handle_at(&text, &window, NSPoint::new(quote.origin.x + 30., quote.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[]);
+        key(&text, &window, 51, "\u{7f}");
+        assert_eq!(text.string().to_string(), column(";beside=2", "옆 줄\n다음\n아래\n"));
+        assert!(is_beside(&text, "다음") && is_below(&text, "아래"));
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), under);
+
+        // The note ends in a quote, with or without the row under it, and
+        // the caret is on its last row: a block or the image moved to that
+        // end stands under the quote, and nothing is dropped on the way.
+        for tail in ["> 인용\n\n", "> 인용\n\n\n", "> 인용\n", "> 인용"] {
+            let source = format!("가 문단\n{}\n\n나 문단\n{tail}", image("x=0.000;wrap=0"));
+            for needle in ["가 문단", "![그림]"] {
+                show(&text, base.path(), &source);
+                let _ = caret(&text, &window);
+                let quote = rect_at(&text, &window, "인용");
+                let from = if needle == "가 문단" { rect_at(&text, &window, needle) } else { images(&text)[0] };
+                let handle = handle_at(&text, &window, NSPoint::new(from.origin.x + 30., from.origin.y + 8.));
+                drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., quote.origin.y), NSPoint::new(40., quote.origin.y + 160.)]);
+                let moved = text.string().to_string();
+                assert!(moved.find(needle) > moved.find("인용") && moved.len() >= source.trim_end().len(), "{tail:?}: {needle} moved to the end: {moved:?}");
+                let landed = if needle == "가 문단" { rect_at(&text, &window, needle) } else { images(&text)[0] };
+                assert!(landed.origin.y > rect_at(&text, &window, "인용").origin.y, "{tail:?}: {needle} is under the quote");
+                let _ = caret(&text, &window);
+                key(&text, &window, 53, "\u{1b}");
+                rewind(&text, &source);
+            }
+        }
+        // A note that ends with a blank line, the caret on it: the same moves.
+        let source = format!("가 문단\n{}\n\n> 인용\n\n나 문단\n\n", image("x=0.000;wrap=1"));
+        show(&text, base.path(), &source);
+        let _ = caret(&text, &window);
+        let (first, last) = (rect_at(&text, &window, "가 문단"), rect_at(&text, &window, "나 문단"));
+        let handle = handle_at(&text, &window, NSPoint::new(first.origin.x + 30., first.origin.y + 8.));
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., last.origin.y), NSPoint::new(40., last.origin.y + 160.)]);
+        let moved = text.string().to_string();
+        assert!(moved.find("가 문단") > moved.find("나 문단"), "{moved:?}");
+        key(&text, &window, 53, "\u{1b}");
+        rewind(&text, &source);
+        assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on an exception");
+        assert_eq!(PANICS.load(std::sync::atomic::Ordering::Relaxed), 0, "no action was dropped on a panic");
+        println!("PASS: attachment rows (left/right/whole row, pairs, right tables, code beside an image), image drag and menu placement, table placement from the cell menu, side blocks by click and drop, columns of side text (Enter, full column, leaving, joins, pastes, lists, tables, handles, delete, placement, undo), block handle moves, block and image moves in a note that ends with a blank line, margin selection with delete/copy/undo, ⌘D block selection with delete/copy/attach/move, quotes in a column (Enter, leaving, hidden line shown and hidden, joins, handles, note end, beside a table), ⌘D on side lines, moves to the end of a note that ends in a quote, hidden image lines skipped");
     }
 }
