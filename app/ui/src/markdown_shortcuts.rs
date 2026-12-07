@@ -210,6 +210,36 @@ pub fn blocks(source: &str) -> Vec<BlockLine> {
     result
 }
 
+/// The blank line that starts at `below`, with its line break.
+fn blank_line(source: &str, below: usize) -> Option<Range<usize>> {
+    let line = source[below..].split_inclusive('\n').next()?;
+    (line.ends_with('\n') && line.trim().is_empty()).then_some(below..below + line.len())
+}
+
+/// The blank line under each quote of `blocks`, which are the lines of
+/// `source`. Markdown needs it: without it the line below is read as more
+/// of the quote, and a table there is no table. The note does not show it
+/// and counts it to the quote. One that ends the note is not among them
+/// (see `quote_tail`).
+pub fn quote_gaps(source: &str, blocks: &[BlockLine]) -> Vec<Range<usize>> {
+    blocks.iter()
+        .filter(|block| block.quote_depth > 0)
+        .filter_map(|block| blank_line(source, block.bytes.end).filter(|gap| gap.end < source.len()))
+        .collect()
+}
+
+/// Where the writer types when the note ends in a quote: the start of the
+/// empty line under it, which is the blank line that ends the note or, with
+/// none, the empty last line. That blank line is shown, unlike the others
+/// under quotes: TextKit hangs the empty last line a line's height below a
+/// line break that stands alone, however low that line is, so a caret
+/// under a hidden one would not stand where its text appears.
+pub fn quote_tail(source: &str, blocks: &[BlockLine]) -> Option<usize> {
+    let quote = blocks.last().filter(|block| block.quote_depth > 0 && source[block.bytes.clone()].ends_with('\n'))?;
+    let below = quote.bytes.end;
+    (below == source.len() || blank_line(source, below).is_some_and(|line| line.end == source.len())).then_some(below)
+}
+
 pub struct Edit {
     pub range: Range<usize>,
     pub replacement: String,

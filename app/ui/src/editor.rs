@@ -1198,6 +1198,27 @@ impl MarkdownEditor {
         self.structure(source)
     }
 
+    /// The place in the row of `row` that is in the column of `from`; both
+    /// are byte offsets of `source`. `row` itself while nothing is laid out.
+    unsafe fn in_column(&self, source: &str, from: usize, row: usize) -> usize {
+        let rect = |at: usize| -> NSRect {
+            msg_send![self, firstRectForCharacterRange: NSRange::new(utf16_offset(source, at), 0), actualRange: std::ptr::null_mut::<NSRange>()]
+        };
+        let Some(window) = self.window() else { return row };
+        let (column, line) = (rect(from), rect(row));
+        if line.size.height <= 0.0 {
+            return row;
+        }
+        let point = window.convertPointFromScreen(NSPoint::new(column.origin.x, line.origin.y + line.size.height / 2.0));
+        let index: usize = msg_send![self, characterIndexForInsertionAtPoint: self.convertPoint_fromView(point, None)];
+        let at = byte_for_utf16(source, index.min(self.string().length()));
+        // The point is in that row; a row cut short by what is drawn
+        // beside it may answer with another.
+        let start = source[..row].rfind('\n').map_or(0, |n| n + 1);
+        let end = source[row..].find('\n').map_or(source.len(), |n| row + n);
+        if (start..=end).contains(&at) { at } else { row }
+    }
+
     /// The gate every change of selection passes: a caret or a selection end
     /// never comes to rest inside hidden syntax, whatever asked for the move.
     unsafe fn on_select(&self, ranges: &objc2_foundation::NSArray<objc2_foundation::NSValue>, affinity: NSSelectionAffinity, selecting: bool) {
@@ -1234,6 +1255,18 @@ impl MarkdownEditor {
         let old = bytes(&old);
         let motion = self.ivars().motion.get().unwrap_or(hidden_atoms::Motion::Jump);
         let step = composed_step(&source);
+        // ↑ and ↓ go by the lines TextKit lays out, and the blank line under
+        // a quote is one of them. The caret goes on to the row beyond it,
+        // in the column it had.
+        if let (hidden_atoms::Motion::Line, [caret]) = (motion, asked.as_slice()) {
+            if let Some(gap) = structure.gap_at(bytes(caret).start).filter(|_| caret.length == 0) {
+                let down = bytes(caret).start >= old.end;
+                let (from, row) = if down { (old.end, gap.end) } else { (old.start, gap.start) };
+                let to = self.in_column(&source, from, row);
+                let to = structure.select(&source, old.clone(), to..to, motion, &step);
+                return pass(&NSArray::from_retained_slice(&[NSValue::valueWithRange(utf16_range(&source, to))]));
+            }
+        }
         let settled: Vec<Range<usize>> = asked.iter()
             .map(|range| structure.select(&source, old.clone(), bytes(range), motion, &step))
             .collect();
@@ -1341,16 +1374,33 @@ impl MarkdownEditor {
     unsafe fn settle_caret(&self) {
         let marked: bool = msg_send![self, hasMarkedText];
         let selection: NSRange = msg_send![self, selectedRange];
-        if marked || OwnEdit::active() || !self.isEditable() || selection.length != 0 || self.selectedRanges().count() != 1 {
+        if marked || OwnEdit::active() || !self.isEditable() || self.selectedRanges().count() != 1 {
             return;
         }
         let source = self.string().to_string();
         let Some(structure) = self.structure(&source) else { return };
         let at = byte_for_utf16(&source, selection.location);
+        if selection.length != 0 {
+            // Undo selects what it brings back. The line breaks under a
+            // quote show no selection, and what is typed next would take
+            // their place unseen: the caret stands below them instead.
+            let end = byte_for_utf16(&source, selection.location + selection.length);
+            if let Some(gap) = structure.gap_holding(&(at..end)) {
+                self.setSelectedRange(NSRange::new(source[..gap.end].encode_utf16().count(), 0));
+            }
+            return;
+        }
         if structure.rests(at) {
             return;
         }
-        let to = structure.rest(&source, source.len().min(at + 1), at, hidden_atoms::Motion::Jump, &composed_step(&source));
+        let step = composed_step(&source);
+        let mut to = structure.rest(&source, source.len().min(at + 1), at, hidden_atoms::Motion::Jump, &step);
+        // Above a table typed right under a quote there is only the blank
+        // line the note hides, and the nearest place back is in the quote:
+        // what is typed next would be quoted. The caret goes below instead.
+        if structure.gap_holding(&(to..to)).is_some_and(|gap| gap.start == to && gap.end <= at) {
+            to = structure.rest(&source, at, source.len().min(at + 1), hidden_atoms::Motion::Jump, &step);
+        }
         self.setSelectedRange(NSRange::new(source[..to].encode_utf16().count(), 0));
     }
 
@@ -2784,6 +2834,15 @@ fn note_atoms(
             atoms.push(Atom { bytes: link.clone(), kind: Kind::Object });
         }
     }
+    for gap in markdown_shortcuts::quote_gaps(source, blocks) {
+        let quote = source[..gap.start].strip_suffix('\n').unwrap_or(&source[..gap.start]);
+        let quote = quote.strip_suffix('\r').unwrap_or(quote);
+        atoms.push(Atom { bytes: quote.len()..gap.end, kind: Kind::Gap });
+    }
+    if let Some(row) = markdown_shortcuts::quote_tail(source, blocks) {
+        let quote = source[..row].strip_suffix('\n').map_or(row, |quote| quote.strip_suffix('\r').unwrap_or(quote).len());
+        atoms.push(Atom { bytes: quote..source.len(), kind: Kind::Tail { row } });
+    }
     hidden_atoms::Structure::new(atoms)
 }
 
@@ -2805,6 +2864,28 @@ unsafe fn layout_fragment_rect(text: &NSTextView, index: usize) -> Option<NSRect
         NSPoint::new(origin.x + frame.origin.x, origin.y + frame.origin.y),
         NSSize::new(frame.size.width, frame.size.height),
     ))
+}
+
+/// How tall the paragraph of a layout fragment is: `frame` is the height of
+/// the fragment, `rows` how many rows it has, and `last` how many characters
+/// its last row holds and where that row starts.
+///
+/// TextKit lays the empty line that ends the note out in the fragment of the
+/// line break above it, as its last row: the room above a typed line, 6pt,
+/// below where that fragment would end. That row is a line of its own, not
+/// one of the paragraph's, and what is drawn beside the paragraph ends
+/// above it.
+fn height_above_end_row(frame: f64, rows: usize, last: Option<(usize, f64)>) -> f64 {
+    match last {
+        Some((0, top)) if rows > 1 => top - 6.0,
+        _ => frame,
+    }
+}
+
+unsafe fn paragraph_height(fragment: &NSTextLayoutFragment) -> f64 {
+    let rows = fragment.textLineFragments();
+    let last = rows.lastObject().map(|row| (row.characterRange().length, row.typographicBounds().origin.y));
+    height_above_end_row(fragment.layoutFragmentFrame().size.height, rows.count(), last)
 }
 
 /// Text that shares a row with an attachment: its extra indent and, in the
@@ -2848,7 +2929,11 @@ fn note_structure(source: &str) -> Vec<note_blocks::Block> {
         if outside { end = range.end; }
         outside
     });
-    note_blocks::blocks(source, &structures)
+    let mut blocks = note_blocks::blocks(source, &structures);
+    if source.contains("> ") {
+        note_blocks::join_gaps(&mut blocks, &markdown_shortcuts::quote_gaps(source, &markdown_shortcuts::blocks(source)));
+    }
+    blocks
 }
 
 #[derive(Clone, Copy)]
@@ -4040,6 +4125,10 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
         }
         style_anchor(&storage, table.anchor(&source), table.spacing);
     }
+    // Nor is the blank line that ends a quote.
+    for gap in markdown_shortcuts::quote_gaps(&source, &blocks) {
+        conceal(&storage, utf16_range(&source, gap), true);
+    }
     // The end of the note is laid out alike wherever the caret is (see
     // `keep_end_row`), and the blank line that ends it gives way to a caret
     // on the empty line below it.
@@ -4157,14 +4246,20 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
                     size,
                 ));
             }
-            for depth in 0..block.quote_depth {
-                native.ivars().quote_bars.borrow_mut().push(NSRect::new(
-                    NSPoint::new(
-                        EDITOR_INSET + LINE_PADDING + shift(block.bytes.start) + depth as f64 * 20.0,
-                        frame.origin.y + 2.0,
-                    ),
-                    NSSize::new(3.0, (frame.size.height - 4.0).max(20.0)),
-                ));
+            if block.quote_depth > 0 {
+                // The bar stands beside the quote, not beside the empty line
+                // that ends the note below it.
+                let height = layout_fragment(text, utf16_offset(&source, block.prefix.start))
+                    .map_or(frame.size.height, |fragment| paragraph_height(&fragment));
+                for depth in 0..block.quote_depth {
+                    native.ivars().quote_bars.borrow_mut().push(NSRect::new(
+                        NSPoint::new(
+                            EDITOR_INSET + LINE_PADDING + shift(block.bytes.start) + depth as f64 * 20.0,
+                            frame.origin.y + 2.0,
+                        ),
+                        NSSize::new(3.0, (height - 4.0).max(20.0)),
+                    ));
+                }
             }
         }
     }
@@ -5535,6 +5630,179 @@ mod tests {
         assert_eq!(markdown_shortcuts::blocks("> >")[0].prefix, 0..2);
         assert_eq!(markdown_shortcuts::blocks("> > nested")[0].prefix, 0..4);
         assert!(markdown_shortcuts::blocks("```\n> code\n```").is_empty());
+    }
+    /// The bar of a quote that ends the note stops above the empty line
+    /// below it, where a quote among other lines ends. The first three are
+    /// what TextKit lays out for `> 인용` followed by a line, by a line break
+    /// at the end of the note, and by nothing.
+    #[test]
+    fn quote_bar_stops_above_the_empty_line_that_ends_the_note() {
+        let among_lines = height_above_end_row(28.0, 1, Some((5, 0.0)));
+        assert_eq!(among_lines, 28.0);
+        assert_eq!(height_above_end_row(52.0, 2, Some((0, 34.0))), among_lines);
+        assert_eq!(height_above_end_row(18.0, 1, Some((4, 0.0))), 18.0);
+        // An empty note is one empty row, and that row is its paragraph.
+        assert_eq!(height_above_end_row(18.0, 1, Some((0, 0.0))), 18.0);
+        // A quote of two rows keeps both: 52pt of quote, then the empty line.
+        assert_eq!(height_above_end_row(76.0, 3, Some((0, 58.0))), 52.0);
+    }
+    /// A list, a heading, a code fence and a rule right under a quote line,
+    /// with no blank line between, begin a block of their own: the quote
+    /// ends above them, for the parser and for the note alike.
+    #[test]
+    fn blocks_right_under_a_quote_begin_on_their_own() {
+        for (source, treatment) in [
+            ("> q\n- item", Treatment::List),
+            ("> q\n1. item", Treatment::List),
+            ("> q\n- [ ] 할 일", Treatment::List),
+            ("> q\n# 제목", Treatment::Heading(1)),
+            ("> q\n```\ncode\n```", Treatment::CodeBlock),
+            ("> q\n---", Treatment::Rule),
+        ] {
+            let found = spans(source);
+            assert!(found.iter().any(|span| span.treatment == Treatment::Quote && span.bytes == (0..4)), "the quote runs on in {source:?}");
+            assert!(found.iter().any(|span| span.treatment == treatment && span.bytes == (4..source.len())), "no {treatment:?} in {source:?}");
+            let quoted: Vec<_> = markdown_shortcuts::blocks(source).into_iter().filter(|block| block.quote_depth > 0).map(|block| block.bytes).collect();
+            assert_eq!(quoted, [0..4], "{source:?}");
+        }
+        let items = markdown_shortcuts::blocks("> q\n- item");
+        assert!(items[1].is_list && items[1].bytes == (4..10));
+        assert_eq!(markdown_shortcuts::blocks("> q\n1. item")[1].ordinal, Some(1));
+        assert_eq!(hidden_syntax("> q\n- [ ] 할 일"), [4..10]);
+        assert_eq!(hidden_syntax("> q\n# 제목"), [4..6]);
+        let code = code_blocks("> q\n```\ncode\n```").remove(0);
+        assert_eq!((code.open, code.close), (4..8, 13..16));
+    }
+    /// Text right under a quote line is more of the quote to the parser, as
+    /// CommonMark has it. The note goes by the line: only a line with `> `
+    /// has the bar, the indent and the colour of a quote, and the marks in
+    /// the line under it are found as in any line of text.
+    #[test]
+    fn text_right_under_a_quote_is_a_line_of_text_in_the_note() {
+        for source in ["> q\n다음", "> q\n다음\n", "> q\n**굵게** 다음", "> q\n![그림](a.png)"] {
+            assert!(
+                spans(source).iter().any(|span| span.treatment == Treatment::Quote && span.bytes == (0..source.len())),
+                "the parser ends the quote in {source:?}"
+            );
+            let lines: Vec<_> = markdown_shortcuts::blocks(source).into_iter().map(|block| (block.bytes, block.quote_depth)).collect();
+            assert_eq!(lines, [(0..4, 1)], "{source:?}");
+        }
+        assert_eq!(hidden_syntax("> q\n**굵게** 다음"), [4..6, 12..14]);
+        let picture = spans("> q\n![그림](a.png)").into_iter().find(|span| span.treatment == Treatment::Image).unwrap();
+        assert!(standalone("> q\n![그림](a.png)", &picture.bytes));
+        // With a blank line between, the quote ends for the parser too.
+        assert!(spans("> q\n\n다음").iter().any(|span| span.treatment == Treatment::Quote && span.bytes == (0..4)));
+    }
+    /// A table needs a blank line above it under a quote or a list item:
+    /// right under one, the parser reads its rows as more of that text and
+    /// the note draws no table. Under a line of plain text it needs none.
+    #[test]
+    fn a_table_right_under_a_quote_or_an_item_is_text() {
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |";
+        for above in ["> q", "- q", "1. q"] {
+            let apart = format!("{above}\n\n{table}");
+            assert_eq!(table_previews(&apart)[0].rows, [["a", "b"], ["1", "2"]], "{apart:?}");
+            let under = format!("{above}\n{table}");
+            assert!(table_previews(&under).is_empty(), "{under:?}");
+            assert!(spans(&under).iter().all(|span| span.treatment != Treatment::Table), "{under:?}");
+        }
+        assert_eq!(table_previews(&format!("q\n{table}"))[0].rows.len(), 2);
+    }
+    /// The blank line under a quote is hidden where a line follows it, and
+    /// is one unit with the quote's line break for the caret and for blocks.
+    #[test]
+    fn the_blank_line_under_a_quote_is_hidden_and_goes_with_the_quote() {
+        use hidden_atoms::{Atom, Kind, Motion};
+        for (source, gaps) in [
+            ("> q\n\n다음", vec![4..5]),
+            ("> q\n\n\n", vec![4..5]),
+            ("> q\n  \n다음", vec![4..7]),
+            ("> q\r\n\r\n다음", vec![5..7]),
+            ("> a\n> b\n\n다음", vec![8..9]),
+            ("> a\n\n> b\n\n끝", vec![4..5, 9..10]),
+            ("> - 항목\n\n다음", vec![11..12]),
+            // One that ends the note is the row to write on.
+            ("> q\n\n", vec![]),
+            ("> q\n", vec![]),
+            // Text put right under a quote is left as it was written.
+            ("> q\n다음\n\n끝", vec![]),
+            ("```\n> code\n```\n\n다음", vec![]),
+        ] {
+            assert_eq!(markdown_shortcuts::quote_gaps(source, &markdown_shortcuts::blocks(source)), gaps, "{source:?}");
+        }
+        let gap = |source: &str| atoms_of(source).atoms().iter().find(|atom| atom.kind == Kind::Gap).cloned();
+        assert_eq!(gap("> q\n\n다음"), Some(Atom { bytes: 3..5, kind: Kind::Gap }));
+        assert_eq!(gap("> q\r\n\r\n다음"), Some(Atom { bytes: 3..7, kind: Kind::Gap }));
+        assert_eq!(gap("> **q**\n\n다음").map(|atom| atom.bytes), Some(7..9));
+        assert_eq!(gap("> q\n\n"), None);
+        // Where the quote ends the note the empty line under it is the row
+        // to write on. The caret does not go below it, and what is written
+        // there, or below it, gets the blank line that ends the quote.
+        let tail = |source: &str| atoms_of(source).atoms().iter().find(|atom| matches!(atom.kind, Kind::Tail { .. })).cloned();
+        assert_eq!(tail("> q\n\n"), Some(Atom { bytes: 3..5, kind: Kind::Tail { row: 4 } }));
+        assert_eq!(tail("> q\n"), Some(Atom { bytes: 3..4, kind: Kind::Tail { row: 4 } }));
+        assert_eq!(tail("> q\r\n\r\n"), Some(Atom { bytes: 3..7, kind: Kind::Tail { row: 5 } }));
+        for source in ["> q", "> q\n\n\n", "> q\n\n다음", "> q\n다음\n", "- q\n\n"] {
+            assert_eq!(tail(source), None, "{source:?}");
+        }
+        let (source, s) = ("> q\n\n", atoms_of("> q\n\n"));
+        assert!(s.rests(3) && s.rests(4) && !s.rests(5));
+        assert_eq!(s.rest(source, 4, 5, Motion::Line, &by_char(source)), 4);
+        assert_eq!(s.rest(source, 5, 5, Motion::Point, &by_char(source)), 4);
+        assert!(atoms_of("> q\n").rests(4));
+        assert_eq!(gated("> q\n\n", 4..4, "글", None), "> q\n\n글\n");
+        assert_eq!(gated("> q\n\n", 5..5, "글", None), "> q\n\n\n글");
+        assert_eq!(gated("> q\n", 4..4, "글", None), "> q\n\n글");
+        assert_eq!(gated("> q\r\n", 5..5, "글", None), "> q\r\n\r\n글");
+        // Enter there is one line break more, and the caret ends the note.
+        assert_eq!(gated("> q\n\n", 4..4, "\n", None), "> q\n\n\n");
+        assert_eq!(gated("> q\n", 4..4, "\n", None), "> q\n\n\n");
+        assert_eq!(gated("> q\n\n", 3..4, "", Some(4)), "> q\n");
+        assert_eq!(gated("> q\n\n", 0..5, "", None), "");
+
+        // → from the end of the quote is at the start of the line below, and
+        // Backspace there joins that line to the quote.
+        let source = "> **굵게**\n\n- 항목";
+        let (s, step) = (atoms_of(source), by_char(source));
+        let (inside, outside, item) = (source.find("**\n").unwrap(), source.find('\n').unwrap(), source.find("항목").unwrap());
+        assert_eq!(s.rest(source, inside, inside + 1, Motion::Char, &step), outside);
+        assert_eq!(s.rest(source, outside, outside + 1, Motion::Char, &step), item);
+        assert_eq!(s.rest(source, item, item - 1, Motion::Char, &step), outside);
+        assert_eq!(gated("> q\n\n다음", 4..5, "", Some(5)), "> q다음");
+        assert_eq!(gated("> q\r\n\r\n다음", 5..7, "", Some(7)), "> q다음");
+        // fn+Delete at the end of the quote takes the prefix of the line below too.
+        assert_eq!(gated("> q\n\n- 항목", 3..4, "", Some(3)), "> q항목");
+        // Above a table both line breaks stay: the table would stop being one.
+        let table = "> q\n\n| a |\n|---|\n| 1 |\n";
+        assert_eq!(gated(table, 3..4, "", Some(3)), table);
+
+        // The quote and its blank line are one block.
+        let texts = |source: &'static str| note_structure(source).into_iter().map(|block| &source[block.bytes]).collect::<Vec<_>>();
+        assert_eq!(texts("앞\n> a\n> b\n\n다음\n"), ["앞\n", "> a\n", "> b\n\n", "다음\n"]);
+        assert_eq!(texts("> q\n\n"), ["> q\n", "\n"]);
+        let source = "> q\n\n다음\n";
+        assert_eq!(note_blocks::reordered(source, &note_structure(source), &[1], Some(0)).unwrap().0, "다음\n> q\n");
+        let source = "> q\n\n다음\n끝\n";
+        assert_eq!(note_blocks::reordered(source, &note_structure(source), &[0], Some(2)).unwrap().0, "다음\n> q\n\n끝\n");
+    }
+    /// What is written after Enter in a quote is not read as more of the
+    /// quote: a table typed there is a table.
+    #[test]
+    fn a_table_typed_after_enter_in_a_quote_is_a_table() {
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |";
+        for (source, at) in [("> q", 3), ("> q\n", 3), ("> q\n\n", 3), ("> q\n> ", 6), ("> q\n다음", 3), ("> q\n\n다음", 3)] {
+            let edit = markdown_input::command(source, at, markdown_input::Command::Enter).unwrap();
+            let mut entered = source.to_owned();
+            entered.replace_range(edit.range, &edit.replacement);
+            let text = gated(&entered, edit.caret..edit.caret, table, None);
+            // A table takes the line right under it for a row, wherever it is.
+            assert_eq!(table_previews(&text)[0].rows[..2], [["a", "b"], ["1", "2"]], "{text:?}");
+            assert!(spans(&text).iter().any(|span| span.treatment == Treatment::Quote && span.bytes == (0..4)), "{text:?}");
+            // So is a paragraph: the quote ends above it for the parser too.
+            let text = gated(&entered, edit.caret..edit.caret, "글", None);
+            assert!(text.contains("\n\n글"), "{text:?}");
+            assert!(spans(&text).iter().any(|span| span.treatment == Treatment::Quote && span.bytes == (0..4)), "{text:?}");
+        }
     }
     #[test]
     fn korean_surrogates_use_utf16_native_ranges() {

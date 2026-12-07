@@ -752,6 +752,36 @@ pub fn command(source: &str, caret: usize, command: Command) -> Option<Edit> {
     })
 }
 
+/// Enter in the text of a quote line, which ends at `written`: the quote
+/// ends, and what follows the caret is a paragraph on the next row.
+///
+/// In the source a blank line parts the two, as Markdown has it: without
+/// one the paragraph would be read as more of the quote. The note does not
+/// show that line (see `markdown_shortcuts::quote_gaps`), so the caret goes
+/// one row down, to the line after it. Where the quote ends the note the
+/// blank line itself is that row (see `markdown_shortcuts::quote_tail`).
+fn quote_end(source: &str, caret: usize, written: usize, ending: &str) -> Edit {
+    let insert = |text: String, before: usize| Edit { range: caret..caret, caret: caret + before, replacement: text };
+    if caret < written {
+        return insert(format!("{ending}{ending}"), 2 * ending.len());
+    }
+    let rest = &source[written..];
+    if rest.is_empty() {
+        return insert(format!("{ending}{ending}"), ending.len());
+    }
+    let below = written + if rest.starts_with("\r\n") { 2 } else { 1 };
+    let blank = source[below..].split_inclusive('\n').next().filter(|line| line.ends_with('\n') && line.trim().is_empty());
+    // A blank line that is there already ends the quote: the new row goes
+    // below it. So it does below the quote's own line break at the end of
+    // the note.
+    let at = match blank {
+        Some(line) => below + line.len(),
+        None if below == source.len() => below,
+        None => return insert(format!("{ending}{ending}"), 2 * ending.len()),
+    };
+    Edit { range: at..at, replacement: ending.into(), caret: at }
+}
+
 fn key_edit(source: &str, caret: usize, command: Command) -> Option<Edit> {
     if caret > source.len() || !source.is_char_boundary(caret) {
         return None;
@@ -935,14 +965,28 @@ fn key_edit(source: &str, caret: usize, command: Command) -> Option<Edit> {
             replacement: String::new(),
             caret: start,
         }),
-        Command::Enter if line[prefix.end..].trim().is_empty() => Some(Edit {
-            range: start..start + line.len(),
-            replacement: String::new(),
-            caret: start,
-        }),
-        // BlockNote's quote uses the default split-to-paragraph behavior.
-        // Markdown needs a blank separator to avoid lazy quote continuation.
-        Command::Enter if prefix.quote => Some(insert(caret, &format!("{ending}{ending}"))),
+        Command::Enter if line[prefix.end..].trim().is_empty() => {
+            // The line stops being a quote line in place. Under another
+            // quote line it becomes the blank line that ends that quote,
+            // and the caret goes to the line after it, if there is one.
+            let above = source[..start].strip_suffix('\n').map(|head| head.strip_suffix('\r').unwrap_or(head));
+            let under_quote = prefix.quote
+                && above.is_some_and(|head| list_or_quote_prefix(head.rsplit('\n').next().unwrap_or("")).is_some_and(|above| above.quote));
+            let written = start + line.len();
+            let rest = &source[written..];
+            let own_break = if rest.starts_with("\r\n") { 2 } else { rest.len().min(1) };
+            // The blank line this line had under it is that line after it.
+            let blank_below = own_break > 0
+                && rest[own_break..].split_inclusive('\n').next().is_some_and(|next| next.ends_with('\n') && next.trim().is_empty());
+            let (ended, below) = match under_quote {
+                true if blank_below => ("", own_break),
+                true if rest.is_empty() => (ending, 0),
+                true => (ending, ending.len()),
+                false => ("", 0),
+            };
+            Some(Edit { range: start..written, replacement: ended.into(), caret: start + below })
+        }
+        Command::Enter if prefix.quote => Some(quote_end(source, caret, start + line.len(), ending)),
         Command::ShiftEnter if prefix.quote => {
             Some(insert(caret, &format!("{ending}{}", prefix.next)))
         }
@@ -1191,12 +1235,53 @@ mod tests {
             ("1. 가\n9. 내용", "1. 가\n2. 내용\n3. "),
             ("1) 내용", "1) 내용\n2) "),
             ("- [x] 완료", "- [x] 완료\n- [ ] "),
-            ("> 인용", "> 인용\n\n"),
         ] {
             let (text, caret) = apply(source, source.len(), Command::Enter);
             assert_eq!(text, expected);
             assert_eq!(caret, text.len());
         }
+    }
+    /// One Enter in a quote goes one row down, to a line that is no quote
+    /// line. The source keeps the blank line that ends the quote. The note
+    /// hides it and the caret is on the line after it; where the quote ends
+    /// the note, that blank line is the row the caret is on. On a quote
+    /// line with nothing written the quote ends in place.
+    #[test]
+    fn quote_enter_moves_one_line_down() {
+        use super::super::markdown_shortcuts::{blocks, quote_gaps, quote_tail};
+        for (source, at, expected, rest) in [
+            ("> 인용", "> 인용".len(), "> 인용\n\n", "\n"),
+            ("> 인용\n", "> 인용".len(), "> 인용\n\n", "\n"),
+            ("> 인용\n다음", "> 인용".len(), "> 인용\n\n\n다음", "\n다음"),
+            // A blank line that is there already is the one that ends the quote.
+            ("> 인용\n\n다음", "> 인용".len(), "> 인용\n\n\n다음", "\n다음"),
+            ("> 인용\n\n", "> 인용".len(), "> 인용\n\n\n", "\n"),
+            ("> 인용\n> 둘째", "> 인용".len(), "> 인용\n\n\n> 둘째", "\n> 둘째"),
+            ("> 앞뒤", "> 앞".len(), "> 앞\n\n뒤", "뒤"),
+            ("> 앞뒤\n다음", "> 앞".len(), "> 앞\n\n뒤\n다음", "뒤\n다음"),
+            ("> > 겹친 인용", "> > 겹친 인용".len(), "> > 겹친 인용\n\n", "\n"),
+            ("앞\r\n> 인용", "앞\r\n> 인용".len(), "앞\r\n> 인용\r\n\r\n", "\r\n"),
+            ("> 인용\n> ", "> 인용\n> ".len(), "> 인용\n\n", "\n"),
+            ("> 인용\n> \n", "> 인용\n> ".len(), "> 인용\n\n\n", "\n"),
+            ("> 인용\n> \n다음", "> 인용\n> ".len(), "> 인용\n\n\n다음", "\n다음"),
+            ("> 인용\n> \n\n다음", "> 인용\n> ".len(), "> 인용\n\n\n다음", "\n다음"),
+            ("> 인용\n> \n\n", "> 인용\n> ".len(), "> 인용\n\n\n", "\n"),
+        ] {
+            let (text, caret) = apply(source, at, Command::Enter);
+            assert_eq!(text, expected, "{source:?}");
+            assert_eq!(&text[caret..], rest, "{source:?}");
+            let line = text[..caret].rfind('\n').map_or(0, |n| n + 1);
+            let lines = blocks(&text);
+            assert!(lines.iter().all(|block| block.bytes.start != line), "the caret is on a quote line in {text:?}");
+            assert!(
+                quote_gaps(&text, &lines).iter().any(|gap| gap.end == line) || quote_tail(&text, &lines) == Some(line),
+                "no blank line ends the quote above the caret in {text:?}"
+            );
+        }
+        // Shift+Enter is the key that keeps writing the quote.
+        assert_eq!(apply("> 인용", "> 인용".len(), Command::ShiftEnter).0, "> 인용\n> ");
+        // A quote line with nothing written that is under no quote line.
+        assert_eq!(apply("앞\n> ", "앞\n> ".len(), Command::Enter), ("앞\n".to_owned(), "앞\n".len()));
     }
     #[test]
     fn empty_list_enter_and_prefix_backspace_become_paragraph() {
