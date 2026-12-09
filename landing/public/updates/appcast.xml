@@ -3,6 +3,15 @@
     <channel>
         <title>Stology Local</title>
         <item>
+            <title>0.2.1</title>
+            <pubDate>Wed, 09 Dec 2026 16:39:42 +0900</pubDate>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.2.1/Stology-Local-0.2.1-arm64.dmg" length="13529079" type="application/octet-stream" sparkle:edSignature="Nzvq2QncE1F8wI7nYDqLu81NH1qzScw+ypKdnJS7P6QoM3LAeLLVXi4DE+Ab4hTol53OyMG5tB3Lnz14quHjDg=="/>
+        </item>
+        <item>
             <title>0.2.0</title>
             <pubDate>Sun, 06 Dec 2026 02:24:15 +0900</pubDate>
             <sparkle:version>8</sparkle:version>
@@ -19,15 +28,6 @@
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.1.6/Stology-Local-0.1.6-arm64.dmg" length="12589787" type="application/octet-stream" sparkle:edSignature="meK1l3ekyko2YMqqd0OtGqJc6pmEGK86EtkZga7lIabv/Pn5RhW+pkjnynkT8M8UBbm3rMMmHv6t265JboadCQ=="/>
-        </item>
-        <item>
-            <title>0.1.5</title>
-            <pubDate>Fri, 27 Nov 2026 22:09:05 +0900</pubDate>
-            <sparkle:version>6</sparkle:version>
-            <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v0.1.5/Stology-Local-0.1.5-arm64.dmg" length="13034986" type="application/octet-stream" sparkle:edSignature="AUypJAh2ZBDfZE+M1mDSKCFTXXRQ4yXmdtueEjjeFSY3scVza6SFdjuu4qt0sKuWayC6cvq8dCZb+1jTOmZGCw=="/>
         </item>
     </channel>
 </rss>
