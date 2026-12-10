@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod ai_settings;
+mod browser;
+mod browser_layout;
 mod chat_panel;
 mod learning_note;
 mod interview;
@@ -5758,6 +5760,7 @@ impl State {
         if let Some(context) = self.chat.take_reveal() { self.reveal_note(&context); }
         ai_settings::tick();
         organize_panel::tick();
+        browser::tick();
         if self.chat.take_notes_changed() {
             // 그대로 저장한 노트가 자료 목록에 바로 보이도록 목록도 다시 그린다.
             self.suggestions_for = None;
@@ -6108,14 +6111,18 @@ impl State {
                 }
             }
         }
-        let layout = sidebar_layout::Layout::with_widths(size.width, self.sidebar_openness, self.left_width, self.right_width);
-        let mut width = layout.center_width;
+        let mut right_cover = 0.;
         if let Some(panel) = self.shortcuts.as_ref().filter(|panel| !panel.isHidden()) {
             let panel_width = sidebar_layout::DEFAULT_RIGHT_WIDTH;
-            let x = size.width - 14. - panel_width;
-            panel.setFrame(rect(x, 14., panel_width, size.height - 28.));
-            width = width.min(x - sidebar_layout::RESIZE_WIDTH - layout.center_x);
+            panel.setFrame(rect(size.width - 14. - panel_width, 14., panel_width, size.height - 28.));
+            right_cover = panel_width + sidebar_layout::RESIZE_WIDTH;
         }
+        // With the browser open the document area is shared: the sidebars give
+        // way first, then the note and the browser narrow together.
+        let plan = browser_layout::plan(size.width, self.sidebar_openness, self.left_width,
+            self.right_width, right_cover, browser::placement());
+        let layout = plan.sidebars;
+        let width = plan.note_width;
         let height = size.height - 28.;
         sidebar_resize::prepare_content_width(&self.left);
         self.left_shell.setFrame(rect(layout.left_x - self.left_drag_offset, 14., layout.left_width, height));
@@ -6130,7 +6137,10 @@ impl State {
             14., sidebar_layout::RESIZE_WIDTH, height));
         self.left_resizer.setHidden(!self.sidebar_open[0] || self.sidebar_motion.is_some());
         self._window.invalidateCursorRectsForView(&self.left_resizer);
-        self.center.setFrame(rect(layout.center_x, 14., width, height));
+        self.center.setFrame(rect(plan.note_x, 14., width, height));
+        if let Some((split, insets)) = &plan.browser {
+            browser::set_frames(split, *insets, 14., height);
+        }
         self.workspace_welcome.setFrame(rect(24., (height - 180.) / 2., (width - 48.).max(0.), 180.));
         let welcome_width = self.workspace_welcome.bounds().size.width;
         for (index, child) in self.workspace_welcome.subviews().iter().enumerate() {
@@ -6186,9 +6196,7 @@ impl State {
         self.map_button.setFrame(rect(width - 192., 13., 170., 30.));
         let f = rect(24., 58., width - 48., height - 156.);
         // Keep the scrollbar and text selection clear of collapsed edge targets.
-        let edge_inset = sidebar_layout::HANDLE_WIDTH - 14.;
-        let left_inset = edge_inset * (1. - self.sidebar_openness[0]);
-        let right_inset = edge_inset * (1. - self.sidebar_openness[1]);
+        let [left_inset, right_inset] = plan.note_insets;
         self.editor_scroll
             .setFrame(rect(left_inset, f.origin.y, width - left_inset - right_inset, f.size.height));
         let viewport_height = self.editor_scroll.contentSize().height;
@@ -6513,6 +6521,28 @@ fn create_diagram_from_menu() {
     });
 }
 
+/// The browser pane was opened, closed, moved to the other side or resized.
+fn browser_layout_changed(settled: bool) {
+    STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else { return; };
+        let Some(s) = state.as_mut() else { return; };
+        unsafe {
+            s.layout_frames(s.root.bounds().size);
+            if !settled { return; }
+            // Tables and images measure the note's width; settle them once.
+            if s.preview.is_none() && s.map.is_none() {
+                editor::style_with_base(&s.text, s.document.as_ref().and_then(document_base));
+            }
+            // Closing the pane while typing in it hands the keyboard back to the note.
+            let unfocused = s._window.firstResponder()
+                .is_some_and(|responder| Retained::as_ptr(&responder).cast::<AnyObject>() == Retained::as_ptr(&s._window).cast());
+            if browser::placement().is_none() && unfocused && !s.text.isHiddenOrHasHiddenAncestor() {
+                s._window.makeFirstResponder(Some(&s.text));
+            }
+        }
+    });
+}
+
 fn main() {
     unsafe {
         font::register_bundled_fonts();
@@ -6554,6 +6584,7 @@ fn main() {
         root.addSubview(&left_shell);
         root.addSubview(&center);
         root.addSubview(&right_shell);
+        browser::install(&root, "StologyBrowser", false);
         let title_field: Retained<NoteTitleField> = msg_send![NoteTitleField::alloc(mtm()), initWithFrame: rect(28., 759., 590., 38.)];
         let header: Retained<NSTextField> = Retained::cast_unchecked(title_field);
         header.setBezeled(false);
@@ -6750,6 +6781,7 @@ fn main() {
                 new_note.setAccessibilityLabel(Some(&NSString::from_str("새 노트")));
                 new_note.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMinXMargin);
                 titlebar.addSubview(&new_note);
+                browser::add_titlebar_buttons(&titlebar, &new_note);
                 let shortcuts = s.button("", rect(titlebar.bounds().size.width - 74., f.origin.y - 3., 28., 22.), Action::ToggleShortcuts);
                 shortcut_icon(&shortcuts, "keyboard", "단축키 열기 또는 닫기");
                 shortcuts.setAutoresizingMask(new_note.autoresizingMask());
@@ -6860,6 +6892,7 @@ fn main() {
             if let Ok(mut state)=state.try_borrow_mut(){if let Some(s)=state.as_mut(){s.start_diagram(Some(link), false);}}
         }));
         editor::set_image_importer(import_image);
+        browser::set_layout_hook(browser_layout_changed);
         STATE.with(|state| *state.borrow_mut() = Some(s));
         STATE.with(|state| if let Some(s) = state.borrow_mut().as_mut() { s.restore_launch(); });
         window.makeKeyAndOrderFront(None);

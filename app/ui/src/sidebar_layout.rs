@@ -72,6 +72,29 @@ impl Layout {
             center_width: width - 28. - (left_width + RESIZE_WIDTH) * left - (right_width + RESIZE_WIDTH) * right,
         }
     }
+    /// The document width left once a fixed panel covering `right_cover` of the
+    /// right edge (0 when there is none) is taken out as well.
+    pub fn center_room(&self, width: f64, right_cover: f64) -> f64 {
+        self.center_width.min(width - 14. - right_cover - self.center_x)
+    }
+    /// Limits the displayed sidebars, the right one first, until the document
+    /// keeps `center_min`. The requested widths are untouched, so the sidebars
+    /// return to them when the room is back.
+    pub fn with_center_min(width: f64, openness: [f64; 2], requested_left: f64, requested_right: f64, right_cover: f64, center_min: f64) -> Self {
+        let [left, right] = openness.map(|v| v.clamp(0., 1.));
+        let mut layout = Self::with_widths(width, openness, requested_left, requested_right);
+        let missing = center_min - layout.center_width;
+        if missing > 0. && right > 0. {
+            layout = Self::with_widths(width, openness, layout.left_width,
+                (layout.right_width - missing / right).max(MIN_RIGHT_WIDTH));
+        }
+        let missing = center_min - layout.center_room(width, right_cover);
+        if missing > 0. && left > 0. {
+            layout = Self::with_widths(width, openness,
+                (layout.left_width - missing / left).max(MIN_LEFT_WIDTH), layout.right_width);
+        }
+        layout
+    }
 }
 
 pub struct Motion {
@@ -242,6 +265,29 @@ mod tests {
             let reverse = Motion::new(current, target, mid);
             assert_eq!(reverse.sample(mid), (current, false));
             assert_eq!(reverse.sample(mid + DURATION), (target, true));
+        }
+    }
+    #[test]
+    fn center_minimum_narrows_only_the_sidebars_that_must_give() {
+        const MIN: f64 = 512.;
+        for window in [1100., 1280., 1920.] {
+            for left in [196., 280., 420., 2000.] {
+                for right in [220., 340., 600., 2000.] {
+                    for openness in [[1., 1.], [0., 1.], [1., 0.], [0., 0.], [0.5, 0.25]] {
+                        for cover in [0., 352.] {
+                            let plain = Layout::with_widths(window, openness, left, right);
+                            let l = Layout::with_center_min(window, openness, left, right, cover, MIN);
+                            assert!(l.center_room(window, cover) >= MIN - 0.001, "{window} {left} {right} {openness:?} {cover}");
+                            assert!(l.left_width >= MIN_LEFT_WIDTH && l.left_width <= plain.left_width);
+                            assert!(l.right_width >= MIN_RIGHT_WIDTH && l.right_width <= plain.right_width);
+                            if plain.center_room(window, cover) >= MIN {
+                                assert_eq!((l.left_width, l.right_width), (plain.left_width, plain.right_width));
+                            }
+                            if plain.center_width >= MIN { assert_eq!(l.right_width, plain.right_width); }
+                        }
+                    }
+                }
+            }
         }
     }
 }
