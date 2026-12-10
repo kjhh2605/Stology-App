@@ -2406,8 +2406,8 @@ pub unsafe fn make_editor(frame: NSRect) -> (Retained<NSScrollView>, Retained<NS
     let mtm = MainThreadMarker::new().expect("editor must be created on main thread");
     let scroll: Retained<NoteScroll> = msg_send![NoteScroll::alloc(mtm), initWithFrame: frame];
     let scroll: Retained<NSScrollView> = Retained::into_super(scroll);
-    scroll.setHasVerticalScroller(true);
-    crate::scrollbar::style(&scroll);
+    // The note scrolls without a visible bar.
+    scroll.setHasVerticalScroller(false);
     scroll.setHasHorizontalScroller(false);
     scroll.setDrawsBackground(true);
     scroll.setBackgroundColor(&NSColor::whiteColor());
