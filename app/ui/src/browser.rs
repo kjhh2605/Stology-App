@@ -1,12 +1,13 @@
-//! The in-app browser pane beside the note: tabs, an address bar and WKWebView
-//! pages. One pane per process, owned by the main thread. The window's owner
+//! The in-app browser pane beside the note: tabs, an address bar, page zoom,
+//! a start page for an empty tab and WKWebView pages. One pane per process,
+//! owned by the main thread. The window's owner
 //! frames it with `set_frames` and is told through the layout hook when the
 //! pane itself changes the split.
 use crate::browser_layout::{self as layout, Saved, SavedTab, Side, Split};
 use crate::{font, theme};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{class, define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::{Cell, RefCell};
@@ -14,12 +15,27 @@ use std::cell::{Cell, RefCell};
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
 
+/// The side of a square control.
 const ROW: f64 = 28.;
 const PAD: f64 = 12.;
-/// Height of the tab and address rows above the page.
-const CHROME: f64 = 80.;
+/// The top of the card is a tinted band that holds the tabs, as in a browser
+/// window; the active tab stands on the band's lower edge and joins the address row.
+const BAND: f64 = 40.;
+const TAB_HEIGHT: f64 = 32.;
+const BAR_ROW: f64 = 30.;
+/// Height of the tab band and the address row above the page.
+const CHROME: f64 = BAND + 8. + BAR_ROW + 8.;
 const TAB_MIN: f64 = 72.;
 const TAB_MAX: f64 = 168.;
+/// Room for `125%` at the end of the address pill.
+const ZOOM_WIDTH: f64 = 44.;
+/// What an empty tab offers besides the search field: a letter, a name, an address.
+const SHORTCUTS: [(&str, &str, &str); 4] = [
+    ("G", "Google", "https://www.google.com/"),
+    ("N", "네이버", "https://www.naver.com/"),
+    ("W", "위키백과", "https://ko.wikipedia.org/"),
+    ("Y", "YouTube", "https://www.youtube.com/"),
+];
 /// Sites that sniff the user agent expect Safari's suffix after WebKit's own.
 const USER_AGENT_SUFFIX: &str = "Version/17.6 Safari/605.1.15";
 /// Hides every page's scroll bars and leaves scrolling alone. The constructed
@@ -43,9 +59,35 @@ struct Tab {
     title: String,
     /// Made when the tab is first shown, so restored tabs load only when visited.
     web: Option<Retained<NSView>>,
-    cell: Retained<NSView>,
+    /// The page zoom; 1 is the page's own size.
+    zoom: f64,
+    loading: bool,
+    cell: Retained<TabCell>,
+    /// The tab's surface: the paper of the active tab, the tint under the pointer.
+    plate: Retained<NSView>,
+    /// The hairline between this tab and the next while both lie flat.
+    edge: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    spinner: Retained<NSProgressIndicator>,
     label: Retained<NSButton>,
     close: Retained<NSButton>,
+}
+
+/// What an empty tab shows in place of a page.
+struct Start {
+    view: Retained<NSView>,
+    heading: Retained<NSTextField>,
+    pill: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    field: Retained<Field>,
+    tiles: Vec<Tile>,
+    hint: Retained<NSTextField>,
+}
+struct Tile {
+    view: Retained<NSView>,
+    mark: Retained<NSView>,
+    name: Retained<NSTextField>,
+    button: Retained<NSButton>,
 }
 
 struct Browser {
@@ -61,9 +103,13 @@ struct Browser {
     /// The split area in the parent's coordinates, for divider drags.
     region: (f64, f64),
     insets: [f64; 2],
+    /// The tab under the pointer.
+    hover: Option<isize>,
     controller: Retained<Controller>,
     panel: Retained<NSView>,
     divider: Retained<Divider>,
+    /// The tinted band across the top of the card, behind the tabs.
+    track: Retained<NSView>,
     strip_scroll: Retained<NSScrollView>,
     strip: Retained<NSView>,
     new_tab: Retained<NSButton>,
@@ -74,9 +120,28 @@ struct Browser {
     forward: Retained<NSButton>,
     reload: Retained<NSButton>,
     swap: Retained<NSButton>,
-    address: Retained<NSTextField>,
-    rule: Retained<NSView>,
+    address_pill: Retained<NSView>,
+    address_icon: Retained<NSImageView>,
+    address: Retained<Field>,
+    zoom: Retained<NSButton>,
+    /// How far the active page has loaded, drawn along the top of the page.
+    progress: Retained<NSView>,
     page: Retained<NSView>,
+    start: Start,
+}
+
+fn ink() -> Retained<NSColor> {
+    theme::color(0.09, 0.094, 0.149, 1.)
+}
+fn quiet() -> Retained<NSColor> {
+    theme::color(0.40, 0.42, 0.52, 1.)
+}
+/// The fill of the tab band and of the address pill at rest.
+fn well() -> Retained<NSColor> {
+    theme::color(0.945, 0.948, 0.972, 1.)
+}
+fn hairline() -> Retained<NSColor> {
+    theme::color(0.75, 0.79, 0.89, 0.70)
 }
 
 fn mtm() -> MainThreadMarker {
@@ -157,6 +222,33 @@ define_class!(
             let input = sender.stringValue().to_string();
             with(|b| unsafe { b.navigate(&input) });
         }
+        #[unsafe(method(openShortcut:))]
+        fn open_shortcut(&self, sender: &NSControl) {
+            let Some((_, _, url)) = SHORTCUTS.get(sender.tag() as usize) else { return };
+            with(|b| unsafe { b.navigate(url) });
+        }
+        #[unsafe(method(zoomIn:))]
+        fn zoom_in(&self, _sender: Option<&AnyObject>) {
+            with(|b| unsafe { b.step_zoom(Some(true)) });
+        }
+        #[unsafe(method(zoomOut:))]
+        fn zoom_out(&self, _sender: Option<&AnyObject>) {
+            with(|b| unsafe { b.step_zoom(Some(false)) });
+        }
+        #[unsafe(method(zoomReset:))]
+        fn zoom_reset(&self, _sender: Option<&AnyObject>) {
+            with(|b| unsafe { b.step_zoom(None) });
+        }
+        /// The zoom button opens the three zoom commands with their shortcuts.
+        /// The menu runs after the pane is released: its commands borrow it again.
+        #[unsafe(method(zoomMenu:))]
+        fn zoom_menu(&self, sender: &NSView) {
+            let Some(Some(zoom)) = with(|b| b.tabs[b.active].web.is_some().then_some(b.tabs[b.active].zoom)) else { return };
+            unsafe {
+                let menu = zoom_menu(self, zoom);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., -4.), Some(sender));
+            }
+        }
         #[unsafe(method(goBack:))]
         fn go_back(&self, _sender: Option<&AnyObject>) {
             with(|b| unsafe {
@@ -233,12 +325,16 @@ define_class!(
                     };
                     if let Some(url) = failing {
                         b.tabs[index].url = url.to_string();
-                        b.tabs[index].relabel();
+                        b.tabs[index].relabel(index == b.active);
                     }
                     let page = format!(
                         "<!doctype html><meta charset=\"utf-8\"><title>페이지를 열 수 없음</title>\
-                         <body style=\"font:15px -apple-system;color:#4b5068;padding:56px 32px\">\
-                         <h3>페이지를 열 수 없습니다</h3><p>{}</p><p style=\"color:#8a8fa8;word-break:break-all\">{}</p>",
+                         <body style=\"margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+                         background:#f8f8fc;font:15px -apple-system;color:#4b5068\">\
+                         <div style=\"max-width:420px;padding:32px;text-align:center\">\
+                         <h3 style=\"margin:0 0 10px;font-size:19px;color:#171826\">페이지를 열 수 없습니다</h3>\
+                         <p style=\"margin:0 0 14px;line-height:1.5\">{}</p>\
+                         <p style=\"margin:0;font-size:13px;color:#8a8fa8;word-break:break-all\">{}</p></div>",
                         escape(&reason.to_string()),
                         escape(&b.tabs[index].url)
                     );
@@ -323,6 +419,178 @@ define_class!(
     }
 );
 
+struct TabCellState {
+    id: Cell<isize>,
+}
+define_class!(
+    // A tab: it knows when the pointer is over it, and a click anywhere on it
+    // that no control takes selects it.
+    #[unsafe(super(NSView, NSResponder))]
+    #[name = "StologyBrowserTabCell"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TabCellState]
+    struct TabCell;
+    impl TabCell {
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+                theme::track_bounds(self, NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow);
+            }
+        }
+        #[unsafe(method(mouseEntered:))]
+        fn entered(&self, _event: &NSEvent) {
+            let id = self.ivars().id.get();
+            with(|b| unsafe {
+                b.hover = Some(id);
+                b.style_tabs();
+            });
+        }
+        #[unsafe(method(mouseExited:))]
+        fn exited(&self, _event: &NSEvent) {
+            let id = self.ivars().id.get();
+            with(|b| unsafe {
+                if b.hover == Some(id) {
+                    b.hover = None;
+                    b.style_tabs();
+                }
+            });
+        }
+        #[unsafe(method(mouseDown:))]
+        fn down(&self, _event: &NSEvent) {
+            let id = self.ivars().id.get();
+            with(|b| unsafe { b.select(id) });
+        }
+        /// The tab's mark and spinner are part of the tab, not targets of their own.
+        #[unsafe(method_id(hitTest:))]
+        fn hit(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            unsafe {
+                let hit: Option<Retained<NSView>> = msg_send![super(self), hitTest: point];
+                hit.map(|hit| if hit.downcast_ref::<NSButton>().is_some() { hit } else { self.retain().into_super() })
+            }
+        }
+    }
+);
+
+#[derive(Default)]
+struct FieldState {
+    /// The rounded surface drawn behind the field, and whether it is the start page's.
+    pill: RefCell<Option<(Retained<NSView>, bool)>>,
+}
+define_class!(
+    // A borderless text field on a pill; the pill shows the keyboard focus.
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder))]
+    #[name = "StologyBrowserField"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FieldState]
+    struct Field;
+    impl Field {
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first(&self) -> bool {
+            unsafe {
+                let took: bool = msg_send![super(self), becomeFirstResponder];
+                if took {
+                    self.show_focus(true);
+                }
+                took
+            }
+        }
+        #[unsafe(method(textDidEndEditing:))]
+        fn ended(&self, note: &NSNotification) {
+            unsafe {
+                let _: () = msg_send![super(self), textDidEndEditing: note];
+                self.show_focus(false);
+            }
+        }
+    }
+);
+impl Field {
+    unsafe fn show_focus(&self, focused: bool) {
+        if let Some((pill, raised)) = &*self.ivars().pill.borrow() {
+            pill_style(pill, focused, *raised);
+        }
+    }
+}
+
+/// A pill at rest and with the keyboard in its field. The address pill sits in
+/// the well's color and turns to paper; the start page's is paper already.
+unsafe fn pill_style(pill: &NSView, focused: bool, raised: bool) {
+    let layer = theme::layer(pill);
+    let fill = if focused || raised { NSColor::whiteColor() } else { well() };
+    let border = if focused { theme::color(0.31, 0.275, 0.898, 0.60) } else if raised { hairline() } else { NSColor::clearColor() };
+    let _: () = msg_send![&layer, setBackgroundColor: &*fill.CGColor()];
+    let _: () = msg_send![&layer, setBorderColor: &*border.CGColor()];
+    let _: () = msg_send![&layer, setBorderWidth: if focused { 1.5f64 } else { 0.75f64 }];
+}
+
+define_class!(
+    // The pane. While the keyboard is in it, the page zoom keys are its own.
+    #[unsafe(super(NSView, NSResponder))]
+    #[name = "StologyBrowserPanel"]
+    #[thread_kind = MainThreadOnly]
+    struct Panel;
+    impl Panel {
+        #[unsafe(method(performKeyEquivalent:))]
+        fn key_equivalent(&self, event: &NSEvent) -> bool {
+            unsafe {
+                zoom_key(self, event) || msg_send![super(self), performKeyEquivalent: event]
+            }
+        }
+    }
+);
+
+/// ⌘+ (or ⌘=), ⌘− and ⌘0 zoom the page of the active tab while the keyboard is
+/// in the pane. A key equivalent is offered to every view in the window, so
+/// with the keyboard in the note or the diagram these keys stay theirs.
+unsafe fn zoom_key(panel: &NSView, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if !flags.contains(NSEventModifierFlags::Command)
+        || flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
+        || panel.isHiddenOrHasHiddenAncestor() {
+        return false;
+    }
+    let inside = panel.window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|view| view.isDescendantOf(panel));
+    if !inside {
+        return false;
+    }
+    let key = event.charactersIgnoringModifiers().map(|key| key.to_string()).unwrap_or_default();
+    let larger = match key.as_str() {
+        "+" | "=" => Some(true),
+        "-" => Some(false),
+        "0" => None,
+        _ => return false,
+    };
+    with(|b| b.step_zoom(larger)).unwrap_or(false)
+}
+
+/// The zoom commands, each with its shortcut; a command at its end is dimmed.
+unsafe fn zoom_menu(controller: &Controller, zoom: f64) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm());
+    menu.setAutoenablesItems(false);
+    let now = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm()),
+        &NSString::from_str(&format!("현재 {}", layout::zoom_label(zoom))), None, &NSString::from_str(""));
+    now.setEnabled(false);
+    menu.addItem(&now);
+    menu.addItem(&NSMenuItem::separatorItem(mtm()));
+    let levels = layout::ZOOM_LEVELS;
+    for (title, action, key, enabled) in [
+        ("확대", sel!(zoomIn:), "+", zoom < levels[levels.len() - 1] - 0.001),
+        ("축소", sel!(zoomOut:), "-", zoom > levels[0] + 0.001),
+        ("원래 크기", sel!(zoomReset:), "0", (zoom - 1.).abs() > 0.001),
+    ] {
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm()),
+            &NSString::from_str(title), Some(action), &NSString::from_str(key));
+        item.setTarget(Some(controller));
+        item.setEnabled(enabled);
+        menu.addItem(&item);
+    }
+    menu
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -338,10 +606,79 @@ unsafe fn icon_button(controller: &Controller, name: &str, size: f64, label: &st
     button.setBordered(false);
     button.setImage(symbol(name, &label, size).as_deref());
     button.setImagePosition(NSCellImagePosition::ImageOnly);
+    button.setContentTintColor(Some(&quiet()));
     button.setAccessibilityLabel(Some(&label));
     button.setToolTip(Some(&label));
     button.setIdentifier(Some(&NSString::from_str(id)));
     button
+}
+
+/// A small decorative symbol in the quiet ink.
+unsafe fn symbol_view(name: &str, size: f64) -> Retained<NSImageView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm()), rect(0., 0., 16., 16.));
+    view.setImage(symbol(name, &NSString::from_str(""), size).as_deref());
+    view.setContentTintColor(Some(&quiet()));
+    let _: () = msg_send![&view, setAccessibilityElement: false];
+    view
+}
+
+unsafe fn text(string: &str, font: &NSFont, color: &NSColor) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(string), mtm());
+    label.setFont(Some(font));
+    label.setTextColor(Some(color));
+    label.setAlignment(NSTextAlignment::Center);
+    if let Some(cell) = label.cell() {
+        cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    }
+    label
+}
+
+/// A borderless field that draws nothing of its own; `pill` shows its focus.
+unsafe fn field(controller: &Controller, pill: &NSView, raised: bool, size: f64, id: &str) -> Retained<Field> {
+    let field: Retained<Field> = msg_send![
+        super(Field::alloc(mtm()).set_ivars(FieldState::default())), initWithFrame: rect(0., 0., 100., 20.)];
+    *field.ivars().pill.borrow_mut() = Some((pill.retain(), raised));
+    field.setPlaceholderString(Some(&NSString::from_str("검색어 또는 주소 입력")));
+    field.setBezeled(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setFocusRingType(NSFocusRingType::None);
+    field.setFont(Some(&font::regular(size)));
+    field.setTextColor(Some(&ink()));
+    field.setTarget(Some(controller));
+    field.setAction(Some(sel!(go:)));
+    field.setIdentifier(Some(&NSString::from_str(id)));
+    field.setAccessibilityLabel(Some(&NSString::from_str("주소 또는 검색어")));
+    if let Some(cell) = field.cell() {
+        cell.setUsesSingleLineMode(true);
+        cell.setScrollable(true);
+    }
+    field
+}
+
+unsafe fn pill(radius: f64, raised: bool) -> Retained<NSView> {
+    let view = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., BAR_ROW));
+    let layer = theme::layer(&view);
+    let _: () = msg_send![&layer, setCornerRadius: radius];
+    let _: () = msg_send![&layer, setCornerCurve: &*NSString::from_str("continuous")];
+    pill_style(&view, false, raised);
+    let _: () = msg_send![&view, setAccessibilityElement: false];
+    view
+}
+
+/// The title of a tab in the tab's own ink; the button's title stays the plain text.
+unsafe fn tab_title(button: &NSButton, title: &str, active: bool) {
+    let font = font::weighted(12., if active { 0.12 } else { 0. });
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    let title = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(), &NSString::from_str(title));
+    let range = NSRange::new(0, title.length());
+    let color = if active { ink() } else { quiet() };
+    title.addAttribute_value_range(NSForegroundColorAttributeName, &color, range);
+    title.addAttribute_value_range(NSFontAttributeName, &font, range);
+    title.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
+    button.setAttributedTitle(&title);
 }
 
 unsafe fn web_url(web: &NSView) -> String {
@@ -361,29 +698,78 @@ unsafe fn load(web: &NSView, url: &str) {
     }
 }
 
-unsafe fn make_tab(controller: &Controller, id: isize, url: String, title: String) -> Tab {
-    let cell = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., TAB_MAX, ROW));
-    let _: () = msg_send![&theme::layer(&cell), setCornerRadius: 8.0f64];
+unsafe fn make_tab(controller: &Controller, id: isize, saved: SavedTab) -> Tab {
+    let cell: Retained<TabCell> = msg_send![
+        super(TabCell::alloc(mtm()).set_ivars(TabCellState { id: Cell::new(id) })),
+        initWithFrame: rect(0., 0., TAB_MAX, TAB_HEIGHT)];
+    let plate = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., TAB_MAX, TAB_HEIGHT));
+    let _: () = msg_send![&theme::layer(&plate), setCornerCurve: &*NSString::from_str("continuous")];
+    let _: () = msg_send![&plate, setAccessibilityElement: false];
+    let edge = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 1., TAB_HEIGHT - 16.));
+    let _: () = msg_send![&theme::layer(&edge), setBackgroundColor: &*theme::color(0.62, 0.64, 0.74, 0.45).CGColor()];
+    let _: () = msg_send![&edge, setAccessibilityElement: false];
+    let icon = symbol_view("globe", 11.5);
+    let spinner = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm()), rect(0., 0., 12., 12.));
+    spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+    spinner.setControlSize(NSControlSize::Mini);
+    spinner.setDisplayedWhenStopped(false);
     let label = NSButton::buttonWithTitle_target_action(
-        &NSString::from_str(&layout::tab_label(&title, &url)), Some(controller), Some(sel!(selectTab:)), mtm());
+        &NSString::from_str(""), Some(controller), Some(sel!(selectTab:)), mtm());
     label.setBordered(false);
     label.setAlignment(NSTextAlignment::Left);
-    label.setFont(Some(&font::regular(12.)));
     if let Some(cell) = label.cell() {
         cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     }
     label.setTag(id);
     label.setIdentifier(Some(&NSString::from_str("browser-tab")));
-    let close = icon_button(controller, "xmark", 9., "탭 닫기", "browser-tab-close", sel!(closeTab:));
+    let close = icon_button(controller, "xmark", 8.5, "탭 닫기", "browser-tab-close", sel!(closeTab:));
     close.setTag(id);
-    cell.addSubview(&label);
-    cell.addSubview(&close);
-    Tab { id, url, title, web: None, cell, label, close }
+    let _: () = msg_send![&theme::layer(&close), setCornerRadius: 5.0f64];
+    for view in [&*plate as &NSView, &edge, &icon, &spinner, &label, &close] {
+        cell.addSubview(view);
+    }
+    let tab = Tab {
+        id,
+        url: saved.url,
+        title: saved.title,
+        web: None,
+        zoom: layout::clamp_zoom(saved.zoom),
+        loading: false,
+        cell,
+        plate,
+        edge,
+        icon,
+        spinner,
+        label,
+        close,
+    };
+    tab.relabel(false);
+    tab
 }
 
 impl Tab {
-    unsafe fn relabel(&self) {
-        self.label.setTitle(&NSString::from_str(&layout::tab_label(&self.title, &self.url)));
+    /// The tab's name in its ink, with the whole title and address as its tip.
+    unsafe fn relabel(&self, active: bool) {
+        let name = layout::tab_label(&self.title, &self.url);
+        self.label.setTitle(&NSString::from_str(&name));
+        tab_title(&self.label, &name, active);
+        let tip = if self.url.is_empty() { name } else { format!("{name}\n{}", self.url) };
+        self.label.setToolTip(Some(&NSString::from_str(&tip)));
+        self.show_state();
+    }
+    /// The leading mark: a spinner while the page loads, else what the tab holds.
+    /// A narrow tab gives the room to its name.
+    unsafe fn show_state(&self) {
+        let narrow = self.cell.frame().size.width < TAB_ICON_FROM;
+        let name = if self.url.is_empty() { "magnifyingglass" } else { "globe" };
+        self.icon.setImage(symbol(name, &NSString::from_str(""), 11.5).as_deref());
+        self.icon.setHidden(narrow || self.loading);
+        self.spinner.setHidden(narrow || !self.loading);
+        if self.loading && !narrow {
+            self.spinner.startAnimation(None);
+        } else {
+            self.spinner.stopAnimation(None);
+        }
     }
 }
 
@@ -395,7 +781,7 @@ impl Browser {
             ratio: self.ratio,
             active: self.active,
             tabs: self.tabs.iter()
-                .map(|tab| SavedTab { url: tab.url.clone(), title: tab.title.clone() })
+                .map(|tab| SavedTab { url: tab.url.clone(), title: tab.title.clone(), zoom: tab.zoom })
                 .collect(),
         }
     }
@@ -425,7 +811,8 @@ impl Browser {
         let _: () = msg_send![&web, setAllowsMagnification: true];
         web
     }
-    /// Puts the active tab's page, address and tab highlight on screen.
+    /// Puts the active tab's page or the start page, its address, its zoom and
+    /// the tab highlight on screen.
     unsafe fn show_active(&mut self) {
         if self.open && self.tabs[self.active].web.is_none() && !self.tabs[self.active].url.is_empty() {
             let web = self.make_web();
@@ -442,13 +829,30 @@ impl Browser {
             web.setFrame(self.page.bounds());
             self.page.addSubview(web);
         }
-        self.address.setStringValue(&NSString::from_str(&tab.url));
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let fill = if index == self.active { theme::color(0.925, 0.933, 0.985, 1.) } else { NSColor::clearColor() };
-            let _: () = msg_send![&theme::layer(&tab.cell), setBackgroundColor: &*fill.CGColor()];
+        if let Some(web) = &tab.web {
+            let shown: f64 = msg_send![&**web, pageZoom];
+            if (shown - tab.zoom).abs() > 0.001 {
+                let _: () = msg_send![&**web, setPageZoom: tab.zoom];
+            }
+            // The keyboard does not stay in a start page that is no longer shown.
+            if let Some(window) = self.panel.window() {
+                let inside = window.firstResponder()
+                    .and_then(|responder| responder.downcast::<NSView>().ok())
+                    .is_some_and(|view| view.isDescendantOf(&self.start.view));
+                if inside {
+                    window.makeFirstResponder(Some(web));
+                }
+            }
+        } else {
+            self.start.field.setStringValue(&NSString::from_str(""));
         }
+        self.start.view.setHidden(tab.web.is_some());
+        self.address.setStringValue(&NSString::from_str(&tab.url));
+        self.style_tabs();
         tab.cell.scrollRectToVisible(tab.cell.bounds());
         self.sync_navigation();
+        self.layout_bar();
+        self.sync_progress();
     }
     unsafe fn sync_navigation(&self) {
         let web = self.tabs[self.active].web.as_deref();
@@ -458,9 +862,46 @@ impl Browser {
         self.forward.setEnabled(forward);
         self.reload.setEnabled(web.is_some());
     }
+    /// How far the active page has loaded, as a line under the address row.
+    unsafe fn sync_progress(&self) {
+        let tab = &self.tabs[self.active];
+        let loaded: f64 = match &tab.web {
+            Some(web) if self.open && tab.loading => msg_send![&**web, estimatedProgress],
+            _ => 0.,
+        };
+        let page = self.page.frame();
+        let width = (page.size.width * loaded.clamp(0.08, 1.)).round();
+        let frame = rect(page.origin.x, page.size.height - 1., width, 2.);
+        let showing = self.open && tab.loading && tab.web.is_some();
+        // The line grows smoothly and starts over at once.
+        let grows = showing && !self.progress.isHidden() && width > self.progress.frame().size.width;
+        self.progress.setHidden(!showing);
+        theme::position_view(&self.progress, frame, grows);
+    }
+    /// One level in or out, or back to the page's own size. The pane takes the
+    /// command even with nothing to zoom, so the keys never fall through to a beep.
+    unsafe fn step_zoom(&mut self, larger: Option<bool>) -> bool {
+        let tab = &mut self.tabs[self.active];
+        let Some(web) = &tab.web else { return true };
+        let zoom = larger.map_or(1., |larger| layout::zoom_step(tab.zoom, larger));
+        if (zoom - tab.zoom).abs() > 0.0001 {
+            tab.zoom = zoom;
+            let _: () = msg_send![&**web, setPageZoom: zoom];
+            self.layout_bar();
+            self.save();
+        }
+        true
+    }
+    unsafe fn select(&mut self, id: isize) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.active = index;
+            self.show_active();
+            self.save();
+        }
+    }
     unsafe fn add_tab(&mut self, url: String) {
         let blank = url.is_empty();
-        let tab = make_tab(&self.controller, self.next_id, url, String::new());
+        let tab = make_tab(&self.controller, self.next_id, SavedTab { url, ..SavedTab::default() });
         self.next_id += 1;
         self.strip.addSubview(&tab.cell);
         self.tabs.push(tab);
@@ -482,7 +923,7 @@ impl Browser {
         }
         if self.tabs.is_empty() {
             // The pane always has a tab to type an address into.
-            let blank = make_tab(&self.controller, self.next_id, String::new(), String::new());
+            let blank = make_tab(&self.controller, self.next_id, SavedTab::default());
             self.next_id += 1;
             self.strip.addSubview(&blank.cell);
             self.tabs.push(blank);
@@ -498,7 +939,7 @@ impl Browser {
     unsafe fn navigate(&mut self, input: &str) {
         let Some(url) = layout::resolve_address(input) else { return };
         self.tabs[self.active].url = url;
-        self.tabs[self.active].relabel();
+        self.tabs[self.active].relabel(true);
         if let Some(web) = &self.tabs[self.active].web {
             load(web, &self.tabs[self.active].url);
         }
@@ -528,39 +969,234 @@ impl Browser {
         }
         self.save();
     }
-    unsafe fn layout_tabs(&self) {
-        let visible = self.strip_scroll.frame().size.width;
-        let width = (visible / self.tabs.len() as f64).clamp(TAB_MIN, TAB_MAX);
-        self.strip.setFrame(rect(0., 0., (width * self.tabs.len() as f64).max(visible), ROW));
+    /// The active tab is paper that stands on the band's lower edge and runs
+    /// into the address row; the tab under the pointer is tinted. A tab shows
+    /// its close button when it is either, and a hairline parts two flat tabs.
+    unsafe fn style_tabs(&self) {
         for (index, tab) in self.tabs.iter().enumerate() {
-            tab.cell.setFrame(rect(width * index as f64, 0., width - 4., ROW));
-            tab.label.setFrame(rect(6., 4., width - 34., 20.));
-            tab.close.setFrame(rect(width - 24., 6., 16., 16.));
+            let active = index == self.active;
+            let hovered = self.hover == Some(tab.id);
+            let bounds = tab.cell.bounds();
+            let layer = theme::layer(&tab.plate);
+            // Corner masks: 12 is the two upper corners, 15 all four.
+            let (frame, fill, radius, corners) = if active {
+                (bounds, NSColor::whiteColor(), 10.0f64, 12usize)
+            } else {
+                let fill = if hovered { theme::color(0.86, 0.87, 0.925, 0.75) } else { NSColor::clearColor() };
+                (rect(2., 4., (bounds.size.width - 4.).max(0.), (bounds.size.height - 8.).max(0.)), fill, 8., 15)
+            };
+            tab.plate.setFrame(frame);
+            let _: () = msg_send![&layer, setBackgroundColor: &*fill.CGColor()];
+            let _: () = msg_send![&layer, setCornerRadius: radius];
+            let _: () = msg_send![&layer, setMaskedCorners: corners];
+            tab.close.setAlphaValue(if active || hovered { 1. } else { 0. });
+            tab_title(&tab.label, &layout::tab_label(&tab.title, &tab.url), active);
+            let flat_next = self.tabs.get(index + 1)
+                .is_some_and(|next| index + 1 != self.active && self.hover != Some(next.id));
+            tab.edge.setHidden(active || hovered || !flat_next);
+        }
+    }
+    /// Tabs share the band equally between their smallest and largest widths
+    /// and scroll past that; the new tab button follows the last one and the
+    /// pane's close button ends the band.
+    unsafe fn layout_tabs(&self) {
+        let band = self.track.frame();
+        let left = PAD + self.insets[0];
+        let right = band.size.width - PAD - self.insets[1];
+        let room = (right - ROW - 4. - ROW - 2. - left).max(0.);
+        let count = self.tabs.len() as f64;
+        let width = (room / count).clamp(TAB_MIN, TAB_MAX).floor();
+        let shown = (width * count).min(room);
+        self.strip_scroll.setFrame(rect(left, band.origin.y, shown, TAB_HEIGHT));
+        self.strip.setFrame(rect(0., 0., width * count, TAB_HEIGHT));
+        let lead = if width >= TAB_ICON_FROM { 30. } else { 11. };
+        for (index, tab) in self.tabs.iter().enumerate() {
+            tab.cell.setFrame(rect(width * index as f64, 0., width, TAB_HEIGHT));
+            tab.edge.setFrame(rect(width - 1., 8., 1., TAB_HEIGHT - 16.));
+            tab.icon.setFrame(rect(10., (TAB_HEIGHT - 14.) / 2., 14., 14.));
+            tab.spinner.setFrame(rect(11., (TAB_HEIGHT - 12.) / 2., 12., 12.));
+            tab.label.setFrame(rect(lead, (TAB_HEIGHT - 20.) / 2., (width - lead - 26.).max(0.), 20.));
+            tab.close.setFrame(rect(width - 24., (TAB_HEIGHT - 16.) / 2., 16., 16.));
+            tab.show_state();
+        }
+        let control_y = band.origin.y + (TAB_HEIGHT - ROW) / 2.;
+        self.new_tab.setFrame(rect(left + shown + 2., control_y, ROW, ROW));
+        self.close_pane.setFrame(rect(right - ROW, control_y, ROW, ROW));
+        self.style_tabs();
+    }
+    /// The address row: history and reload, the address pill, the side swap.
+    /// The pill holds a mark, the address and, for a page, its zoom; a narrow
+    /// pill keeps the address and gives up the rest.
+    unsafe fn layout_bar(&self) {
+        let size = self.panel.bounds().size;
+        let left = PAD + self.insets[0];
+        let right = size.width - PAD - self.insets[1];
+        let bar_y = size.height - BAND - 8. - BAR_ROW;
+        let button_y = bar_y + (BAR_ROW - ROW) / 2.;
+        for (index, button) in [&self.back, &self.forward, &self.reload].into_iter().enumerate() {
+            button.setFrame(rect(left + ROW * index as f64, button_y, ROW, ROW));
+        }
+        self.swap.setFrame(rect(right - ROW, button_y, ROW, ROW));
+        let pill_x = left + ROW * 3. + 4.;
+        let pill_width = (right - ROW - 4. - pill_x).max(0.);
+        self.address_pill.setFrame(rect(pill_x, bar_y, pill_width, BAR_ROW));
+
+        let tab = &self.tabs[self.active];
+        let marked = pill_width >= 150.;
+        let lead = if marked { 30. } else { 11. };
+        let zoomed = (tab.zoom - 1.).abs() > 0.001;
+        let zoom_width = if zoomed { ZOOM_WIDTH } else { 24. };
+        let zoomable = tab.web.is_some() && pill_width - lead - zoom_width - 8. >= 64.;
+        self.address_icon.setHidden(!marked);
+        self.address_icon.setFrame(rect(pill_x + 10., bar_y + (BAR_ROW - 14.) / 2., 14., 14.));
+        let mark = if tab.url.is_empty() { "magnifyingglass" } else { "globe" };
+        self.address_icon.setImage(symbol(mark, &NSString::from_str(""), 11.5).as_deref());
+        self.zoom.setHidden(!zoomable);
+        self.zoom.setFrame(rect(pill_x + pill_width - zoom_width - 4., bar_y + (BAR_ROW - 22.) / 2., zoom_width, 22.));
+        let label = NSString::from_str(&format!("페이지 확대/축소, 현재 {}", layout::zoom_label(tab.zoom)));
+        self.zoom.setAccessibilityLabel(Some(&label));
+        self.zoom.setToolTip(Some(&label));
+        let tint = if zoomed { theme::color(0.31, 0.275, 0.898, 0.10) } else { NSColor::clearColor() };
+        let _: () = msg_send![&theme::layer(&self.zoom), setBackgroundColor: &*tint.CGColor()];
+        if zoomed {
+            self.zoom.setImagePosition(NSCellImagePosition::NoImage);
+            self.zoom.setTitle(&NSString::from_str(&layout::zoom_label(tab.zoom)));
+            theme::row_title_sized(&self.zoom, &theme::indigo(), 0.25, 11.);
+        } else {
+            self.zoom.setTitle(&NSString::from_str(""));
+            self.zoom.setImagePosition(NSCellImagePosition::ImageOnly);
+        }
+        let trail = if zoomable { zoom_width + 8. } else { 10. };
+        self.address.setFrame(rect(pill_x + lead, bar_y + (BAR_ROW - ADDRESS_HEIGHT) / 2. - 1.,
+            (pill_width - lead - trail).max(0.), ADDRESS_HEIGHT));
+    }
+    /// The start page: a heading, the search field, the shortcuts and a hint,
+    /// in a column a little above the middle. A short pane keeps the search
+    /// field and lets go of the rest from the bottom up.
+    unsafe fn layout_start(&self) {
+        let frame = self.page.frame();
+        let start = &self.start;
+        start.view.setFrame(frame);
+        let (width, height) = (frame.size.width, frame.size.height);
+        let column = (width - 40.).clamp(0., 440.).floor();
+        let x = ((width - column) / 2.).round();
+        let (heading, tiles, hint) = (height >= 180., height >= 270., height >= 330.);
+        let mut block = START_SEARCH;
+        if heading {
+            block += 28. + 18.;
+        }
+        if tiles {
+            block += 26. + TILE_HEIGHT;
+        }
+        if hint {
+            block += 22. + 16.;
+        }
+        let mut y = ((height + block) / 2. + (height * 0.06).min(36.)).round().min(height - 12.);
+        start.heading.setHidden(!heading);
+        if heading {
+            y -= 28.;
+            start.heading.setFrame(rect(x, y, column, 28.));
+            y -= 18.;
+        }
+        y -= START_SEARCH;
+        start.pill.setFrame(rect(x, y, column, START_SEARCH));
+        start.icon.setFrame(rect(x + 15., y + (START_SEARCH - 16.) / 2., 16., 16.));
+        start.field.setFrame(rect(x + 40., y + (START_SEARCH - 20.) / 2. - 1., (column - 54.).max(0.), 20.));
+        let gap = 10.;
+        let tile_width = ((column - gap * 3.) / 4.).min(78.).floor().max(0.);
+        let first = x + ((column - tile_width * 4. - gap * 3.) / 2.).round();
+        if tiles {
+            y -= 26. + TILE_HEIGHT;
+        }
+        for (index, tile) in start.tiles.iter().enumerate() {
+            tile.view.setHidden(!tiles);
+            tile.view.setFrame(rect(first + (tile_width + gap) * index as f64, y, tile_width, TILE_HEIGHT));
+            tile.mark.setFrame(rect(((tile_width - TILE_MARK) / 2.).round(), TILE_HEIGHT - TILE_MARK - 2., TILE_MARK, TILE_MARK));
+            tile.name.setFrame(rect(0., 2., tile_width, 16.));
+            tile.button.setFrame(rect(0., 0., tile_width, TILE_HEIGHT));
+        }
+        start.hint.setHidden(!hint);
+        if hint {
+            y -= 22. + 16.;
+            start.hint.setFrame(rect(x, y, column, 16.));
         }
     }
     unsafe fn layout(&self) {
         let size = self.panel.bounds().size;
-        let left = PAD + self.insets[0];
-        let right = size.width - PAD - self.insets[1];
-        let tabs_y = size.height - 10. - ROW;
-        self.close_pane.setFrame(rect(right - ROW, tabs_y, ROW, ROW));
-        self.new_tab.setFrame(rect(right - ROW * 2., tabs_y, ROW, ROW));
-        self.strip_scroll.setFrame(rect(left, tabs_y, (right - ROW * 2. - 4. - left).max(0.), ROW));
-        let bar_y = tabs_y - 6. - ROW;
-        for (index, button) in [&self.back, &self.forward, &self.reload].into_iter().enumerate() {
-            button.setFrame(rect(left + ROW * index as f64, bar_y, ROW, ROW));
-        }
-        self.swap.setFrame(rect(right - ROW, bar_y, ROW, ROW));
-        let address_x = left + ROW * 3. + 4.;
-        self.address.setFrame(rect(address_x, bar_y + 2., (right - ROW - 4. - address_x).max(0.), 24.));
-        theme::resize_soft_divider(&self.rule, rect(TITLE_RULE_INSET, size.height - CHROME, (size.width - TITLE_RULE_INSET * 2.).max(0.), 1.));
+        self.track.setFrame(rect(0., size.height - BAND, size.width, BAND));
+        self.layout_tabs();
+        self.layout_bar();
         self.page.setFrame(rect(self.insets[0], 0.,
             (size.width - self.insets[0] - self.insets[1]).max(0.), (size.height - CHROME).max(0.)));
-        self.layout_tabs();
+        self.layout_start();
+        self.sync_progress();
     }
 }
-/// The rule under the address bar ends where the note's title rule does.
-const TITLE_RULE_INSET: f64 = 14.;
+/// A tab at least this wide shows its mark before its name.
+const TAB_ICON_FROM: f64 = 96.;
+const ADDRESS_HEIGHT: f64 = 18.;
+const START_SEARCH: f64 = 44.;
+const TILE_HEIGHT: f64 = 68.;
+const TILE_MARK: f64 = 42.;
+
+/// Rounds the bottom corners of what fills the page area to the panel's silhouette.
+unsafe fn round_to_panel(view: &NSView) {
+    let layer = theme::layer(view);
+    let _: () = msg_send![&layer, setCornerRadius: 22.0f64];
+    let _: () = msg_send![&layer, setCornerCurve: &*NSString::from_str("continuous")];
+    let _: () = msg_send![&layer, setMaskedCorners: 3usize];
+    let _: () = msg_send![&layer, setMasksToBounds: true];
+}
+
+unsafe fn make_start(controller: &Controller) -> Start {
+    let view = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., 100.));
+    view.setIdentifier(Some(&NSString::from_str("browser-start")));
+    round_to_panel(&view);
+    // The same paper as the address row above it: nothing parts the two.
+    let _: () = msg_send![&theme::layer(&view), setBackgroundColor: &*NSColor::whiteColor().CGColor()];
+    let heading = text("무엇을 찾아볼까요?", &font::weighted(20., 0.3), &ink());
+    let search = pill(14., true);
+    let layer = theme::layer(&search);
+    let _: () = msg_send![&layer, setShadowColor: &*theme::color(0.157, 0.173, 0.353, 1.).CGColor()];
+    let _: () = msg_send![&layer, setShadowOpacity: 0.07f32];
+    let _: () = msg_send![&layer, setShadowRadius: 10.0f64];
+    let _: () = msg_send![&layer, setShadowOffset: NSSize::new(0., -3.)];
+    let icon = symbol_view("magnifyingglass", 14.);
+    let field = field(controller, &search, true, 14.5, "browser-start-search");
+    let hint = text("페이지 확대 ⌘+  ·  축소 ⌘−  ·  원래 크기 ⌘0", &font::regular(11.5), &theme::color(0.55, 0.57, 0.66, 1.));
+    for part in [&*heading as &NSView, &search, &icon, &field, &hint] {
+        view.addSubview(part);
+    }
+    let mut tiles = Vec::with_capacity(SHORTCUTS.len());
+    for (index, (letter, name, url)) in SHORTCUTS.iter().enumerate() {
+        let tile = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 72., TILE_HEIGHT));
+        let mark = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., TILE_MARK, TILE_MARK));
+        let layer = theme::layer(&mark);
+        let _: () = msg_send![&layer, setCornerRadius: 13.0f64];
+        let _: () = msg_send![&layer, setCornerCurve: &*NSString::from_str("continuous")];
+        let _: () = msg_send![&layer, setBackgroundColor: &*NSColor::whiteColor().CGColor()];
+        let _: () = msg_send![&layer, setBorderColor: &*hairline().CGColor()];
+        let _: () = msg_send![&layer, setBorderWidth: 0.75f64];
+        let initial = text(letter, &font::weighted(17., 0.4), &theme::indigo());
+        initial.setFrame(rect(0., (TILE_MARK - 22.) / 2., TILE_MARK, 22.));
+        mark.addSubview(&initial);
+        let label = text(name, &font::regular(11.), &quiet());
+        let button = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(""), Some(controller), Some(sel!(openShortcut:)), mtm());
+        button.setBordered(false);
+        button.setTransparent(true);
+        button.setTag(index as isize);
+        button.setIdentifier(Some(&NSString::from_str("browser-shortcut")));
+        button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{name} 열기"))));
+        button.setToolTip(Some(&NSString::from_str(url)));
+        for part in [&*mark as &NSView, &label, &button] {
+            tile.addSubview(part);
+        }
+        view.addSubview(&tile);
+        tiles.push(Tile { view: tile, mark, name: label, button });
+    }
+    Start { view, heading, pill: search, icon, field, tiles, hint }
+}
 
 /// Builds the pane in `parent`, hidden unless it was open at the last exit.
 /// `key` names the saved state; `session_only` keeps site data out of the disk.
@@ -571,7 +1207,8 @@ pub unsafe fn install(parent: &NSView, key: &str, session_only: bool) {
     let stored: Option<Retained<NSString>> = msg_send![&defaults, stringForKey: &*key];
     let saved = stored.map_or_else(Saved::default, |text| Saved::from_json(&text.to_string()));
 
-    let panel = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., layout::MIN_BROWSER_WIDTH, 400.));
+    let panel: Retained<Panel> = msg_send![Panel::alloc(mtm()), initWithFrame: rect(0., 0., layout::MIN_BROWSER_WIDTH, 400.)];
+    let panel: Retained<NSView> = panel.into_super();
     theme::document(&panel);
     panel.setIdentifier(Some(&NSString::from_str("browser-panel")));
     let divider: Retained<Divider> = msg_send![
@@ -582,43 +1219,48 @@ pub unsafe fn install(parent: &NSView, key: &str, session_only: bool) {
     let _: () = msg_send![&divider, setAccessibilityRole: &*NSString::from_str("AXSplitter")];
     let _: () = msg_send![&divider, setAccessibilityLabel: &*NSString::from_str("노트와 브라우저 너비 조절")];
 
-    let strip_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm()), rect(0., 0., 100., ROW));
+    let track = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., BAND));
+    track.setIdentifier(Some(&NSString::from_str("browser-tab-band")));
+    let layer = theme::layer(&track);
+    // Only the upper corners, so the band follows the card's silhouette.
+    let _: () = msg_send![&layer, setCornerRadius: 22.0f64];
+    let _: () = msg_send![&layer, setCornerCurve: &*NSString::from_str("continuous")];
+    let _: () = msg_send![&layer, setMaskedCorners: 12usize];
+    let _: () = msg_send![&layer, setBackgroundColor: &*well().CGColor()];
+    let _: () = msg_send![&track, setAccessibilityElement: false];
+    let strip_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm()), rect(0., 0., 100., TAB_HEIGHT));
     strip_scroll.setDrawsBackground(false);
     strip_scroll.setHasHorizontalScroller(false);
     strip_scroll.setHasVerticalScroller(false);
-    let strip = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., ROW));
+    let strip = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., TAB_HEIGHT));
     strip_scroll.setDocumentView(Some(&strip));
-    let new_tab = icon_button(&controller, "plus", 12., "새 탭", "browser-new-tab", sel!(newTab:));
-    let close_pane = icon_button(&controller, "xmark", 12., "브라우저 닫기", "browser-close", sel!(togglePanel:));
+    let new_tab = icon_button(&controller, "plus", 11.5, "새 탭", "browser-new-tab", sel!(newTab:));
+    let close_pane = icon_button(&controller, "xmark", 11.5, "브라우저 닫기", "browser-close", sel!(togglePanel:));
     let back = icon_button(&controller, "chevron.left", 13., "뒤로", "browser-back", sel!(goBack:));
     let forward = icon_button(&controller, "chevron.right", 13., "앞으로", "browser-forward", sel!(goForward:));
     let reload = icon_button(&controller, "arrow.clockwise", 12., "새로고침", "browser-reload", sel!(reloadPage:));
     let swap = icon_button(&controller, "arrow.left.arrow.right", 12., "노트와 브라우저 좌우 바꾸기", "browser-swap", sel!(swapSides:));
 
-    let address = NSTextField::initWithFrame(NSTextField::alloc(mtm()), rect(0., 0., 100., 24.));
-    address.setPlaceholderString(Some(&NSString::from_str("검색어 또는 주소 입력")));
-    address.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-    address.setFont(Some(&font::regular(12.5)));
-    address.setTarget(Some(&controller));
-    address.setAction(Some(sel!(go:)));
-    address.setIdentifier(Some(&NSString::from_str("browser-address")));
-    address.setAccessibilityLabel(Some(&NSString::from_str("주소 또는 검색어")));
-    if let Some(cell) = address.cell() {
-        cell.setUsesSingleLineMode(true);
-        cell.setScrollable(true);
-    }
+    let address_pill = pill(10., false);
+    let address_icon = symbol_view("magnifyingglass", 11.5);
+    let address = field(&controller, &address_pill, false, 12.5, "browser-address");
+    let zoom = icon_button(&controller, "plus.magnifyingglass", 11.5, "페이지 확대/축소", "browser-zoom", sel!(zoomMenu:));
+    let _: () = msg_send![&theme::layer(&zoom), setCornerRadius: 7.0f64];
 
-    let rule = theme::soft_divider(rect(0., 0., 100., 1.), true);
     let page = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 100., 100.));
     page.setIdentifier(Some(&NSString::from_str("browser-page")));
-    let page_layer = theme::layer(&page);
     // Round only the bottom corners so pages follow the panel's silhouette.
-    let _: () = msg_send![&page_layer, setCornerRadius: 22.0f64];
-    let _: () = msg_send![&page_layer, setCornerCurve: &*NSString::from_str("continuous")];
-    let _: () = msg_send![&page_layer, setMaskedCorners: 3usize];
-    let _: () = msg_send![&page_layer, setMasksToBounds: true];
+    round_to_panel(&page);
+    let start = make_start(&controller);
+    let progress = NSView::initWithFrame(NSView::alloc(mtm()), rect(0., 0., 0., 2.));
+    let layer = theme::layer(&progress);
+    let _: () = msg_send![&layer, setBackgroundColor: &*theme::indigo().CGColor()];
+    let _: () = msg_send![&layer, setCornerRadius: 1.0f64];
+    let _: () = msg_send![&progress, setAccessibilityElement: false];
+    progress.setHidden(true);
 
-    for view in [&*strip_scroll as &NSView, &new_tab, &close_pane, &back, &forward, &reload, &address, &swap, &rule, &page] {
+    for view in [&*track as &NSView, &strip_scroll, &new_tab, &close_pane, &back, &forward, &reload,
+        &address_pill, &address_icon, &address, &zoom, &swap, &page, &start.view, &progress] {
         panel.addSubview(view);
     }
     panel.setHidden(!saved.open);
@@ -640,9 +1282,11 @@ pub unsafe fn install(parent: &NSView, key: &str, session_only: bool) {
         next_id: 0,
         region: (0., layout::MIN_SPLIT),
         insets: [0., 0.],
+        hover: None,
         controller,
         panel,
         divider,
+        track,
         strip_scroll,
         strip,
         new_tab,
@@ -652,12 +1296,16 @@ pub unsafe fn install(parent: &NSView, key: &str, session_only: bool) {
         forward,
         reload,
         swap,
+        address_pill,
+        address_icon,
         address,
-        rule,
+        zoom,
+        progress,
         page,
+        start,
     };
     for tab in saved.tabs {
-        let tab = make_tab(&browser.controller, browser.next_id, tab.url, tab.title);
+        let tab = make_tab(&browser.controller, browser.next_id, tab);
         browser.next_id += 1;
         browser.strip.addSubview(&tab.cell);
         browser.tabs.push(tab);
@@ -699,8 +1347,8 @@ pub unsafe fn set_frames(split: &Split, insets: [f64; 2], y: f64, height: f64) {
     });
 }
 
-/// Follows what the pages did on their own: redirects, in-page navigation and
-/// titles. Called from the owner's periodic timer.
+/// Follows what the pages did on their own: redirects, in-page navigation,
+/// titles and loading. Called from the owner's periodic timer.
 pub unsafe fn tick() {
     with(|b| {
         let editing = b.address.currentEditor().is_some();
@@ -723,13 +1371,18 @@ pub unsafe fn tick() {
             if retitled {
                 tab.title = title;
             }
+            let turned = loading != tab.loading;
+            tab.loading = loading;
             if moved || retitled {
-                tab.relabel();
+                tab.relabel(index == b.active);
                 changed = true;
+            } else if turned {
+                tab.show_state();
             }
         }
         if b.open {
             b.sync_navigation();
+            b.sync_progress();
         }
         if changed {
             b.save();

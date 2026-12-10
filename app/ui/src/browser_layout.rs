@@ -244,10 +244,41 @@ pub fn tab_label(title: &str, url: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The page zoom levels a browser steps through; 1 is the page's own size.
+pub const ZOOM_LEVELS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3.];
+
+/// The level above or below `zoom`. The smallest and the largest stay.
+pub fn zoom_step(zoom: f64, larger: bool) -> f64 {
+    let next = if larger {
+        ZOOM_LEVELS.iter().copied().find(|level| *level > zoom + 0.001)
+    } else {
+        ZOOM_LEVELS.iter().rev().copied().find(|level| *level < zoom - 0.001)
+    };
+    next.unwrap_or_else(|| clamp_zoom(zoom))
+}
+
+/// A zoom the pane can show: a saved value outside the levels' range is the page's own size.
+pub fn clamp_zoom(zoom: f64) -> f64 {
+    let (smallest, largest) = (ZOOM_LEVELS[0], ZOOM_LEVELS[ZOOM_LEVELS.len() - 1]);
+    if zoom.is_finite() && zoom >= smallest - 0.001 && zoom <= largest + 0.001 { zoom } else { 1. }
+}
+
+/// `125%` for 1.25.
+pub fn zoom_label(zoom: f64) -> String {
+    format!("{}%", (zoom * 100.).round() as i64)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
+    /// The page zoom of this tab; 1 is the page's own size.
+    pub zoom: f64,
+}
+impl Default for SavedTab {
+    fn default() -> Self {
+        Self { url: String::new(), title: String::new(), zoom: 1. }
+    }
 }
 
 /// The pane state kept across launches.
@@ -277,7 +308,7 @@ impl Saved {
             "side": match self.side { Side::Left => "left", Side::Right => "right" },
             "ratio": self.ratio,
             "active": self.active,
-            "tabs": self.tabs.iter().map(|tab| json!({"url": tab.url, "title": tab.title})).collect::<Vec<_>>(),
+            "tabs": self.tabs.iter().map(|tab| json!({"url": tab.url, "title": tab.title, "zoom": tab.zoom})).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -289,7 +320,11 @@ impl Saved {
             .as_array()
             .map(|tabs| {
                 tabs.iter()
-                    .map(|tab| SavedTab { url: field(tab, "url"), title: field(tab, "title") })
+                    .map(|tab| SavedTab {
+                        url: field(tab, "url"),
+                        title: field(tab, "title"),
+                        zoom: clamp_zoom(tab["zoom"].as_f64().unwrap_or(1.)),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -481,7 +516,7 @@ mod tests {
             side: Side::Left,
             ratio: 0.3712345678901234,
             tabs: vec![
-                SavedTab { url: "https://example.com/?q=\"a\"".into(), title: "예시 \\ 제목".into() },
+                SavedTab { url: "https://example.com/?q=\"a\"".into(), title: "예시 \\ 제목".into(), zoom: 1.25 },
                 SavedTab::default(),
             ],
             active: 1,
@@ -492,5 +527,30 @@ mod tests {
         assert_eq!(repaired.ratio, DEFAULT_RATIO);
         assert_eq!((repaired.active, repaired.tabs.len(), repaired.open), (0, 1, true));
         assert_eq!(Saved::from_json(r#"{"tabs":[]}"#).tabs, vec![SavedTab::default()]);
+        // A tab saved before zoom existed, or with a zoom no level reaches, is at the page's own size.
+        assert_eq!(repaired.tabs[0].zoom, 1.);
+        assert_eq!(Saved::from_json(r#"{"tabs":[{"url":"https://a.example","zoom":40}]}"#).tabs[0].zoom, 1.);
+        assert_eq!(Saved::from_json(r#"{"tabs":[{"url":"https://a.example","zoom":1.5}]}"#).tabs[0].zoom, 1.5);
+    }
+
+    #[test]
+    fn zoom_steps_through_the_levels_and_stops_at_the_ends() {
+        assert_eq!(zoom_step(1., true), 1.1);
+        assert_eq!(zoom_step(1., false), 0.9);
+        assert_eq!(zoom_step(1.1, false), 1.);
+        // From a value between two levels the step goes to the nearest one on that side.
+        assert_eq!((zoom_step(1.2, true), zoom_step(1.2, false)), (1.25, 1.1));
+        assert_eq!((zoom_step(3., true), zoom_step(0.5, false)), (3., 0.5));
+        let mut zoom = 0.5;
+        for level in ZOOM_LEVELS.iter().skip(1) {
+            zoom = zoom_step(zoom, true);
+            assert_eq!(zoom, *level);
+        }
+        for level in ZOOM_LEVELS.iter().rev().skip(1) {
+            zoom = zoom_step(zoom, false);
+            assert_eq!(zoom, *level);
+        }
+        assert_eq!((zoom_label(1.), zoom_label(0.67), zoom_label(1.25)), ("100%".to_owned(), "67%".to_owned(), "125%".to_owned()));
+        assert_eq!((clamp_zoom(f64::NAN), clamp_zoom(0.2), clamp_zoom(2.5)), (1., 1., 2.5));
     }
 }

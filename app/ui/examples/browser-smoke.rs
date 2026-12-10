@@ -13,9 +13,23 @@
 //! scroll bars, gives them no room and still scrolls; tabs are added,
 //! switched and closed; both panes narrow, without overlap or clipping, as the
 //! sidebars slide in; a second process restores the saved tabs, side and ratio.
+//! An empty tab shows the start page, whose search field and shortcuts open
+//! pages; ⌘+, ⌘=, ⌘− and ⌘0 sent through the window zoom the active page while
+//! the keyboard is in the pane and are left alone while it is in the note; the
+//! zoom button shows a zoom that is not 100%; each tab keeps its own zoom and a
+//! second process restores it; a tab shows its close button while it is active
+//! or under the pointer, and a click on the tab beside its name selects it;
+//! the tabs sit in a band across the top of the card and the active tab
+//! stands on its lower edge.
 //!
 //! Does not prove: the app's own window (its real title bar, sidebars and
-//! editor), pages from the network, or Korean IME input in the address bar.
+//! editor), pages from the network, Korean IME input in the address bar, keys
+//! typed on a keyboard (the key events here are made by hand), the zoom
+//! button's menu (a menu blocks the run loop), or how any of it looks.
+//!
+//! With `STOLOGY_BROWSER_SHOTS=<folder>` it also captures its own window, and
+//! only that window, into PNG files there, for a look at the tab row, the
+//! address row and the start page.
 #![allow(deprecated, dead_code)]
 #[path = "../src/font.rs"]
 mod font;
@@ -55,6 +69,9 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 fn max_x(frame: NSRect) -> f64 {
     frame.origin.x + frame.size.width
+}
+fn max_y(frame: NSRect) -> f64 {
+    frame.origin.y + frame.size.height
 }
 
 /// The same framing the app's window does around `browser_layout::plan`.
@@ -190,6 +207,42 @@ unsafe fn assert_panes(root: &NSView, context: &str) -> (f64, f64) {
     (note.size.width, pane.size.width)
 }
 
+/// Captures this window, and nothing else on screen, into a PNG when a folder was asked for.
+unsafe fn shot(root: &NSView, name: &str) {
+    let Some(folder) = std::env::var_os("STOLOGY_BROWSER_SHOTS") else { return };
+    pump(0.6);
+    let window = root.window().expect("window").windowNumber();
+    let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+    let done = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &window.to_string()]).arg(&path).status().expect("screencapture");
+    assert!(done.success() && path.exists(), "capture {path:?}");
+}
+/// A command key as the window hands it to its views.
+unsafe fn command_key(window: &NSWindow, key: &str, shift: bool) -> bool {
+    let mut flags = NSEventModifierFlags::Command;
+    if shift {
+        flags |= NSEventModifierFlags::Shift;
+    }
+    let key = NSString::from_str(key);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::new(0., 0.), flags, 0., window.windowNumber(), None, &key, &key, false, 0,
+    ).expect("key event");
+    window.performKeyEquivalent(&event)
+}
+/// The zoom of the page on screen, as WebKit has it.
+unsafe fn page_zoom(root: &NSView) -> f64 {
+    let web = find(root, "browser-page").subviews().firstObject().expect("active page");
+    msg_send![&web, pageZoom]
+}
+unsafe fn zoom_title(root: &NSView) -> String {
+    find(root, "browser-zoom").downcast_ref::<NSButton>().unwrap().title().to_string()
+}
+unsafe fn tab_closes(root: &NSView) -> Vec<Retained<NSView>> {
+    let mut closes = Vec::new();
+    find_all(root, "browser-tab-close", &mut closes);
+    closes
+}
+
 unsafe fn defaults() -> Retained<AnyObject> {
     msg_send![class!(NSUserDefaults), standardUserDefaults]
 }
@@ -234,6 +287,11 @@ unsafe fn restore(expected: &str) {
     assert_eq!(find(&root, "browser-page").subviews().len(), 1);
     wait_loaded(&root);
     assert_eq!(state(), expected, "loading the restored page keeps the saved state");
+    // The restored page comes back at its tab's zoom, and the pane says so.
+    let zoom = expected.tabs[expected.active].zoom;
+    assert!((zoom - 1.1).abs() < 0.0001 && (page_zoom(&root) - zoom).abs() < 0.0001, "{zoom} {}", page_zoom(&root));
+    assert_eq!(zoom_title(&root), "110%");
+    assert!(find(&root, "browser-start").isHidden());
 }
 unsafe fn find_all_count(root: &NSView, id: &str) -> usize {
     let mut found = Vec::new();
@@ -347,6 +405,43 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         assert_eq!(settled(), 1);
         let (note_width, pane_width) = assert_panes(&root, "opened");
         assert_eq!((note_width, pane_width), (340., 340.));
+
+        // 8 · an empty tab shows the start page over the whole page area, with
+        // a search field and the shortcuts inside it, and nothing to zoom.
+        let start = find(&root, "browser-start");
+        assert!(!start.isHidden());
+        assert_eq!(start.frame(), find(&root, "browser-page").frame());
+        let search = find(&start, "browser-start-search");
+        let field = search.frame();
+        assert!(field.origin.x >= 20. && max_x(field) <= start.frame().size.width - 20. && field.size.width >= 120., "{field:?}");
+        let mut shortcuts = Vec::new();
+        find_all(&start, "browser-shortcut", &mut shortcuts);
+        assert_eq!(shortcuts.len(), 4);
+        let mut edge = 0.;
+        for shortcut in &shortcuts {
+            let tile = shortcut.superview().unwrap();
+            assert!(!tile.isHidden() && tile.frame().origin.x >= edge && max_x(tile.frame()) <= start.frame().size.width, "{:?}", tile.frame());
+            assert!(max_x(tile.frame()) - tile.frame().origin.x >= 44. && tile.frame().origin.y + tile.frame().size.height < field.origin.y);
+            edge = max_x(tile.frame());
+        }
+        assert!(find(&root, "browser-zoom").isHidden(), "an empty tab has no page to zoom");
+        // The new tab button follows the last tab instead of sitting at the far end.
+        let panel = find(&root, "browser-panel");
+        let tab = find(&root, "browser-tab").superview().unwrap();
+        let tab_end = max_x(panel.convertRect_fromView(tab.bounds(), Some(&tab)));
+        let plus_x = find(&root, "browser-new-tab").frame().origin.x;
+        assert!(plus_x >= tab_end && plus_x - tab_end <= 8., "{tab_end} {plus_x}");
+        // 11 · the tabs sit in a band cut from the top of the card, edge to
+        // edge, and the active tab stands on the band's lower edge, where the
+        // address row begins.
+        let band = find(&root, "browser-tab-band").frame();
+        assert_eq!((band.origin.x, band.size.width, max_y(band)), (0., panel.frame().size.width, panel.frame().size.height));
+        let tab_frame = panel.convertRect_fromView(tab.bounds(), Some(&tab));
+        assert!(tab_frame.origin.y == band.origin.y && max_y(tab_frame) < max_y(band), "{tab_frame:?} {band:?}");
+        assert!(max_y(find(&root, "browser-address").frame()) < band.origin.y);
+        let gap = find(&root, "browser-address").frame().origin.y - max_y(find(&root, "browser-page").frame());
+        assert!(gap > 0. && gap <= 16., "the page starts right under the address row: {gap}");
+        shot(&root, "1-start");
         assert_eq!((text.string().to_string(), NSTextInputClient::selectedRange(&*text)),
             ("세포 호흡 노트\n해당 과정 → 시트르산 회로".to_owned(), NSRange::new(3, 2)));
 
@@ -400,6 +495,58 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         click(&find(&root, "browser-reload"));
         wait("reloaded page", || active_tab().title == "둘째 페이지 다시");
         assert_eq!(active_tab().url, two);
+        assert!(find(&root, "browser-start").isHidden(), "a page takes the start page's place");
+
+        // 9 · zoom. The page has the keyboard after a visit, so the keys are the pane's.
+        let zoom = find(&root, "browser-zoom");
+        assert!(!zoom.isHidden() && zoom_title(&root).is_empty());
+        assert_eq!((active_tab().zoom, page_zoom(&root)), (1., 1.));
+        for (key, shift, expected, title) in [("=", false, 1.1, "110%"), ("+", true, 1.25, "125%"),
+            ("-", false, 1.1, "110%"), ("-", false, 1., ""), ("-", false, 0.9, "90%"), ("0", false, 1., "")] {
+            assert!(command_key(&window, key, shift), "⌘{key} is the pane's while the keyboard is in it");
+            assert!((active_tab().zoom - expected).abs() < 0.0001 && (page_zoom(&root) - expected).abs() < 0.0001,
+                "⌘{key}: {} {}", active_tab().zoom, page_zoom(&root));
+            assert_eq!(zoom_title(&root), title);
+            assert_panes(&root, &format!("zoom {title}"));
+            if title == "125%" {
+                shot(&root, "3-zoom");
+            }
+        }
+        // The smallest and the largest levels stay.
+        for _ in 0..20 {
+            assert!(command_key(&window, "=", false));
+        }
+        assert_eq!((active_tab().zoom, zoom_title(&root)), (3., "300%".to_owned()));
+        for _ in 0..20 {
+            assert!(command_key(&window, "-", false));
+        }
+        assert_eq!((active_tab().zoom, zoom_title(&root)), (0.5, "50%".to_owned()));
+        assert!(command_key(&window, "0", false));
+        // Another command key changes nothing here (the page itself may take it).
+        command_key(&window, "9", false);
+        assert_eq!((active_tab().zoom, page_zoom(&root)), (1., 1.));
+        // With the keyboard in the note the keys are left alone.
+        assert!(window.makeFirstResponder(Some(&text)));
+        for key in ["=", "-", "0"] {
+            assert!(!command_key(&window, key, false), "⌘{key} stays the note's");
+        }
+        assert_eq!((active_tab().zoom, page_zoom(&root)), (1., 1.));
+        // The address bar is in the pane: zooming works while typing an address.
+        assert!(window.makeFirstResponder(Some(&address)));
+        shot(&root, "4-address");
+        assert!(command_key(&window, "=", false));
+        assert_eq!(active_tab().zoom, 1.1);
+        assert!(command_key(&window, "0", false));
+        // The zoom button's commands do the same; this tab stays at 110%.
+        let commands = zoom.downcast_ref::<NSButton>().unwrap().target().expect("zoom target");
+        let _: () = msg_send![&commands, zoomIn: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&commands, zoomIn: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&commands, zoomOut: std::ptr::null::<AnyObject>()];
+        assert_eq!((active_tab().zoom, page_zoom(&root), zoom_title(&root)), (1.1, 1.1, "110%".to_owned()));
+        let _: () = msg_send![&commands, zoomReset: std::ptr::null::<AnyObject>()];
+        assert_eq!((active_tab().zoom, zoom_title(&root)), (1., String::new()));
+        let _: () = msg_send![&commands, zoomIn: std::ptr::null::<AnyObject>()];
+        assert_eq!((active_tab().zoom, page_zoom(&root)), (1.1, 1.1));
 
         // 5 · tabs: add, switch, close.
         click(&find(&root, "browser-new-tab"));
@@ -407,14 +554,40 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         assert_eq!(address_text(&address), "");
         assert!(address.downcast_ref::<NSTextField>().unwrap().currentEditor().is_some(), "a new tab starts in the address bar");
         assert!(find(&root, "browser-page").subviews().is_empty(), "a blank tab shows no other tab's page");
-        go(&address, &one);
+        // 8 · the new tab is a start page again; its own search field opens a page.
+        assert!(!start.isHidden() && find(&root, "browser-zoom").isHidden());
+        assert!(command_key(&window, "=", false), "the pane takes the key with nothing to zoom");
+        assert_eq!(active_tab().zoom, 1.);
+        go(&search, &one);
         wait("first page in the second tab", || active_tab().title == "첫 페이지");
+        assert!(start.isHidden());
+        assert_eq!(address_text(&address), one);
+        // 9 · each tab has its own zoom.
+        assert_eq!((active_tab().zoom, page_zoom(&root), zoom_title(&root)), (1., 1., String::new()));
         let second_page = find(&root, "browser-page").subviews().firstObject().unwrap();
         let mut tabs = Vec::new();
         find_all(&root, "browser-tab", &mut tabs);
         assert_eq!(tabs.len(), 2);
+        // 10 · the active tab shows its close button; another does under the pointer.
+        let closes = tab_closes(&root);
+        assert_eq!((closes[0].alphaValue(), closes[1].alphaValue()), (0., 1.));
+        let first_cell = tabs[0].superview().unwrap();
+        let pointer = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::MouseMoved, NSPoint::new(0., 0.), NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 0, 0.,
+        ).expect("pointer event");
+        let _: () = msg_send![&first_cell, mouseEntered: &*pointer];
+        assert_eq!((closes[0].alphaValue(), closes[1].alphaValue()), (1., 1.));
+        shot(&root, "2-tabs");
+        let _: () = msg_send![&first_cell, mouseExited: &*pointer];
+        assert_eq!(closes[0].alphaValue(), 0.);
+        // A click on the tab itself, beside its name, selects it.
+        let _: () = msg_send![&first_cell, mouseDown: &*pointer];
+        assert_eq!(state().active, 0);
+        click(&tabs[1]);
+        assert_eq!(state().active, 1);
         click(&tabs[0]);
         assert_eq!(state().active, 0);
+        assert_eq!((active_tab().zoom, page_zoom(&root), zoom_title(&root)), (1.1, 1.1, "110%".to_owned()));
         assert_eq!(address_text(&address), two);
         let first_page = find(&root, "browser-page").subviews().firstObject().unwrap();
         assert_eq!(find(&root, "browser-page").subviews().len(), 1);
@@ -426,10 +599,17 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         click(&find(&root, "browser-new-tab"));
         go(&address, "세포 호흡");
         assert_eq!(active_tab().url, "https://www.google.com/search?q=%EC%84%B8%ED%8F%AC+%ED%98%B8%ED%9D%A1");
-        let mut closes = Vec::new();
-        find_all(&root, "browser-tab-close", &mut closes);
+        let closes = tab_closes(&root);
         assert_eq!(closes.len(), 3);
         click(&closes[2]);
+        assert_eq!((state().tabs.len(), state().active), (2, 1));
+        // 8 · a shortcut on the start page opens its site in that tab.
+        click(&find(&root, "browser-new-tab"));
+        assert!(!start.isHidden());
+        click(&shortcuts[2]);
+        assert_eq!(active_tab().url, "https://ko.wikipedia.org/");
+        assert!(start.isHidden());
+        click(&tab_closes(&root)[2]);
         assert_eq!((state().tabs.len(), state().active), (2, 1));
         click(&tabs[0]);
 
@@ -467,6 +647,7 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         // 7 · a second process restores the tabs, the side and the ratio.
         let saved = state();
         assert_eq!((saved.open, saved.side, saved.tabs.len(), saved.active), (true, Side::Left, 2, 0));
+        assert_eq!((saved.tabs[0].zoom, saved.tabs[1].zoom), (1.1, 1.));
         assert_eq!(saved.ratio, ratio);
         let stored: Option<Retained<NSString>> = msg_send![&defaults(), stringForKey: &*NSString::from_str(KEY)];
         assert_eq!(Saved::from_json(&stored.expect("saved state").to_string()), saved);
@@ -498,10 +679,11 @@ scrollY,box.scrollTop].join(' ');});</script>").unwrap();
         }
         assert_eq!(state().tabs, vec![browser_layout::SavedTab::default()]);
         assert_eq!(find_all_count(&root, "browser-tab"), 1);
+        assert!(!start.isHidden() && find(&root, "browser-zoom").isHidden(), "the last tab closed leaves a start page");
         assert!(find(&root, "browser-page").subviews().is_empty());
 
         let name = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
         let _: () = msg_send![&defaults(), removePersistentDomainForName: &*NSString::from_str(&name)];
-        println!("PASS: toggle and swap left of +, swap enabled only while open; split, divider drag and minimums; side swap from the title bar and the pane; pane close button; address, search, back/forward/reload; tabs add/switch/close; panes narrow with the sidebars at 1280pt and 1100pt; state restored in a second process; note text and selection kept.");
+        println!("PASS: toggle and swap left of +, swap enabled only while open; split, divider drag and minimums; side swap from the title bar and the pane; pane close button; address, search, back/forward/reload; tabs add/switch/close; panes narrow with the sidebars at 1280pt and 1100pt; state restored in a second process; note text and selection kept; tab band across the top of the card; start page with search and shortcuts on an empty tab; ⌘+/⌘=/⌘−/⌘0 zoom in the pane only, per tab, restored; tab close buttons on the active and hovered tab.");
     }
 }
