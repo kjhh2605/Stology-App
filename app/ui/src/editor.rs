@@ -20,7 +20,7 @@ use std::{
 #[path = "hidden_atoms.rs"]
 mod hidden_atoms;
 #[path = "code_highlight.rs"]
-mod code_highlight;
+pub(crate) mod code_highlight;
 use code_highlight::CODE_LANGUAGES;
 #[path = "image_edit.rs"]
 mod image_edit;

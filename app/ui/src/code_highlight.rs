@@ -184,6 +184,27 @@ pub fn infer_language(source: &str) -> Option<&'static str> {
     }) {
         return Some("bash");
     }
+    // Java before TypeScript: `interface`, `enum` and `implements` are shared,
+    // but a dotted import or package line and `public class` are Java's own.
+    let dotted = |path: &str| {
+        let path = path.trim_end_matches(".*");
+        path.contains('.')
+            && path.split('.').all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    if lines.iter().any(|line| {
+        line.strip_prefix("package ")
+            .or_else(|| line.strip_prefix("import static "))
+            .or_else(|| line.strip_prefix("import "))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .is_some_and(dotted)
+            || ["class ", "final class ", "abstract class ", "interface ", "enum ", "record ", "static void main("]
+                .iter()
+                .any(|rest| line.strip_prefix("public ").is_some_and(|line| line.starts_with(rest)))
+    }) {
+        return Some("java");
+    }
     let words: Vec<_> = source
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .collect();
@@ -402,12 +423,53 @@ fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowSt
     block
 }
 
+/// A block's colours, from the cache when the same fence info and text were
+/// highlighted before.
+fn cached_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowStr<'_>, Range<usize>)]) -> std::rc::Rc<Highlighted> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    info.hash(&mut hasher);
+    for (code, bytes) in fragments {
+        code.as_ref().hash(&mut hasher);
+        (source.get(bytes.clone()) == Some(code.as_ref())).hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let known = HIGHLIGHTED.with(|blocks| blocks.borrow().get(&key).cloned())
+        .filter(|known| known.lengths.iter().copied().eq(fragments.iter().map(|(code, _)| code.len())));
+    known.unwrap_or_else(|| {
+        let fresh = std::rc::Rc::new(highlight_block(source, info, fragments));
+        HIGHLIGHTED.with(|blocks| {
+            let mut blocks = blocks.borrow_mut();
+            if blocks.len() >= HIGHLIGHT_CACHE_BLOCKS {
+                blocks.clear();
+            }
+            blocks.insert(key, fresh.clone());
+        });
+        fresh
+    })
+}
+
+/// Colours of one code block's text by its fence info, for read-only views
+/// such as chat answers. Ranges are UTF-8 offsets into `code`, adjacent runs
+/// of one colour merged. Unknown languages and Plain Text yield nothing.
+pub fn highlight_code(info: &str, code: &str) -> Vec<HighlightSpan> {
+    let fragments = [(pulldown_cmark::CowStr::Borrowed(code), 0..code.len())];
+    let mut result = Vec::<HighlightSpan>::new();
+    for (_, bytes, rgb) in &cached_block(code, info, &fragments).spans {
+        if let Some(last) = result.last_mut().filter(|last| last.bytes.end == bytes.start && last.rgb == *rgb) {
+            last.bytes.end = bytes.end;
+        } else {
+            result.push(HighlightSpan { bytes: bytes.clone(), rgb: *rgb });
+        }
+    }
+    result
+}
+
 /// Highlight recognized fenced languages, inferring only unlabelled blocks.
 /// Explicit Plain Text and unknown languages retain neutral monospace styling.
 /// Markdown parsing prevents inline code and longer nested fences from being
 /// mistaken for separate blocks; UTF-8 offsets always refer to original source.
 pub fn highlight_markdown(source: &str) -> Vec<HighlightSpan> {
-    use std::hash::{Hash, Hasher};
     let mut result = Vec::<HighlightSpan>::new();
     let mut block: Option<(String, Vec<(pulldown_cmark::CowStr<'_>, Range<usize>)>)> = None;
     for (event, bytes) in super::parse(source).into_offset_iter() {
@@ -424,26 +486,7 @@ pub fn highlight_markdown(source: &str) -> Vec<HighlightSpan> {
                 let Some((info, fragments)) = block.take() else {
                     continue;
                 };
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                info.hash(&mut hasher);
-                for (code, bytes) in &fragments {
-                    code.as_ref().hash(&mut hasher);
-                    (source.get(bytes.clone()) == Some(code.as_ref())).hash(&mut hasher);
-                }
-                let key = hasher.finish();
-                let known = HIGHLIGHTED.with(|blocks| blocks.borrow().get(&key).cloned())
-                    .filter(|known| known.lengths.iter().copied().eq(fragments.iter().map(|(code, _)| code.len())));
-                let colours = known.unwrap_or_else(|| {
-                    let fresh = std::rc::Rc::new(highlight_block(source, &info, &fragments));
-                    HIGHLIGHTED.with(|blocks| {
-                        let mut blocks = blocks.borrow_mut();
-                        if blocks.len() >= HIGHLIGHT_CACHE_BLOCKS {
-                            blocks.clear();
-                        }
-                        blocks.insert(key, fresh.clone());
-                    });
-                    fresh
-                });
+                let colours = cached_block(source, &info, &fragments);
                 for (index, range, rgb) in &colours.spans {
                     let start = fragments[*index].1.start;
                     let bytes = start + range.start..start + range.end;
@@ -516,6 +559,13 @@ mod tests {
             Some("javascript")
         );
         assert_eq!(infer_language("#!/bin/bash\necho hello"), Some("bash"));
+        assert_eq!(
+            infer_language("import org.jspecify.annotations.NullMarked;\n\n@NullMarked\npublic class UserService {}"),
+            Some("java")
+        );
+        assert_eq!(infer_language("public interface Shape { double area(); }"), Some("java"));
+        assert_eq!(infer_language("package com.example;"), Some("java"));
+        assert_eq!(infer_language("export interface Shape { area(): number }"), Some("typescript"));
         assert_eq!(infer_language("SELECT name FROM people"), Some("sql"));
         assert_eq!(infer_language("name: value"), Some("yaml"));
         assert_eq!(

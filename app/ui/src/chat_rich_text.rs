@@ -34,11 +34,55 @@ pub fn content(source: &str) -> String {
         }
         other => other,
     });
-    let mut events: Vec<Event> = events.collect();
+    let mut events = highlight_code_blocks(events);
     mark_wide_ordered_lists(&mut events);
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
     out
+}
+/// 펜스 코드 블록을 언어에 맞게 색칠한 HTML로 바꾼다. 언어가 없으면 내용으로 추정하고,
+/// 모르는 언어와 일반 텍스트는 색 없이 둔다. 다이어그램 원문은 이미 바뀌어 지나간다.
+fn highlight_code_blocks<'a>(events: impl Iterator<Item = Event<'a>>) -> Vec<Event<'a>> {
+    let mut out = Vec::new();
+    let mut block: Option<(String, String)> = None;
+    for event in events {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => block = Some((info.into_string(), String::new())),
+            Event::Text(text) if block.is_some() => block.as_mut().unwrap().1.push_str(&text),
+            Event::End(TagEnd::CodeBlock) if block.is_some() => {
+                let (info, code) = block.take().unwrap();
+                out.push(Event::Html(code_block_html(&info, &code).into()));
+            }
+            other => out.push(other),
+        }
+    }
+    // 스트리밍 중에는 닫히지 않은 블록이 없지만(파서가 문서 끝에서 닫는다) 혹시 남으면 글로 둔다.
+    if let Some((info, code)) = block { out.push(Event::Html(code_block_html(&info, &code).into())); }
+    out
+}
+fn code_block_html(info: &str, code: &str) -> String {
+    use crate::editor::code_highlight::{canonical_language, effective_language, highlight_code, CODE_LANGUAGES};
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let language = if info.trim().is_empty() { effective_language(info, code) } else { canonical_language(info) };
+    // 언어 이름은 블록 위에 고정해 두고, 가로로 긴 코드만 그 아래에서 스크롤한다.
+    // 목록에 없는 언어는 답변에 적힌 이름을 그대로 보이고, 일반 텍스트는 이름을 달지 않는다.
+    let (class, label) = if language == "text" {
+        (String::new(), String::new())
+    } else {
+        let name = CODE_LANGUAGES.iter().find(|(id, _)| *id == language).map_or(language.as_str(), |(_, title)| *title);
+        (format!(" class=\"language-{}\"", escape(&language)), format!("<div class=\"code-language\">{}</div>", escape(name)))
+    };
+    let mut html = format!("<div class=\"code\">{label}<pre><code{class}>");
+    let mut at = 0;
+    for span in highlight_code(info, code) {
+        if span.bytes.start > at { html.push_str(&escape(&code[at..span.bytes.start])); }
+        let [r, g, b] = span.rgb;
+        html.push_str(&format!("<span style=\"color:#{r:02x}{g:02x}{b:02x}\">{}</span>", escape(&code[span.bytes.clone()])));
+        at = span.bytes.end;
+    }
+    html.push_str(&escape(&code[at..]));
+    html.push_str("</code></pre></div>\n");
+    html
 }
 /// 글에 그대로 적힌 http(s) 주소의 범위. 한글 조사나 문장 부호가 바로 붙는 일이 많아
 /// 주소는 ASCII 글자에서 끝나고, 끝의 문장 부호와 짝 없는 닫는 괄호는 뺀다.
@@ -129,7 +173,7 @@ fn shell() -> String {
     format!(r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-stology'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"><style>
 html,body{{margin:0;padding:0;background:transparent;color:#252735;font:13px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}}
 #answer{{display:flow-root}}p{{margin:0 0 10px}}h1,h2,h3,h4,h5,h6{{line-height:1.4;margin:16px 0 8px;font-weight:700}}h1{{font-size:20px}}h2{{font-size:17px}}h3{{font-size:15px}}h4,h5,h6{{font-size:13px}}#answer>:first-child{{margin-top:0}}#answer>:last-child{{margin-bottom:0}}
-ul,ol{{padding-left:22px;margin:8px 0}}ol.digits-2{{padding-left:30px}}ol.digits-3{{padding-left:38px}}li{{margin:4px 0}}li>p{{margin:0}}blockquote{{border-left:3px solid #a6a3d7;margin:10px 0;padding:2px 10px;color:#626274}}code{{font:12px/1.6 ui-monospace,monospace;background:#ececf4;padding:2px 4px;border-radius:4px}}pre{{background:#eeeef5;border-radius:8px;padding:10px;overflow:auto;white-space:pre;margin:10px 0}}pre code{{padding:0;background:none}}table{{border-collapse:collapse;font-size:12px;width:100%;margin:10px 0}}th,td{{border:1px solid #d8d8e6;padding:6px;text-align:left;min-width:32px}}th{{background:#eeeef6}}hr{{border:0;border-top:1px solid #d8d8e6;margin:14px 0}}.link{{color:#5554a0}}.diagram{{overflow:auto;margin:10px 0;padding:8px;background:#f7f7fc;border-radius:8px}}.diagram svg{{max-width:100%;height:auto;display:block;margin:auto}}summary{{color:#777;font-size:11px;cursor:pointer}}.notice{{font-size:11px;color:#777}}
+ul,ol{{padding-left:22px;margin:8px 0}}ol.digits-2{{padding-left:30px}}ol.digits-3{{padding-left:38px}}li{{margin:4px 0}}li>p{{margin:0}}blockquote{{border-left:3px solid #a6a3d7;margin:10px 0;padding:2px 10px;color:#626274}}code{{font:12px/1.6 ui-monospace,monospace;background:#ececf4;padding:2px 4px;border-radius:4px}}pre{{background:#eeeef5;border-radius:8px;padding:10px;overflow:auto;white-space:pre;margin:10px 0}}pre code{{padding:0;background:none}}.code{{background:#eeeef5;border-radius:8px;margin:10px 0}}.code>pre{{margin:0;background:none}}.code-language{{font:600 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;color:#7b7a92;padding:9px 10px 0}}.code-language+pre{{padding-top:7px}}table{{border-collapse:collapse;font-size:12px;width:100%;margin:10px 0}}th,td{{border:1px solid #d8d8e6;padding:6px;text-align:left;min-width:32px}}th{{background:#eeeef6}}hr{{border:0;border-top:1px solid #d8d8e6;margin:14px 0}}.link{{color:#5554a0}}.diagram{{overflow:auto;margin:10px 0;padding:8px;background:#f7f7fc;border-radius:8px}}.diagram svg{{max-width:100%;height:auto;display:block;margin:auto}}summary{{color:#777;font-size:11px;cursor:pointer}}.notice{{font-size:11px;color:#777}}
 a.link{{text-decoration:none;cursor:pointer}}a.link:hover{{text-decoration:underline}}
 </style></head><body><main id="answer"></main><script nonce="stology">{}</script><script nonce="stology">{}</script></body></html>"#,
         include_str!("../../assets/chat/mermaid.min.js").replace("</script", "<\\/script"), include_str!("chat_rich_text.js"))
@@ -335,5 +379,22 @@ mod tests {
     #[test] fn unfinished_fence_and_unicode_survive() {
         assert!(content("```mermaid\n한글 <노드>").contains("한글 &lt;노드&gt;"));
         assert!(content("```rust\nlet a = 1;\n```").contains("language-rust"));
+    }
+    #[test] fn fenced_code_is_coloured_by_language() {
+        let rust = content("```rs\nfn main() { let a = \"<b>\"; }\n```\n");
+        assert!(rust.contains("class=\"language-rust\""), "{rust}");
+        assert!(rust.contains("<span style=\"color:#"), "{rust}");
+        assert!(rust.contains("&lt;b&gt;") && !rust.contains("<b>"), "{rust}");
+        let plain = content("```text\nfn main() {}\n```\n");
+        assert!(!plain.contains("<span style") && plain.contains("<pre><code>fn main() {}"), "{plain}");
+        assert!(rust.contains("<div class=\"code-language\">Rust</div>"), "{rust}");
+        assert!(!plain.contains("code-language"), "{plain}");
+        let guessed = content("```\nimport org.jspecify.annotations.NullMarked;\npublic class A {}\n```\n");
+        assert!(guessed.contains("<div class=\"code-language\">Java</div>"), "{guessed}");
+        let unknown = content("```nosuchlang\n<x>\n```\n");
+        assert!(!unknown.contains("<span style") && unknown.contains("&lt;x&gt;"), "{unknown}");
+        assert!(unknown.contains("<div class=\"code-language\">nosuchlang</div>"), "{unknown}");
+        let inline = content("`let a = 1;`");
+        assert!(!inline.contains("<span style"), "{inline}");
     }
 }
