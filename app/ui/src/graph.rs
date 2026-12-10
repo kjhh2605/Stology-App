@@ -49,6 +49,16 @@ const DIM: u32 = 0xc9cede;
 const EDGE: u32 = 0x8b93a8;
 const EDGE_HIGHLIGHT: u32 = 0x5b53e8;
 const INK: u32 = 0x1c1e2e;
+/// A concept gains one colour step per material up to this many; concepts
+/// with more are drawn like this many.
+const MATERIAL_STEPS: usize = 20;
+/// A concept with a single material is almost this grey, keeping `FAINT_HUE`
+/// of its own colour. Darker than `DIM`, so dimming it is still visible.
+const FAINT: u32 = 0xa6abba;
+const FAINT_HUE: f64 = 0.1;
+/// Share of displayed brightness removed at the last step. Deeper than this,
+/// a unit's orange reads as another unit's brown.
+const DEEPEST: f64 = 0.28;
 
 fn srgb(hex: u32) -> [f64; 3] {
     [
@@ -81,6 +91,19 @@ fn mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
         a[2] + (b[2] - a[2]) * t,
     ]
 }
+/// Colour step of a concept, 0 to 1: one step per material from the first
+/// to the `MATERIAL_STEPS`th. A concept with no evidence is drawn like one.
+fn material_depth(materials: usize) -> f64 {
+    (materials.clamp(1, MATERIAL_STEPS) - 1) as f64 / (MATERIAL_STEPS - 1) as f64
+}
+/// Linear resting colour of a concept from its sRGB hue: nearly grey with one
+/// material, the deepened hue with `MATERIAL_STEPS` or more. Mixed in display
+/// gamma so the steps look evenly spaced.
+fn material_color(hue: [f64; 3], materials: usize) -> [f64; 3] {
+    let deepest = hue.map(|v| v * (1. - DEEPEST));
+    let share = FAINT_HUE + (1. - FAINT_HUE) * material_depth(materials);
+    to_linear(mix3(srgb(FAINT), deepest, share))
+}
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -98,6 +121,9 @@ struct Node {
     keys: Vec<String>,
     degree: usize,
     unit: Option<String>,
+    /// Distinct materials that mention the concept.
+    materials: usize,
+    /// Resting colour: the unit or default hue at the step of `materials`.
     color: [f64; 3],
 }
 struct Link {
@@ -314,6 +340,32 @@ fn relation_label(data: &Value, a: &Value) -> String {
         }
     )
 }
+/// Distinct materials behind each concept. The subject layer lists them per
+/// concept; the material layer only has the evidence of its statements.
+fn material_counts(data: &Value) -> HashMap<&str, usize> {
+    let mut seen: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for c in data["concepts"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(listed)) = (c["id"].as_str(), c["materials"].as_array()) {
+            seen.entry(id)
+                .or_default()
+                .extend(listed.iter().filter_map(Value::as_str));
+        }
+    }
+    for a in data["assertions"].as_array().into_iter().flatten() {
+        let cited: Vec<&str> = a["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["material_id"].as_str())
+            .collect();
+        for end in [&a["subject"], &a["object"]] {
+            if let Some(id) = end.as_str() {
+                seen.entry(id).or_default().extend(cited.iter().copied());
+            }
+        }
+    }
+    seen.into_iter().map(|(id, m)| (id, m.len())).collect()
+}
 /// Replace the graph and compute its deterministic overview layout.
 fn load(s: &mut State, data: Value) {
     s.data = data;
@@ -321,7 +373,7 @@ fn load(s: &mut State, data: Value) {
     s.links.clear();
     s.index.clear();
     let subject = s.data["layer"] == "subject";
-    let default_color = to_linear(srgb(ACTIVE));
+    let default_color = srgb(ACTIVE);
     let unit_colors: HashMap<&str, [f64; 3]> = s.data["units"]
         .as_array()
         .into_iter()
@@ -329,13 +381,14 @@ fn load(s: &mut State, data: Value) {
         .filter_map(|u| {
             Some((
                 u["id"].as_str()?,
-                to_linear(unit_color(u["position"].as_u64()? as usize)),
+                unit_color(u["position"].as_u64()? as usize),
             ))
         })
         .collect();
     if !subject {
         s.unit_focus.clear();
     }
+    let materials = material_counts(&s.data);
     for c in s.data["concepts"].as_array().into_iter().flatten() {
         let Some(id) = c["id"].as_str() else {
             continue;
@@ -355,15 +408,19 @@ fn load(s: &mut State, data: Value) {
         );
         s.index.insert(id.to_owned(), s.nodes.len());
         let unit = if subject { c["unit"].as_str() } else { None };
-        let color = unit
-            .and_then(|id| unit_colors.get(id).copied())
-            .unwrap_or(default_color);
+        let materials = materials.get(id).copied().unwrap_or(0);
+        let color = material_color(
+            unit.and_then(|id| unit_colors.get(id).copied())
+                .unwrap_or(default_color),
+            materials,
+        );
         s.nodes.push(Node {
             id: id.to_owned(),
             name,
             keys,
             degree: 0,
             unit: unit.map(str::to_owned),
+            materials,
             color,
         });
     }
@@ -2939,6 +2996,7 @@ pub fn debug_snapshot(node: &str) -> Value {
             "y": screen.map(|p| p.y),
             "scale": i.map(|i| s.scale[i]),
             "color": i.map(|i| s.color[i][0]),
+            "materials": i.map(|i| s.nodes[i].materials),
             "home": i.map(|i| (s.now[i] - s.goal[i]).length()),
             "floating": i.map(|i| s.float_offset[i].length()),
             "label": i.map(|i| s.label_alpha[i]),
@@ -3021,11 +3079,85 @@ mod tests {
     #[test]
     fn subject_units_use_position_colors_and_leave_unassigned_nodes_unchanged() {
         let s = subject_sample();
-        assert_eq!(s.color_goal[node(&s, "a")], to_linear(unit_color(0)));
-        assert_eq!(s.color_goal[node(&s, "b")], to_linear(unit_color(1)));
+        assert_eq!(s.color_goal[node(&s, "a")], material_color(unit_color(0), 1));
+        assert_eq!(s.color_goal[node(&s, "b")], material_color(unit_color(1), 1));
         assert_ne!(s.color_goal[node(&s, "a")], s.color_goal[node(&s, "b")]);
-        assert_eq!(s.color_goal[node(&s, "c")], to_linear(srgb(ACTIVE)));
+        assert_eq!(s.color_goal[node(&s, "c")], material_color(srgb(ACTIVE), 1));
         assert_eq!(unit_color(0), unit_color(10));
+    }
+
+    #[test]
+    fn each_material_deepens_a_concept_by_one_step_up_to_twenty() {
+        // Material layer: counted from the evidence of each concept's statements.
+        let mut data = sample().data;
+        data["assertions"][0]["evidence"] = json!([{"material_id":"m1"},{"material_id":"m2"},{"material_id":"m2"}]);
+        data["assertions"][1]["evidence"] = json!([{"material_id":"m3"}]);
+        data["assertions"][2]["evidence"] = json!([{"material_id":"m1"}]);
+        data["assertions"][3]["evidence"] = json!([{"material_id":"m4"}]);
+        let mut s = State::default();
+        load(&mut s, data.clone());
+        let count = |s: &State, id: &str| s.nodes[node(s, id)].materials;
+        assert_eq!([count(&s, "a"), count(&s, "b"), count(&s, "c"), count(&s, "d")], [4, 3, 1, 1]);
+        let color = |s: &State, id: &str| s.color_goal[node(s, id)];
+        assert_eq!(color(&s, "a"), material_color(srgb(ACTIVE), 4));
+        assert_eq!(color(&s, "b"), material_color(srgb(ACTIVE), 3));
+        assert_eq!(color(&s, "c"), color(&s, "d"));
+        assert_ne!(color(&s, "a"), color(&s, "b"));
+
+        // Subject layer: the listed materials count, in the unit's hue. The
+        // step does not depend on how many materials other concepts have.
+        data["layer"] = json!("subject");
+        data["units"] = json!([{"id":"first","position":0}]);
+        for a in data["assertions"].as_array_mut().unwrap() {
+            a["evidence"] = json!([]);
+        }
+        let many = (0..30).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        data["concepts"][0]["unit"] = json!("first");
+        data["concepts"][0]["materials"] = json!(["m1", "m2"]);
+        data["concepts"][1]["unit"] = json!("first");
+        data["concepts"][1]["materials"] = json!(many);
+        let mut s = State::default();
+        load(&mut s, data);
+        assert_eq!([count(&s, "a"), count(&s, "b"), count(&s, "c")], [2, 30, 0]);
+        assert_eq!(color(&s, "a"), material_color(unit_color(0), 2));
+        assert_eq!(color(&s, "b"), material_color(unit_color(0), 20));
+        assert_eq!(color(&s, "c"), material_color(srgb(ACTIVE), 1));
+        // Dimming for selection still starts from the stepped colour.
+        s.selected_node = Some(node(&s, "c"));
+        apply_highlight(&mut s);
+        assert_eq!(color(&s, "a"), mix3(material_color(unit_color(0), 2), to_linear(srgb(DIM)), 0.65));
+    }
+
+    #[test]
+    fn material_colour_runs_from_nearly_grey_to_the_deepened_hue() {
+        assert_eq!(material_depth(0), 0.);
+        assert_eq!(material_depth(1), 0.);
+        assert_eq!(material_depth(20), 1.);
+        assert_eq!(material_depth(500), 1.);
+        // Twenty equal steps, one per material.
+        for n in 1..20 {
+            assert!((material_depth(n + 1) - material_depth(n) - 1. / 19.).abs() < 1e-12);
+        }
+        let apart = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).abs()).sum::<f64>();
+        let luminance = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        for hue in (0..10).map(unit_color).chain([srgb(ACTIVE)]) {
+            // One material: close to the grey, far from the hue.
+            let faint = material_color(hue, 1);
+            let grey = to_linear(srgb(FAINT));
+            assert!((0..3).all(|i| (faint[i] - grey[i]).abs() < 0.1), "{hue:?}");
+            assert_eq!(material_color(hue, 0), faint);
+            // Twenty or more: the hue itself, darkened without a hue shift.
+            let deepest = material_color(hue, 20);
+            assert_eq!(material_color(hue, 99), deepest);
+            let expected = to_linear(hue.map(|v| v * (1. - DEEPEST)));
+            assert!((0..3).all(|i| (deepest[i] - expected[i]).abs() < 1e-12));
+            // Every step is darker and nearer the deepest colour than the one before.
+            for n in 1..20 {
+                let (a, b) = (material_color(hue, n), material_color(hue, n + 1));
+                assert!(luminance(b) < luminance(a), "{hue:?} {n}");
+                assert!(apart(b, deepest) < apart(a, deepest), "{hue:?} {n}");
+            }
+        }
     }
 
     #[test]
@@ -3033,7 +3165,7 @@ mod tests {
         let old = sample();
         assert_eq!(old.nodes.len(), 4);
         assert_eq!(old.links.len(), 4);
-        assert!(old.nodes.iter().all(|node| node.color == to_linear(srgb(ACTIVE))));
+        assert!(old.nodes.iter().all(|node| node.color == material_color(srgb(ACTIVE), 1)));
         assert!(old.links.iter().all(|link| !link.inferred && link_visible(&old, link)));
         for layer in [Value::Null, json!("material")] {
             let mut data = subject_sample().data;
@@ -3213,8 +3345,8 @@ mod tests {
         let b = node(&s, "b");
         assert!(s.floating[b] && !s.floating[c]);
         assert_eq!(s.eyebrow[b], "¬ 생성 · 조건 · 생성");
-        assert_eq!(s.color_goal[b], to_linear(srgb(ACTIVE)));
-        assert_ne!(s.color_goal[c], to_linear(srgb(ACTIVE)));
+        assert_eq!(s.color_goal[b], s.nodes[b].color);
+        assert_ne!(s.color_goal[c], s.nodes[c].color);
     }
     #[test]
     fn parallel_reverse_and_self_relations_stay_apart_and_pickable() {
@@ -3433,7 +3565,7 @@ mod tests {
         let (a, b, c) = (node(&s, "a"), node(&s, "b"), node(&s, "c"));
         s.hovered = Some(a);
         apply_highlight(&mut s);
-        let lit = to_linear(srgb(ACTIVE));
+        let lit = material_color(srgb(ACTIVE), 1);
         assert_eq!(s.color_goal[a], lit);
         assert_eq!(s.color_goal[b], lit);
         assert_eq!(s.color_goal[c], mix3(lit, to_linear(srgb(DIM)), 0.55));

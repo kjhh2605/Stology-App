@@ -7,7 +7,7 @@ mod font;
 mod graph;
 #[path = "support/graphs.rs"]
 mod graphs;
-use graphs::{biology, dense};
+use graphs::{biology, dense, sourced};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 const WIDTH: f64 = 780.;
@@ -109,6 +109,14 @@ fn main() {
         graph::select("n000");
         graph::settle_now();
         save(&out, "10-dense-focus");
+
+        // One colour step per material: nearly grey at one, deepest from twenty.
+        graph::update(sourced());
+        graph::settle_now();
+        save(&out, "11-material-depth");
+        graph::select("c09");
+        graph::settle_now();
+        save(&out, "12-material-depth-focus");
         graph::dispose();
     }
 }

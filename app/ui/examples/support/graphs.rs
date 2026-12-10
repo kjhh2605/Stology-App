@@ -67,3 +67,28 @@ pub fn dense() -> Value {
         "assertions": assertions
     })
 }
+
+/// A subject map whose concepts are backed by 1 to 20 materials and more, in
+/// three units and unassigned, to judge the colour step of each material count.
+#[allow(dead_code)]
+pub fn sourced() -> Value {
+    let units = ["세포", "에너지", "유전"];
+    let counts = (1..=20).chain([25, 40, 1, 1]).collect::<Vec<usize>>();
+    let mut concepts = Vec::new();
+    let mut assertions = Vec::new();
+    for (i, count) in counts.into_iter().enumerate() {
+        let materials = (0..count).map(|m| format!("m{m}")).collect::<Vec<_>>();
+        let unit = (i % 4 < 3).then(|| format!("u{}", i % 4));
+        concepts.push(json!({"id": format!("c{i:02}"), "name": format!("자료 {count}개"), "unit": unit, "materials": materials}));
+        if i > 0 {
+            assertions.push(json!({"id": format!("s{i}"), "subject": format!("c{i:02}"), "object": format!("c{:02}", (i * 7 + 3) % i), "relation": "part", "evidence": []}));
+        }
+    }
+    json!({
+        "layer": "subject",
+        "units": units.iter().enumerate().map(|(i, name)| json!({"id": format!("u{i}"), "name": name, "position": i})).collect::<Vec<_>>(),
+        "concepts": concepts,
+        "relations": [{"id": "part", "label": "의 일부이다", "directed": true}],
+        "assertions": assertions
+    })
+}
