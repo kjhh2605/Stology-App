@@ -6119,13 +6119,16 @@ impl State {
         }
         // With the browser open the document area is shared: the sidebars give
         // way first, then the note and the browser narrow together.
+        // Every frame below is set on whole points, at rest and in motion:
+        // see `Plan::on_whole_points`.
         let plan = browser_layout::plan(size.width, self.sidebar_openness, self.left_width,
-            self.right_width, right_cover, browser::placement());
+            self.right_width, right_cover, browser::placement()).on_whole_points();
+        let (left_offset, right_offset) = (self.left_drag_offset.round(), self.right_drag_offset.round());
         let layout = plan.sidebars;
         let width = plan.note_width;
         let height = size.height - 28.;
         sidebar_resize::prepare_content_width(&self.left);
-        self.left_shell.setFrame(rect(layout.left_x - self.left_drag_offset, 14., layout.left_width, height));
+        self.left_shell.setFrame(rect(layout.left_x - left_offset, 14., layout.left_width, height));
         self.left.setFrame(rect(0., 0., layout.left_width, height));
         self.left_hide_veil.setFrame(self.left_shell.frame());
         self.left_hide_veil.setHidden(!self.left_drag_pending);
@@ -6152,7 +6155,7 @@ impl State {
         }
         self.resize_right_contents(height - 54.);
         sidebar_resize::prepare_content_width(&self.right);
-        self.right_shell.setFrame(rect(layout.right_x + self.right_drag_offset, 14., layout.right_width, height));
+        self.right_shell.setFrame(rect(layout.right_x + right_offset, 14., layout.right_width, height));
         self.right_hide_veil.setFrame(self.right_shell.frame());
         self.right_hide_veil.setHidden(!self.right_drag_pending);
         self.right_hide_arrow.setFrame(sidebar_hide::arrow_frame(
@@ -6166,7 +6169,7 @@ impl State {
         self.right.setFrame(rect(0., 0., layout.right_width, height - 54.));
         self.chat.layout(layout.right_width, height - 54.);
         self.layout_right_tabs(layout.right_width, height, false);
-        self.right_resizer.setFrame(rect(layout.right_x + self.right_drag_offset - sidebar_layout::RESIZE_WIDTH,
+        self.right_resizer.setFrame(rect(layout.right_x + right_offset - sidebar_layout::RESIZE_WIDTH,
             14., sidebar_layout::RESIZE_WIDTH, height));
         self.right_resizer.setHidden(!self.sidebar_open[1] || self.sidebar_motion.is_some());
         self._window.invalidateCursorRectsForView(&self.right_resizer);

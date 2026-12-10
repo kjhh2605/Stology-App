@@ -86,6 +86,36 @@ pub struct Plan {
     pub browser: Option<(Split, [f64; 2])>,
 }
 
+impl Plan {
+    /// The same plan on whole points. A frame set between pixels is rounded
+    /// again when AppKit lays the window out; the note's text is sized from
+    /// its clip view, and with the two a fraction apart its width creeps half
+    /// a point a pass, until the window stops the layout with an exception.
+    /// A panel that slides keeps one width while it moves; the document area
+    /// is rounded by its edges, so what touches still touches.
+    pub fn on_whole_points(mut self) -> Plan {
+        let span = |x: f64, width: f64| {
+            let start = x.round();
+            (start, ((x + width).round() - start).max(0.))
+        };
+        let sidebars = &mut self.sidebars;
+        sidebars.left_x = sidebars.left_x.round();
+        sidebars.left_width = sidebars.left_width.round();
+        sidebars.right_x = sidebars.right_x.round();
+        sidebars.right_width = sidebars.right_width.round();
+        (sidebars.center_x, sidebars.center_width) = span(sidebars.center_x, sidebars.center_width);
+        (self.note_x, self.note_width) = span(self.note_x, self.note_width);
+        self.note_insets = self.note_insets.map(f64::round);
+        if let Some((split, insets)) = &mut self.browser {
+            (split.note_x, split.note_width) = span(split.note_x, split.note_width);
+            (split.browser_x, split.browser_width) = span(split.browser_x, split.browser_width);
+            split.divider_x = split.divider_x.round();
+            *insets = insets.map(f64::round);
+        }
+        self
+    }
+}
+
 /// `right_cover` is the width a fixed panel over the right edge takes from the
 /// document, 0 when there is none. `browser` is its side and ratio when open.
 pub fn plan(
@@ -347,6 +377,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_plan_on_whole_points_stays_within_a_point_of_the_plan() {
+        let whole = |value: f64| value.fract() == 0.;
+        for window in [1100., 1328., 1512.5] {
+            for step in 0..=20 {
+                let open = step as f64 / 20.;
+                for openness in [[open, 1.], [1., open], [open, open * 0.37]] {
+                    for browser in [None, Some((Side::Left, 0.5806451612903226)), Some((Side::Right, 0.31))] {
+                        let exact = plan(window, openness, 196., 450.796875, 0., browser);
+                        let p = exact.on_whole_points();
+                        assert!(p.note_width >= 0. && p.sidebars.center_width >= 0.);
+                        let mut pairs = vec![
+                            (p.sidebars.left_x, exact.sidebars.left_x), (p.sidebars.left_width, exact.sidebars.left_width),
+                            (p.sidebars.right_x, exact.sidebars.right_x), (p.sidebars.right_width, exact.sidebars.right_width),
+                            (p.sidebars.center_x, exact.sidebars.center_x), (p.sidebars.center_width, exact.sidebars.center_width),
+                            (p.note_x, exact.note_x), (p.note_width, exact.note_width),
+                            (p.note_insets[0], exact.note_insets[0]), (p.note_insets[1], exact.note_insets[1]),
+                        ];
+                        if let (Some((s, insets)), Some((e, exact_insets))) = (p.browser, exact.browser) {
+                            pairs.extend([(s.note_x, e.note_x), (s.note_width, e.note_width), (s.browser_x, e.browser_x),
+                                (s.browser_width, e.browser_width), (s.divider_x, e.divider_x),
+                                (insets[0], exact_insets[0]), (insets[1], exact_insets[1])]);
+                            // The panes still meet the divider.
+                            let (first, second) = if s.note_x < s.browser_x {
+                                ((s.note_x, s.note_width), s.browser_x)
+                            } else {
+                                ((s.browser_x, s.browser_width), s.note_x)
+                            };
+                            assert_eq!(first.0 + first.1, s.divider_x, "{window} {openness:?} {browser:?}");
+                            assert_eq!(s.divider_x + DIVIDER_WIDTH, second, "{window} {openness:?} {browser:?}");
+                        }
+                        for (rounded, was) in pairs {
+                            assert!(whole(rounded) && (rounded - was).abs() <= 1., "{rounded} from {was}: {window} {openness:?} {browser:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A sliding sidebar keeps its width from frame to frame.
+        let widths: Vec<f64> = (0..=20).map(|step| plan(1328., [step as f64 / 20., 1.], 196.4, 450.796875, 0., None).on_whole_points().sidebars.left_width).collect();
+        assert!(widths.iter().all(|width| *width == 196.), "{widths:?}");
     }
 
     #[test]
