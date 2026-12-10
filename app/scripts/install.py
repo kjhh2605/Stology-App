@@ -10,7 +10,8 @@ import tempfile
 import sys
 
 
-DESTINATION = Path("/Applications/Stology Local.app")
+DESTINATION = Path("/Applications/Stology.app")
+LEGACY_DESTINATION = Path("/Applications/Stology Local.app")
 
 
 def executable_path(pid):
@@ -33,7 +34,7 @@ def destination_running():
     for pid in processes.stdout.split():
         executable = executable_path(int(pid))
         # Unknown paths remain blocking. A separate demo/QA bundle is not replaced.
-        if executable is None or executable.resolve().is_relative_to(DESTINATION.resolve()):
+        if executable is None or any(executable.resolve().is_relative_to(path.resolve()) for path in (DESTINATION, LEGACY_DESTINATION)):
             return True
     return False
 
@@ -45,7 +46,7 @@ def require_destination_idle():
 
 def install():
     root = Path(__file__).resolve().parent.parent
-    source = root / "dist/Stology Local.app"
+    source = root / "dist/Stology.app"
     destination = DESTINATION
     require_destination_idle()
     info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
@@ -55,7 +56,7 @@ def install():
     if destination.is_symlink():
         raise RuntimeError("설치 대상이 심볼릭 링크입니다. 기존 경로를 보존했습니다.")
     staging = Path(tempfile.mkdtemp(prefix=".stology-install-", dir="/Applications"))
-    incoming = staging / "Stology Local.app"
+    incoming = staging / "Stology.app"
     previous = staging / "previous.app"
     try:
         subprocess.run(["ditto", str(source), str(incoming)], check=True)
@@ -65,13 +66,16 @@ def install():
         # the user opened while that work was running.
         if destination_running():
             raise RuntimeError("준비 중 앱이 실행되어 설치를 중단했습니다. 앱 종료 후 다시 설치하세요.")
-        if destination.exists():
-            os.replace(destination, previous)
+        replaced = destination if destination.exists() else LEGACY_DESTINATION
+        if replaced.is_symlink():
+            raise RuntimeError("기존 앱 경로가 심볼릭 링크입니다. 기존 경로를 보존했습니다.")
+        if replaced.exists():
+            os.replace(replaced, previous)
         try:
             os.replace(incoming, destination)
         except BaseException:
             if previous.exists():
-                os.replace(previous, destination)
+                os.replace(previous, replaced)
             raise
         print(f"설치 완료: {destination}\nDock 또는 Applications에서 이 앱을 실행하세요.")
     finally:

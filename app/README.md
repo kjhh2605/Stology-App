@@ -2,7 +2,7 @@
 
 개인 자료를 Markdown으로 저장하고, 원본 자료를 구독 공급자로 분석해 개념·관계·근거를 탐색하는 Apple Silicon Mac 앱이다.
 
-- 빌드 산출물: `dist/Stology Local.app`, 설치 이미지: `dist/Stology-Local-arm64.dmg`
+- 빌드 산출물: `dist/Stology.app`, 설치 이미지: `dist/Stology-Local-arm64.dmg`
 - 제품 정책: [docs/product-policy.md](docs/product-policy.md)
 - 단축키와 Markdown 입력: [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md)
 - 노트 이미지·다이어그램: [docs/note-images.md](docs/note-images.md)
@@ -12,7 +12,7 @@
 
 ## 설치·첫 실행
 
-1. `Stology-Local-arm64.dmg`를 열고 `Stology Local.app`을 Applications로 옮긴다.
+1. `Stology-Local-arm64.dmg`를 열고 `Stology.app`을 Applications로 옮긴다.
 2. 앱을 연다. 개발용 빌드는 Developer ID로 서명하지만 공증하지 않는다. macOS가 실행을 막으면 앱 출처를 확인한 뒤 시스템 설정 → 개인정보 보호 및 보안에서 해당 앱의 열기 허용을 사용한다. Gatekeeper를 시스템 전체에서 해제하지 않는다. 공개 배포본은 별도 절차로 공증한다.
 3. 과목을 만들고 중앙에서 작성한다. 첫 저장은 제목·폴더를 선택한다. 저장 전 초안은 작성 중에 보관된다. 자료 폴더 우클릭 → 새 노트는 그 폴더에 즉시 파일을 만들고 중앙에서 작성하며, 빈 파일도 유지한다.
 4. 구독 계정 연결에서 Codex 또는 Claude를 선택한다. 공식 CLI가 없다면 선택한 공급자의 설치 절차를 진행한다. 브라우저 인증은 공식 계정 화면에서 수행한다.
@@ -32,7 +32,7 @@ Apple Silicon Mac, Xcode Command Line Tools, Rust/Cargo와 Stology 팀의 Develo
 이 Mac의 사용 앱까지 갱신하려면 앱을 종료한 뒤 `./app/scripts/build.sh --install`을 실행한다.
 앱만 빌드·설치하려면 `--app-only --install`을 함께 사용한다. 설치본을 서명 검증 후 교체하고
 이전 앱은 따로 보관하지 않는다(교체 실패 시에만 임시 사본으로 복구). 문서 저장소는 변경하지 않는다.
-평소에는 Dock 또는 `/Applications/Stology Local.app`을 사용한다. `dist`는 패키징 산출물이다.
+평소에는 Dock 또는 `/Applications/Stology.app`을 사용한다. `dist`는 패키징 산출물이다.
 
 3D 지도의 그리기 품질과 모션은 `app/ui`의 예제로 따로 확인한다: `graph3d-smoke`(실제 GPU 깊이·절단), `graph-quality`(구 윤곽 편차·관계선 폭·장면 캡처), `graph-live`(실제 창의 모션 루프와 포인터·스크롤 처리, 작은 창이 15초쯤 뜬다).
 

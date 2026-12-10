@@ -21,17 +21,20 @@ class InstallProcessTests(unittest.TestCase):
     def test_target_blocks_even_with_another_demo(self):
         self.assertTrue(self.check_paths({
             1: Path("/Users/example/Applications/Stology Demo.app/Contents/MacOS/stology-local"),
-            2: Path("/Applications/Stology Local.app/Contents/MacOS/stology-local"),
+            2: Path("/Applications/Stology.app/Contents/MacOS/stology-local"),
         }))
 
     def test_separate_bundle_and_similar_prefix_are_not_targets(self):
         self.assertFalse(self.check_paths({
             1: Path("/Users/example/Applications/Stology Demo.app/Contents/MacOS/stology-local"),
-            2: Path("/Applications/Stology Local.app QA/Contents/MacOS/stology-local"),
+            2: Path("/Applications/Stology.app QA/Contents/MacOS/stology-local"),
         }))
 
     def test_unknown_executable_remains_blocking(self):
         self.assertTrue(self.check_paths({1: None}))
+
+    def test_legacy_install_blocks_replacement(self):
+        self.assertTrue(self.check_paths({1: Path("/Applications/Stology Local.app/Contents/MacOS/stology-local")}))
 
     def test_no_running_processes(self):
         with patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):

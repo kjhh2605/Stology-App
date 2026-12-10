@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
-APP="$DIST/Stology Local.app"
+APP="$DIST/Stology.app"
 APP_ONLY=false
 INSTALL=false
 for option in "$@"; do
