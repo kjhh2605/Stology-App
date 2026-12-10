@@ -11,10 +11,10 @@ unsafe fn table_shortcut(text: &NSTextView, event: &NSEvent) -> bool {
         .window()
         .and_then(|w| w.firstResponder())
         .is_some_and(|r| std::ptr::eq(Retained::as_ptr(&r).cast::<NSTextView>(), text));
-    let marked: bool = msg_send![text, hasMarkedText];
-    if !focused || !text.isEditable() || marked {
+    if !focused || !text.isEditable() {
         return false;
     }
+    commit_composition(text);
     let selection: NSRange = msg_send![text, selectedRange];
     let source = text.string().to_string();
     let start = byte_for_utf16(&source, selection.location);

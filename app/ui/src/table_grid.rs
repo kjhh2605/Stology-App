@@ -80,6 +80,11 @@ define_class!(
         #[unsafe(method(drawingRectForBounds:))]
         fn drawing_rect(&self, bounds:NSRect) -> NSRect { unsafe {
             let mut rect:NSRect = msg_send![super(self), drawingRectForBounds:bounds];
+            // The words of a cell stand under the words of the note: the
+            // grid begins where the panels of the note do, a little outside.
+            let inset = GRID_CELL_INSET.min(rect.size.width / 4.0);
+            rect.origin.x += inset;
+            rect.size.width -= 2.0 * inset;
             let height = self.cellSizeForBounds(bounds).height.min(rect.size.height);
             rect.origin.y += (rect.size.height - height) * 0.5;
             rect.size.height = height;
@@ -87,6 +92,9 @@ define_class!(
         }}
     }
 );
+
+/// Room beside the words of a cell, on top of the cell's own two points.
+const GRID_CELL_INSET: f64 = 3.0;
 
 impl InlineTable {
     fn cells(&self) -> Vec<Retained<TableCell>> {
@@ -955,6 +963,9 @@ unsafe fn style_grid_run(
                 range,
             );
         }
+        Treatment::Highlight => {
+            storage.addAttribute_value_range(NSBackgroundColorAttributeName, &highlight_colour(), range)
+        }
         _ => {}
     }
 }
@@ -1033,6 +1044,7 @@ unsafe fn grid_format_shortcut(event: &NSEvent) -> bool {
             Treatment::Underline => ("<u>", "</u>"),
             Treatment::Strike => ("<s>", "</s>"),
             Treatment::Code => ("<code>", "</code>"),
+            Treatment::Highlight => ("<mark>", "</mark>"),
             _ => return false,
         };
         let at = bytes.start;
@@ -1188,6 +1200,7 @@ fn grid_html_style(tag: &str) -> Option<(Treatment, bool)> {
         "u" => Treatment::Underline,
         "s" | "del" => Treatment::Strike,
         "code" => Treatment::Code,
+        "mark" => Treatment::Highlight,
         _ => return None,
     };
     Some((kind, closing))
@@ -1195,10 +1208,10 @@ fn grid_html_style(tag: &str) -> Option<(Treatment, bool)> {
 
 #[test]
 fn grid_inline_styles_use_display_offsets() {
-    let source = "| 이름 | 설명 |\n| --- | --- |\n| 😀 **굵게** *강조* <u>밑줄</u> ~~삭제~~ `코드` | 일반 |\n";
+    let source = "| 이름 | 설명 |\n| --- | --- |\n| 😀 **굵게** *강조* <u>밑줄</u> ~~삭제~~ `코드` <mark>형광</mark> | 일반 |\n";
     let table = table_previews(source).remove(0);
     let display = &table.rows[1][0];
-    assert_eq!(display, "😀 굵게 강조 밑줄 삭제 코드");
+    assert_eq!(display, "😀 굵게 강조 밑줄 삭제 코드 형광");
     let runs = &table.styles[&(1, 0)];
     for (kind, text) in [
         (Treatment::Bold, "굵게"),
@@ -1206,6 +1219,7 @@ fn grid_inline_styles_use_display_offsets() {
         (Treatment::Underline, "밑줄"),
         (Treatment::Strike, "삭제"),
         (Treatment::Code, "코드"),
+        (Treatment::Highlight, "형광"),
     ] {
         assert!(runs
             .iter()

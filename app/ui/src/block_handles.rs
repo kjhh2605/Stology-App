@@ -20,6 +20,10 @@ struct BlockDrag {
     rows: Vec<note_blocks::Row>,
     boxes: Vec<Option<BlockBox>>,
     moving: Vec<usize>,
+    /// What a click without a drag leaves selected, and the blocks that
+    /// selection runs from and to.
+    clicked: Vec<usize>,
+    span: Option<(usize, usize)>,
     dragged: bool,
     drop: Option<BlockDrop>,
 }
@@ -229,7 +233,10 @@ impl MarkdownEditor {
 
     unsafe fn select_blocks(&self, source: &str, ranges: Vec<Range<usize>>) {
         *self.ivars().selected_blocks.borrow_mut() = (fingerprint(source), ranges);
+        self.ivars().block_span.set(None);
         self.refresh_blocks();
+        // The caret does not blink beside selected blocks (see `shouldDrawInsertionPoint`).
+        self.updateInsertionPointStateAndRestartTimer(true);
     }
 
     /// After any layout: drop a stale selection, redraw the marks and keep
@@ -265,6 +272,7 @@ impl MarkdownEditor {
         self.ivars().selected_blocks.borrow_mut().1.clear();
         self.ivars().block_marks.borrow_mut().clear();
         self.setNeedsDisplay(true);
+        self.updateInsertionPointStateAndRestartTimer(true);
         true
     }
 
@@ -276,10 +284,20 @@ impl MarkdownEditor {
         if selected.is_empty() {
             return false;
         }
-        let text: String = selected.iter().map(|i| &source[note[*i].bytes.clone()]).collect();
+        let mut text = String::new();
+        for index in &selected {
+            // A last line without its line break still ends where the next block begins.
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&source[note[*index].bytes.clone()]);
+        }
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
-        pasteboard.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString);
+        let text = NSString::from_str(&text);
+        pasteboard.setString_forType(&text, NSPasteboardTypeString);
+        // The mark that brings them back as blocks when pasted into a note.
+        pasteboard.setString_forType(&text, &NSString::from_str(NOTE_BLOCKS_TYPE));
         true
     }
 
@@ -543,21 +561,33 @@ impl BlockHandle {
             return;
         };
         let selected = editor.selected_blocks(&source, &note);
-        // With Shift the block joins the blocks already selected, as a Shift
-        // marquee drag does; a click then selects them all and a drag moves them all.
-        let moving: Vec<usize> = if selected.contains(&own) {
-            selected
-        } else if event.modifierFlags().contains(NSEventModifierFlags::Shift) {
-            let mut joined: Vec<usize> = selected.into_iter().chain(note_blocks::subtree(&note, own)).collect();
-            joined.sort_unstable();
-            joined.dedup();
-            joined
-        } else {
-            note_blocks::subtree(&note, own).collect()
+        // Shift takes every block from where the selection began to this
+        // one, ⌘ adds this block or lets go of it, as in any list. A click
+        // then selects them and a drag moves them.
+        let flags = event.modifierFlags();
+        let own_blocks: Vec<usize> = note_blocks::subtree(&note, own).collect();
+        let held = (!selected.is_empty()).then(|| editor.block_span(&note, &selected));
+        let (moving, clicked, span) = match held {
+            Some((anchor, _)) if flags.contains(NSEventModifierFlags::Shift) => {
+                let range: Vec<usize> = note_blocks::span(&note, anchor, own).collect();
+                (range.clone(), range, Some((anchor, own)))
+            }
+            Some(_) if flags.contains(NSEventModifierFlags::Command) && selected.contains(&own) => {
+                let rest = selected.iter().copied().filter(|index| !own_blocks.contains(index)).collect();
+                (selected, rest, None)
+            }
+            Some((anchor, _)) if flags.contains(NSEventModifierFlags::Command) => {
+                let mut joined: Vec<usize> = selected.into_iter().chain(own_blocks).collect();
+                joined.sort_unstable();
+                joined.dedup();
+                (joined.clone(), joined, Some((anchor, own)))
+            }
+            Some(span) if selected.contains(&own) => (selected.clone(), selected, Some(span)),
+            _ => (own_blocks.clone(), own_blocks, Some((own, own))),
         };
         let boxes = editor.block_boxes(&source, &note);
         *self.ivars().drag.borrow_mut() = Some(BlockDrag {
-            origin: event.locationInWindow(), source, note, rows, boxes, moving, dragged: false, drop: None,
+            origin: event.locationInWindow(), source, note, rows, boxes, moving, clicked, span, dragged: false, drop: None,
         });
     }
 
@@ -573,7 +603,12 @@ impl BlockHandle {
             return;
         };
         let location = event.locationInWindow();
-        drag.dragged |= (location.x - drag.origin.x).hypot(location.y - drag.origin.y) >= 4.0;
+        let lifted = !drag.dragged && (location.x - drag.origin.x).hypot(location.y - drag.origin.y) >= 4.0;
+        if lifted {
+            // What is being carried shows as selected for the whole drag.
+            drag.dragged = true;
+            editor.select_blocks(&drag.source, drag.moving.iter().map(|index| drag.note[*index].bytes.clone()).collect());
+        }
         // An unclosed fence would swallow whatever is moved below it.
         let unclosed = code_blocks(&drag.source).iter().any(|code| code.close.is_empty() && drag.moving.iter().any(|i| drag.note[*i].bytes.contains(&code.bytes.start)));
         if !drag.dragged || unclosed {
@@ -630,8 +665,9 @@ impl BlockHandle {
             return;
         }
         if !drag.dragged {
-            let ranges = drag.moving.iter().map(|i| drag.note[*i].bytes.clone()).collect();
+            let ranges = drag.clicked.iter().map(|i| drag.note[*i].bytes.clone()).collect();
             editor.select_blocks(&drag.source, ranges);
+            editor.ivars().block_span.set(drag.span.map(|(anchor, head)| (drag.note[anchor].bytes.start, drag.note[head].bytes.start)));
             return;
         }
         let width = match drag.drop {

@@ -1,4 +1,4 @@
-//! Native selectAll: scope regression. Real Cmd+A/menu routing is verified in GUI QA.
+//! selectAll: scope regression (code first, then every block of the note). Real Cmd+A/menu routing is verified in GUI QA.
 //! cargo run --manifest-path local-app/ui/Cargo.toml --example code-selection-smoke
 #[path = "../src/scrollbar.rs"]
 #[allow(dead_code)]
@@ -41,16 +41,30 @@ unsafe fn fixture(text: &NSTextView, source: &str, selection: Range<usize>) {
     editor::style(text);
 }
 
+/// ⌘A that takes the note: every block of it is selected, as blocks.
+unsafe fn assert_whole_note(text: &NSTextView, what: &str) {
+    assert_eq!(select_all(text).length, 0, "{what}: the blocks hold the selection, the text a caret");
+    assert!(editor::selected_block_count(text) >= 2, "{what}: the note's blocks are selected");
+}
+
 unsafe fn assert_scoped(text: &NSTextView, source: &str, content: &str, selection: Range<usize>) {
-    fixture(text, source, selection);
+    fixture(text, source, selection.clone());
     let start = source.find(content).expect("fixture code content");
     let expected = native_range(source, start..start + content.len());
     assert_eq!(select_all(text), expected, "wrong code scope: {source:?}");
-    assert_eq!(
-        select_all(text),
-        expected,
-        "repeated select-all escaped block"
-    );
+    // The second press goes on to the note. Where it can be written in,
+    // every block is selected and the text keeps a caret; a note that is
+    // only read selects its text.
+    if text.isEditable() {
+        assert_whole_note(text, "the second select-all");
+    } else {
+        assert_eq!(select_all(text), NSRange::new(0, source.encode_utf16().count()), "the second select-all in a read-only note");
+        assert_eq!(editor::selected_block_count(text), 0);
+    }
+    // Back in the code, one press selects the code again.
+    fixture(text, source, selection);
+    assert_eq!(editor::selected_block_count(text), 0);
+    assert_eq!(select_all(text), expected, "wrong code scope: {source:?}");
     assert_eq!(
         text.string().to_string(),
         source,
@@ -110,21 +124,13 @@ fn main() {
         let start = unclosed.find(code).unwrap();
         assert_scoped(&text, unclosed, code, start..start);
 
-        // Empty blocks must not expand the selection to the document/fences.
+        // An empty code block has no code to take: ⌘A takes the note, and
+        // the Markdown stays as it is.
         for empty in ["앞\n\n```java\n\n```\n\n뒤", "앞\n\n```java\n```\n\n뒤"] {
             let body = empty.find("```java\n").unwrap() + "```java\n".len();
             fixture(&text, empty, body..body);
-            let expected = native_range(empty, body..body);
-            assert_eq!(
-                select_all(&text),
-                expected,
-                "empty block selected fence/prose"
-            );
-            assert_eq!(
-                select_all(&text),
-                expected,
-                "repeated empty block selection escaped"
-            );
+            assert_whole_note(&text, "select-all in an empty code block");
+            assert_eq!(text.string().to_string(), empty, "selection changed Markdown");
         }
 
         // Read-only evidence can still select/copy its code independently.
@@ -135,35 +141,24 @@ fn main() {
         assert_scoped(&text, readonly, code, start..start);
         text.setEditable(true);
 
-        // Paragraph selection and ranges spanning blocks retain native document scope.
+        // From a paragraph, and from a selection that spans blocks, ⌘A takes the note.
         fixture(&text, source, 0..0);
-        let whole = NSRange::new(0, source.encode_utf16().count());
-        assert_eq!(
-            select_all(&text),
-            whole,
-            "prose select-all became code-only"
-        );
+        assert_whole_note(&text, "select-all in a paragraph");
         let second = source.find("print(").unwrap();
         fixture(&text, source, source.find("중간").unwrap()..second + 5);
-        assert_eq!(
-            select_all(&text),
-            whole,
-            "cross-block selection incorrectly narrowed"
-        );
+        assert_whole_note(&text, "select-all from a selection across blocks");
+        // A fence that is still being typed is a line like any other.
         let not_committed = "앞\n\n```java";
         fixture(
             &text,
             not_committed,
             not_committed.len()..not_committed.len(),
         );
-        assert_eq!(
-            select_all(&text),
-            NSRange::new(0, not_committed.encode_utf16().count()),
-            "uncommitted fence is not a code block"
-        );
+        assert_whole_note(&text, "select-all on an uncommitted fence");
+        assert_eq!(text.string().to_string(), not_committed);
 
         window.setContentView(None);
-        println!("PASS: native code-only selectAll, repeated/partial selection, second block and Unicode, CRLF, empty/imported-empty/unclosed blocks, read-only, replacement+Undo, prose/cross-block fallback.");
+        println!("PASS: code-only selectAll on the first press and the whole note on the second, partial selection, second block and Unicode, CRLF, empty/imported-empty/unclosed blocks, read-only, replacement+Undo, whole-note selection from prose and across blocks.");
         println!("NOT TESTED: real Cmd+A/menu event routing or actual IME keyboard input.");
     }
 }

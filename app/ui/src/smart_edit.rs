@@ -14,7 +14,8 @@ pub fn arrow(source: &str, caret: usize) -> Option<(Range<usize>, &'static str)>
         "<-" | "<--" | "←-" => "← ",
         "<->" | "<-->" | "←>" => "↔ ",
         "=>" | "==>" => "⇒ ",
-        "<=" | "<==" | "⇐=" => "⇐ ",
+        // `<=` alone is "less than or equal": only the long form is an arrow.
+        "<==" => "⇐ ",
         "<=>" | "<==>" | "⇐>" => "⇔ ",
         _ => return None,
     };
@@ -286,7 +287,7 @@ mod tests {
             ("-->", "→ "),
             ("<-->", "↔ "),
             ("=>", "⇒ "),
-            ("<=", "⇐ "),
+            ("<==", "⇐ "),
             ("<=>", "⇔ "),
         ] {
             let source = format!("한글 😀 {token}");
@@ -313,7 +314,10 @@ mod tests {
 
     #[test]
     fn immediate_arrows_allow_bidirectional_continuation() {
-        for (keys, expected) in [("->", "→"), ("<->", "↔"), ("<-->", "↔"), ("<=>", "⇔"), ("-->", "→")] {
+        // "Less than or equal" is not an arrow; the arrows around it still are.
+        assert!(arrow("a <=", 4).is_none());
+        assert!(typed_arrow("a <", 3, "=").is_none());
+        for (keys, expected) in [("->", "→"), ("<->", "↔"), ("<-->", "↔"), ("<=>", "⇔"), ("<==", "⇐"), ("<==>", "⇔"), ("-->", "→")] {
             let mut source = String::from("한글 😀 ");
             for key in keys.chars() {
                 if let Some((range, replacement)) = typed_arrow(&source, source.len(), &key.to_string()) {

@@ -2,10 +2,10 @@ pub const DIAGRAM_SYMBOL: &str = "square.on.circle";
 
 impl MarkdownEditor {
     unsafe fn note_insert_menu(&self) -> Option<Retained<NSMenu>> {
-        let marked: bool = msg_send![self, hasMarkedText];
-        if !self.isEditable() || marked {
+        if !self.isEditable() {
             return None;
         }
+        commit_composition(self);
         let menu = NSMenu::new(self.mtm());
         menu.setAutoenablesItems(false);
         menu.setAllowsContextMenuPlugIns(false);

@@ -701,12 +701,13 @@ fn main() {
             assert_eq!(paragraph_at("다음 제목").paragraphSpacing(), 10.0);
             assert_eq!(paragraph_at("두 번째").paragraphSpacing(), 4.0);
             assert_eq!(paragraph_at("확인 항목").paragraphSpacing(), 0.0);
-            // A blank line takes the room of a line of text: what a line of
-            // text has as line spacing stands before it.
+            // A blank line has the caret of a line of text: what a line of
+            // text has as line spacing stands before it. The one that parts
+            // two blocks has no room below it.
             let blank = paragraph_at("\n1. 첫 항목");
-            assert_eq!((blank.paragraphSpacingBefore(), blank.lineSpacing(), blank.paragraphSpacing()), (6.0, 0.0, 10.0));
+            assert_eq!((blank.paragraphSpacingBefore(), blank.lineSpacing(), blank.paragraphSpacing()), (6.0, 0.0, 0.0));
             let blank_pitch = rect_at("첫 항목").origin.y - rect_at("본문 둘째").origin.y;
-            assert!((blank_pitch - 2.0 * body_pitch).abs() < 0.1, "blank line pitch: {blank_pitch}");
+            assert!((blank_pitch - (2.0 * body_pitch - 10.0)).abs() < 0.1, "blank line pitch: {blank_pitch}");
             assert_eq!(paragraph_at("let value").paragraphSpacing(), 0.0);
             assert_eq!(text.string().to_string(), fixture);
             println!("PASS: B note spacing; body pitch={body_pitch}, item pitch={item_pitch}, wrapped height={wrap_height}; heading/blank/task/code boundaries and source preserved.");

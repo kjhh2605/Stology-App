@@ -370,6 +370,86 @@ pub fn reordered(
     Some((result, moved))
 }
 
+/// The blocks from `a` to `b`, whichever comes first, each list item with
+/// its deeper items.
+pub fn span(blocks: &[Block], a: usize, b: usize) -> Range<usize> {
+    let (first, last) = (a.min(b), a.max(b));
+    first..(first..=last).map(|index| subtree(blocks, index).end).max().unwrap_or(first)
+}
+
+/// The blocks a key acts on when `chosen` are picked: each one with the
+/// deeper list items that follow it, as its handle takes them.
+pub fn with_subtrees(blocks: &[Block], chosen: &[usize]) -> Vec<usize> {
+    let mut all: Vec<usize> = chosen.iter().filter(|index| **index < blocks.len()).flat_map(|index| subtree(blocks, *index)).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// Where a key moves `moving` (ascending) one step up or down: the block
+/// they go in front of, for `reordered`, and the attachment whose column
+/// they stay in. A step passes what the reader sees as one thing: a list
+/// item with its deeper items, an attachment with its column. Lines inside a
+/// column step among its lines and leave it at its ends. `None` at the edge
+/// of the note.
+pub fn step(blocks: &[Block], rows: &[Row], moving: &[usize], down: bool) -> Option<(usize, Option<usize>)> {
+    let (first, last) = (*moving.first()?, *moving.last()?);
+    if last >= blocks.len() {
+        return None;
+    }
+    let contiguous = last + 1 - first == moving.len();
+    let level = if blocks[first].kind == Kind::Item { blocks[first].indent } else { 0 };
+    let row_of = |index: usize| rows.iter().find(|row| row.media == index || row.side.contains(&index));
+    // A column of text the moving lines are all in.
+    let column = rows.iter().find(|row| {
+        row.side.clone().next().is_some_and(|side| stacks(blocks[side].kind)) && moving.iter().all(|index| row.side.contains(index))
+    });
+    if down {
+        let next = last + 1;
+        if next >= blocks.len() {
+            // Blocks picked apart still gather at the end.
+            return (!contiguous).then_some((blocks.len(), None));
+        }
+        if let Some(row) = column {
+            if row.side.contains(&next) {
+                return Some((next + 1, Some(row.media)));
+            }
+            // The last line of several leaves the column and stays in place.
+            if row.side.len() > moving.len() {
+                return Some((next, None));
+            }
+        }
+        let end = match row_of(next) {
+            Some(row) => row.side.end.max(next + 1),
+            None if blocks[next].kind == Kind::Item && blocks[next].indent < level => next + 1,
+            None => subtree(blocks, next).end,
+        };
+        Some((end, None))
+    } else {
+        let Some(previous) = first.checked_sub(1) else {
+            return (!contiguous).then_some((0, None));
+        };
+        if let Some(row) = column {
+            if row.side.contains(&previous) {
+                return Some((previous, Some(row.media)));
+            }
+        }
+        let start = match row_of(previous) {
+            Some(row) if !moving.contains(&row.media) => row.media,
+            Some(_) => previous,
+            None => {
+                // The deeper items above belong to the item they follow.
+                let mut start = previous;
+                while start > 0 && blocks[start].kind == Kind::Item && blocks[start].indent > level && blocks[start - 1].kind == Kind::Item {
+                    start -= 1;
+                }
+                start
+            }
+        };
+        Some((start, None))
+    }
+}
+
 /// The smallest replacement that turns `old` into `new`, on char boundaries.
 pub fn edit_span<'a>(old: &str, new: &'a str) -> (Range<usize>, &'a str) {
     let mut prefix = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
@@ -451,6 +531,63 @@ mod tests {
         let blocks = parse(source, &[]);
         assert_eq!(reordered(source, &blocks, &[1], Some(4)).unwrap().0, "> 인용\n\n\n끝\n바로 아래\n");
         assert_eq!(reordered(source, &blocks, &[1], None).unwrap().0, "> 인용\n\n\n끝\n");
+    }
+
+    /// The note after one key step of `moving`, or `None` when nothing moves.
+    fn stepped(source: &str, blocks: &[Block], rows: &[Row], moving: &[usize], down: bool) -> Option<String> {
+        let (target, _) = step(blocks, rows, moving, down)?;
+        reordered(source, blocks, moving, Some(target)).map(|(result, _)| result)
+    }
+
+    #[test]
+    fn a_key_step_passes_one_line_or_one_list_item_with_its_items() {
+        let source = "가\n나\n다\n";
+        let blocks = parse(source, &[]);
+        assert_eq!(stepped(source, &blocks, &[], &[1], false).unwrap(), "나\n가\n다\n");
+        assert_eq!(stepped(source, &blocks, &[], &[1], true).unwrap(), "가\n다\n나\n");
+        assert_eq!(stepped(source, &blocks, &[], &[0, 1], true).unwrap(), "다\n가\n나\n");
+        assert!(stepped(source, &blocks, &[], &[0], false).is_none() && stepped(source, &blocks, &[], &[2], true).is_none(), "the edges of the note");
+        // Blocks picked apart gather where the step takes the first or last.
+        assert_eq!(stepped(source, &blocks, &[], &[0, 2], false).unwrap(), "가\n다\n나\n");
+        assert_eq!(stepped(source, &blocks, &[], &[0, 2], true).unwrap(), "나\n가\n다\n");
+        // An item passes the item above with everything under it, and the
+        // other way round; a line of text passes a whole item too.
+        let source = "- 가\n  - 가1\n  - 가2\n- 나\n끝\n";
+        let blocks = parse(source, &[]);
+        assert_eq!(stepped(source, &blocks, &[], &[3], false).unwrap(), "- 나\n- 가\n  - 가1\n  - 가2\n끝\n");
+        assert_eq!(stepped(source, &blocks, &[], &with_subtrees(&blocks, &[0]), true).unwrap(), "- 나\n- 가\n  - 가1\n  - 가2\n끝\n");
+        assert_eq!(stepped(source, &blocks, &[], &[4], false).unwrap(), "- 가\n  - 가1\n  - 가2\n끝\n- 나\n");
+        // Deeper items step among themselves, and out of their item one line at a time.
+        assert_eq!(stepped(source, &blocks, &[], &[2], false).unwrap(), "- 가\n  - 가2\n  - 가1\n- 나\n끝\n");
+        assert_eq!(stepped(source, &blocks, &[], &[2], true).unwrap(), "- 가\n  - 가1\n- 나\n  - 가2\n끝\n");
+        assert_eq!(stepped(source, &blocks, &[], &[1], false).unwrap(), "  - 가1\n- 가\n  - 가2\n- 나\n끝\n");
+        assert_eq!(with_subtrees(&blocks, &[0, 3]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_key_step_passes_an_attachment_with_its_column() {
+        // 위 / 그림 / 하나 / 둘 / 셋 / 아래: the picture holds two lines.
+        let source = "위\n![a](a.png)\n\n하나\n둘\n셋\n아래\n";
+        let blocks = parse(source, &[("![a](a.png)", Kind::Image)]);
+        let rows = rows(&blocks, |i| (i == 1).then_some((Placement::Left, 2)));
+        assert_eq!(rows[0].side, 2..4);
+        let texts = |source: &str| source.lines().filter(|line| !line.is_empty()).map(|line| line.chars().next().unwrap()).collect::<String>();
+        // A line below the row passes the whole row.
+        let (target, joining) = step(&blocks, &rows, &[4], false).unwrap();
+        assert_eq!((target, joining), (1, None));
+        assert_eq!(texts(&reordered(source, &blocks, &[4], Some(target)).unwrap().0), "위셋!하둘아");
+        assert_eq!(step(&blocks, &rows, &[0], true).unwrap(), (4, None));
+        // Lines of the column step among themselves and stay in it.
+        assert_eq!(step(&blocks, &rows, &[3], false).unwrap(), (2, Some(1)));
+        assert_eq!(step(&blocks, &rows, &[2], true).unwrap(), (4, Some(1)));
+        // At its ends they leave it: above the picture, or in place below the row.
+        assert_eq!(step(&blocks, &rows, &[2], false).unwrap(), (1, None));
+        assert_eq!(step(&blocks, &rows, &[3], true).unwrap(), (4, None));
+        // The whole column steps past the block below the row.
+        assert_eq!(step(&blocks, &rows, &[2, 3], true).unwrap(), (5, None));
+        // The picture steps past its own column.
+        assert_eq!(step(&blocks, &rows, &[1], true).unwrap(), (4, None));
+        assert_eq!(step(&blocks, &rows, &[1], false).unwrap(), (0, None));
     }
 
     #[test]

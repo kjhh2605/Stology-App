@@ -266,8 +266,9 @@ fn main() {
             assert_eq!(text.string().to_string(), source);
         }
         for _ in 0..12 { shortcut(&text, 2, command); }
+        // The last step is the note itself: both of its blocks, as blocks.
         let selected: NSRange = msg_send![&*text, selectedRange];
-        assert_eq!(selected, NSRange::new(0, source.encode_utf16().count()));
+        assert_eq!((selected.length, editor::selected_block_count(&text)), (0, 2));
         let can_undo: bool = msg_send![&*undo, canUndo];
         assert!(!can_undo, "selection changed undo history");
         // A new caret starts a new expansion, with no stale selection history.
@@ -276,14 +277,13 @@ fn main() {
         let selected: NSRange = msg_send![&*text, selectedRange];
         assert_eq!(text.string().substringWithRange(selected).to_string(), "한글");
         let _: () = msg_send![&*text, setMarkedText:&*NSString::from_str("한"), selectedRange:NSRange::new(1,0), replacementRange:selected];
-        let before: NSRange = msg_send![&*text, selectedRange];
-        let marked: NSRange = msg_send![&*text, markedRange];
+        // A command during a composition writes the syllable first and then
+        // acts on it: ⌘D selects the word the syllable is in.
         shortcut(&text, 2, command);
+        let composing: bool = msg_send![&*text, hasMarkedText];
+        assert!(!composing, "the syllable is still being composed after ⌘D");
         let after: NSRange = msg_send![&*text, selectedRange];
-        let after_marked: NSRange = msg_send![&*text, markedRange];
-        assert_eq!(before, after);
-        assert_eq!(marked, after_marked);
-        let _: () = msg_send![&*text, unmarkText];
-        println!("markdown-shortcuts-smoke PASS: lists/quotes, formatting, undo/redo, block shortcuts, code/table protection, arrows, Cmd+D structural selection, Unicode and marked-text protection");
+        assert_eq!(text.string().substringWithRange(after).to_string(), "한");
+        println!("markdown-shortcuts-smoke PASS: lists/quotes, formatting, undo/redo, block shortcuts, code/table protection, arrows, Cmd+D structural selection, Unicode and commands during a composition");
     }
 }

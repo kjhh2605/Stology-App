@@ -315,23 +315,19 @@ fn main() {
             editor::style_with_base(&text, Some(&base));
             assert_eq!(frames, frames_of(&text), "image layout drifts between ticks");
         }
-        // Cmd+A must not copy or remove image Markdown, even with Unicode and multiple images.
+        // Cmd+A takes the whole note: the pictures are selected with the
+        // text, and are copied, deleted and written over with it.
         let select_source="앞 😀 필기\n\n![one](이미지/test.png)\n\n중간 필기\n\n![two](이미지/test.png)\n\n끝 필기";
-        text.setString(&NSString::from_str(select_source));
-        text.setSelectedRange(NSRange::new(0, 0));
-        editor::style_with_base(&text, Some(&base));
-        text.undoManager().unwrap().removeAllActions();
-        let _: () = msg_send![&*text,selectAll:std::ptr::null::<objc2::runtime::AnyObject>()];
-        let selected: Vec<_> = text
-            .selectedRanges()
-            .iter()
-            .map(|v| v.rangeValue())
-            .collect();
-        assert_eq!(
-            selected.len(),
-            3,
-            "Cmd+A should select three text runs around images"
-        );
+        let select_all = |source: &str| {
+            text.setString(&NSString::from_str(source));
+            text.setSelectedRange(NSRange::new(0, 0));
+            editor::style_with_base(&text, Some(&base));
+            text.undoManager().unwrap().removeAllActions();
+            let _: () = msg_send![&*text,selectAll:std::ptr::null::<objc2::runtime::AnyObject>()];
+        };
+        select_all(select_source);
+        assert_eq!(text.selectedRanges().count(), 1, "the blocks hold the selection, the text one caret");
+        assert_eq!(editor::selected_block_count(&text), 5, "Cmd+A selects the three lines and the two pictures");
         let copy_backup: Vec<_> = board
             .types()
             .into_iter()
@@ -347,44 +343,26 @@ fn main() {
         for (t, d) in copy_backup {
             board.setData_forType(Some(&d), &t);
         }
-        assert!(!copied.contains("!["));
-        assert!(!copied.contains("test.png"));
-        assert_eq!(copied.matches("필기").count(), 3);
-        let _: () = msg_send![&*text,deleteBackward:std::ptr::null::<objc2::runtime::AnyObject>()];
-        let remaining = text.string().to_string();
-        println!("Cmd+A deletion: {remaining:?}");
-        assert!(remaining.contains("![one](이미지/test.png)"));
-        assert!(remaining.contains("![two](이미지/test.png)"));
-        assert!(!remaining.contains("필기"));
+        assert_eq!(copied, select_source, "Cmd+A Cmd+C copies the note as it is written, pictures included");
+        let delete = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., window.windowNumber(), None,
+            &NSString::from_str("\u{7f}"), &NSString::from_str("\u{7f}"), false, 51).unwrap();
+        text.keyDown(&delete);
+        assert_eq!(text.string().to_string(), "", "Cmd+A Backspace empties the note");
         text.undoManager().unwrap().undo();
         editor::style_with_base(&text, Some(&base));
-        assert_eq!(text.string().to_string(), select_source);
-        let _: () = msg_send![&*text,selectAll:std::ptr::null::<objc2::runtime::AnyObject>()];
+        assert_eq!(text.string().to_string(), select_source, "one undo brings the text and the pictures back");
+        select_all(select_source);
         let _: () = msg_send![&*text,insertText:&*NSString::from_str("새 필기"),replacementRange:NSRange::new(usize::MAX,0)];
-        let replaced = text.string().to_string();
-        println!("Cmd+A typing: {replaced:?}");
-        assert!(replaced.contains("![one](이미지/test.png)"));
-        assert!(replaced.contains("![two](이미지/test.png)"));
-        assert!(!replaced.contains("앞"));
-        assert!(!replaced.contains("중간"));
-        assert!(!replaced.contains("끝"));
-        text.setString(&NSString::from_str(select_source));
-        text.setSelectedRange(NSRange::new(0, 0));
-        editor::style_with_base(&text, Some(&base));
-        let _: () = msg_send![&*text,selectAll:std::ptr::null::<objc2::runtime::AnyObject>()];
+        assert_eq!(text.string().to_string(), "새 필기", "typing over Cmd+A replaces the note");
+        select_all(select_source);
         let _: () = msg_send![&*text,setMarkedText:&*NSString::from_str("ㅎ"),selectedRange:NSRange::new(1,0),replacementRange:NSRange::new(usize::MAX,0)];
         let _: () = msg_send![&*text,insertText:&*NSString::from_str("한글"),replacementRange:NSRange::new(usize::MAX,0)];
-        let ime = text.string().to_string();
-        assert!(ime.contains("한글"));
-        assert!(ime.contains("![one]"));
-        assert!(ime.contains("![two]"));
-        assert!(!ime.contains("필기"));
-        text.setString(&NSString::from_str("![only](이미지/test.png)"));
-        text.setSelectedRange(NSRange::new(0, 0));
-        let _: () = msg_send![&*text,selectAll:std::ptr::null::<objc2::runtime::AnyObject>()];
-        let _: () = msg_send![&*text,deleteBackward:std::ptr::null::<objc2::runtime::AnyObject>()];
-        let _: () = msg_send![&*text,deleteForward:std::ptr::null::<objc2::runtime::AnyObject>()];
-        assert_eq!(text.string().to_string(), "![only](이미지/test.png)");
+        assert_eq!(text.string().to_string(), "한글", "a composition over Cmd+A replaces the note");
+        select_all("![only](이미지/test.png)");
+        assert_eq!(editor::selected_block_count(&text), 1, "a note that is one picture is selected by Cmd+A");
+        text.keyDown(&delete);
+        assert_eq!(text.string().to_string(), "");
         let diagram_dir = base.join(".diagram");
         std::fs::create_dir_all(&diagram_dir).unwrap();
         std::fs::write(diagram_dir.join("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.svg"),

@@ -758,17 +758,37 @@ unsafe fn typing_feel(h: &H) {
     let typed = rect_of(h, 4, 1);
     assert!(same(typed.origin.y, caret.origin.y) && same(typed.size.height, line), "F-1 typed {typed:?}, the caret was {caret:?}");
 
-    // F-2. A blank line between paragraphs is a line like any other.
+    // F-2. The blank line that parts two paragraphs has the caret of a line
+    // of text, where the first character is drawn, and takes less room than
+    // a written line: the room below a paragraph, which the lines below it
+    // gain once the line is written on.
     let source = "첫 줄\n\n셋째 줄";
     let blank = u16end(source, "첫 줄\n");
     show(h, source, blank);
     let (above, caret, below) = (rect_of(h, 0, 1), caret_rect(h), rect_of(h, u16pos(source, "셋"), 1));
     assert!(same(caret.size.height, line), "F-2 caret on a blank line {caret:?}");
-    assert!(same(below.origin.y - caret.origin.y, caret.origin.y - above.origin.y), "F-2 a blank line is as tall as a line of text: {above:?} {caret:?} {below:?}");
+    assert!(same(caret.origin.y - above.origin.y, line + 16.0) && same(below.origin.y - caret.origin.y, line + 6.0), "F-2 a parting blank line: {above:?} {caret:?} {below:?}");
     mark(h, "ㄱ");
     assert!(same(rect_of(h, blank, 1).origin.y, caret.origin.y) && same(rect_of(h, blank + 2, 1).origin.y, below.origin.y), "F-2 composing moved a line");
     commit(h, "가");
-    assert!(same(rect_of(h, blank, 1).origin.y, caret.origin.y) && same(rect_of(h, blank + 2, 1).origin.y, below.origin.y), "F-2 committing moved a line");
+    assert!(same(rect_of(h, blank, 1).origin.y, caret.origin.y) && same(rect_of(h, blank + 2, 1).origin.y, below.origin.y + 10.0), "F-2 committing moved the line, or the lines below by more than the room below a paragraph");
+    // Enter and a first character in front of a parting line move nothing:
+    // the new line takes the short row and the blank line below it a whole one.
+    let source = "첫 줄\n\n셋째 줄";
+    show(h, source, u16len("첫 줄"));
+    type_keys(h, "\n");
+    let (caret, below) = (caret_rect(h), rect_of(h, u16pos(&string(h), "셋"), 1));
+    assert!(same(caret.origin.y - above.origin.y, line + 16.0) && same(below.origin.y - caret.origin.y, 2.0 * line + 22.0), "F-2 Enter in front of a blank line: {caret:?} {below:?}");
+    mark(h, "ㄱ");
+    commit(h, "가");
+    let after = string(h);
+    assert_eq!(after, "첫 줄\n가\n\n셋째 줄");
+    assert!(same(rect_of(h, u16pos(&after, "가"), 1).origin.y, caret.origin.y) && same(rect_of(h, u16pos(&after, "셋"), 1).origin.y, below.origin.y), "F-2 the first character in front of a blank line moved a line");
+    // A blank line below another one keeps its whole row.
+    let source = "첫 줄\n\n\n넷째 줄";
+    show(h, source, 0);
+    let rows = [rect_of(h, 0, 1), rect_of(h, u16pos(source, "넷"), 1)];
+    assert!(same(rows[1].origin.y - rows[0].origin.y, 3.0 * line + 38.0), "F-2 two blank lines: {rows:?}");
 
     // F-3. In front of a line of text.
     let source = "가나다\n라마바\n사아자";
@@ -951,7 +971,10 @@ unsafe fn last_line_caret(h: &H) {
     let source = "가나다\n\n";
     show(h, source, 5);
     let first = rect_of(h, 0, 1);
-    assert!(same(caret_rect(h).origin.y, first.origin.y + 2.0 * row), "the last line is not two rows below the first: {:?}", caret_rect(h));
+    // The blank line right below the paragraph is a parting one: a row
+    // without the room below a paragraph.
+    let parted = 2.0 * row - 10.0;
+    assert!(same(caret_rect(h).origin.y, first.origin.y + parted), "the last line is not a row and a parting line below the first: {:?}", caret_rect(h));
     cmd(h, sel!(moveUp:));
     assert_eq!(selection(h), NSRange::new(4, 0));
     let blank = caret_rect(h);
@@ -963,7 +986,7 @@ unsafe fn last_line_caret(h: &H) {
     show(h, source, 4);
     cmd(h, sel!(moveDown:));
     assert_eq!(selection(h), NSRange::new(5, 0));
-    assert!(same(caret_rect(h).origin.y, first.origin.y + 2.0 * row), "down to the last line again: {:?}", caret_rect(h));
+    assert!(same(caret_rect(h).origin.y, first.origin.y + parted), "down to the last line again: {:?}", caret_rect(h));
     // A selection that reaches the end is no caret there.
     cmd(h, sel!(moveUpAndModifySelection:));
     assert_eq!(selection(h), NSRange::new(4, 1));

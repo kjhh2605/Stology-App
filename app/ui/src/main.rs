@@ -6433,6 +6433,7 @@ unsafe fn menu(app: &NSApplication, target: &Delegate, updater: Option<&AnyObjec
         ("잘라내기", sel!(cut:), "x"),
         ("복사", sel!(copy:), "c"),
         ("붙여넣기", sel!(paste:), "v"),
+        ("그대로 붙여넣기", sel!(pasteAsPlainText:), "V"),
         ("모두 선택", sel!(selectAll:), "a"),
         ("선택 영역 확장", sel!(expandSelection:), "d"),
         ("학습도우미에게 묻기", sel!(askAssistant:), "l"),

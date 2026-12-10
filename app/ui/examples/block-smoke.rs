@@ -921,12 +921,16 @@ fn main() {
         assert!(at("라 문단") < at("가 문단") && at("가 문단") < at("나 문단"), "both lines moved below: {moved:?}");
         undo(&text, base.path());
         assert_eq!(text.string().to_string(), source);
-        // The last step is the text of the whole note, with no blocks selected.
+        // The last step is the whole note: every block of it, and a
+        // further press changes nothing.
         to_block(&text, "가 문단");
         command_d(&text, &window);
-        command_d(&text, &window);
-        let selection: NSRange = msg_send![&*text, selectedRange];
-        assert_eq!((editor::selected_block_count(&text), selection.location, selection.length), (0, 0, source.encode_utf16().count()));
+        for _ in 0..2 {
+            command_d(&text, &window);
+            let selection: NSRange = msg_send![&*text, selectedRange];
+            assert_eq!((editor::selected_block_count(&text), selection.length), (4, 0));
+        }
+        key(&text, &window, 53, "\u{1b}");
 
         // A rule does not depend on the block above it: typed right under a
         // text line it is the same rule, and that line stays body text.

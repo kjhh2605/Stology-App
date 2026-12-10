@@ -101,7 +101,7 @@ fn main() {
         };
 
         // Text grows to the whole line, then the line is selected as a block,
-        // then the blocks of its paragraph, and last the text of the note.
+        // then the blocks of its paragraph, and last every block of the note.
         let source = "첫 문장. 둘째 문장.\n이어지는 줄\n\n끝 문단\n";
         show(&text, source, 0);
         for expected in [
@@ -110,8 +110,8 @@ fn main() {
             ("첫 문장. 둘째 문장.", 0),
             ("", 1),
             ("", 2),
-            (source, 0),
-            (source, 0),
+            ("", 3),
+            ("", 3),
         ] {
             press(&text);
             assert_eq!(state(&text, source), (expected.0.to_string(), expected.1));
@@ -125,7 +125,7 @@ fn main() {
         press(&text);
         assert_eq!(state(&text, source), (String::new(), 2));
         press(&text);
-        assert_eq!(state(&text, source), (source.to_string(), 0));
+        assert_eq!(state(&text, source), (String::new(), 3));
 
         // An empty line stays empty however often ⌘D is pressed.
         show(&text, source, source.find("\n\n").unwrap() + 1);
@@ -136,7 +136,7 @@ fn main() {
 
         // A quote or list line. The hidden prefix stays out of a text
         // selection, so after the line's text comes the block itself; then
-        // the blocks around it and the text of the note, where it rests.
+        // the blocks around it and every block of the note, where it rests.
         // Each entry is the selected text and the blocks selected as blocks.
         let walk = |text: &NSTextView, source: &str, word: &str| {
             show(text, source, source.find(word).unwrap());
@@ -155,14 +155,14 @@ fn main() {
         };
         let step = |selected: &str, blocks: &[&str]| (selected.to_string(), blocks.iter().map(|block| block.to_string()).collect::<Vec<_>>());
         for (source, word, expected) in [
-            ("앞 줄\n> 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n"]), step("", &["> 인용\n", "다음\n"]), step("앞 줄\n> 인용\n다음\n", &[])]),
-            ("앞 줄\n- 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- 인용\n"]), step("", &["- 인용\n", "다음\n"]), step("앞 줄\n- 인용\n다음\n", &[])]),
-            ("앞 줄\n1. 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["1. 인용\n"]), step("", &["1. 인용\n", "다음\n"]), step("앞 줄\n1. 인용\n다음\n", &[])]),
-            ("앞 줄\n- [ ] 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- [ ] 인용\n"]), step("", &["- [ ] 인용\n", "다음\n"]), step("앞 줄\n- [ ] 인용\n다음\n", &[])]),
+            ("앞 줄\n> 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n"]), step("", &["> 인용\n", "다음\n"]), step("", &["앞 줄\n", "> 인용\n", "다음\n"])]),
+            ("앞 줄\n- 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- 인용\n"]), step("", &["- 인용\n", "다음\n"]), step("", &["앞 줄\n", "- 인용\n", "다음\n"])]),
+            ("앞 줄\n1. 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["1. 인용\n"]), step("", &["1. 인용\n", "다음\n"]), step("", &["앞 줄\n", "1. 인용\n", "다음\n"])]),
+            ("앞 줄\n- [ ] 인용\n다음\n", "인용", vec![step("인용", &[]), step("", &["- [ ] 인용\n"]), step("", &["- [ ] 인용\n", "다음\n"]), step("", &["앞 줄\n", "- [ ] 인용\n", "다음\n"])]),
             // The quote takes the hidden blank line that ends it.
-            ("앞 줄\n> 인용\n\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n\n"]), step("앞 줄\n> 인용\n\n다음\n", &[])]),
+            ("앞 줄\n> 인용\n\n다음\n", "인용", vec![step("인용", &[]), step("", &["> 인용\n\n"]), step("", &["앞 줄\n", "> 인용\n\n", "다음\n"])]),
             // Marks around a word are taken whole, as before.
-            ("앞 줄\n> 글 **굵게** 끝\n\n다음\n", "굵게", vec![step("굵게", &[]), step("**굵게**", &[]), step("글 **굵게** 끝", &[]), step("", &["> 글 **굵게** 끝\n\n"]), step("앞 줄\n> 글 **굵게** 끝\n\n다음\n", &[])]),
+            ("앞 줄\n> 글 **굵게** 끝\n\n다음\n", "굵게", vec![step("굵게", &[]), step("**굵게**", &[]), step("글 **굵게** 끝", &[]), step("", &["> 글 **굵게** 끝\n\n"]), step("", &["앞 줄\n", "> 글 **굵게** 끝\n\n", "다음\n"])]),
             // A note of one such line shows without its prefix, so its block
             // is where ⌘D rests: that is the whole note already.
             ("- 인용", "인용", vec![step("인용", &[]), step("", &["- 인용"])]),

@@ -2,7 +2,7 @@
 use pulldown_cmark::{Event, Tag};
 use std::ops::Range;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BlockLine {
     pub bytes: Range<usize>,
     pub prefix: Range<usize>,
