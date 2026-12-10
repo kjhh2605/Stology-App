@@ -1,6 +1,6 @@
-// 정적 검사: 카탈로그·장면·문구가 서로 맞는지 확인한다. 실행: npm run check --prefix landing
-// 영상 파일 검사는 없다(기능 시연은 브라우저에서 그리는 DOM·캔버스 장면이다).
-import { readFileSync } from 'node:fs';
+// 정적 검사: 기능 목록·장면·문구가 서로 맞는지 확인한다. 실행: npm run check --prefix landing
+// 장면은 브라우저에서 그리는 DOM·캔버스 재현이다. 이 검사는 장면이 '있는지'만 보고, 화면에서 맞게 움직이는지는 보지 않는다.
+import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -9,41 +9,93 @@ const root = resolve(here, '..');
 const problems = [];
 const fail = msg => problems.push(msg);
 
-const { noteItems, pdfItems } = await import(resolve(root, 'src/catalog.js'));
+const { ITEMS, CATEGORIES, CATEGORY_COLORS } = await import(resolve(root, 'src/catalog.js'));
+const { SCENES, LAZY_SCENES } = await import(resolve(root, 'src/scenes/index.js'));
 const ko = (await import(resolve(root, 'src/i18n/ko.js'))).default;
 const en = (await import(resolve(root, 'src/i18n/en.js'))).default;
-const noteSrc = readFileSync(resolve(root, 'src/scenes/note-scenes.js'), 'utf8');
-const pdfSrc = readFileSync(resolve(root, 'src/scenes/pdf-scenes.js'), 'utf8');
-const shortcutsDoc = readFileSync(resolve(root, '..', 'app/docs/keyboard-shortcuts.md'), 'utf8');
+const shortcutsPath = resolve(root, '..', 'app/docs/keyboard-shortcuts.md');
+const sceneExists = id => id in SCENES || id in LAZY_SCENES;
 
-const all = [...noteItems, ...pdfItems];
-const ids = all.map(i => i.id);
-if (new Set(ids).size !== ids.length) fail('id가 중복됩니다.');
-if (noteItems.length !== 16 || pdfItems.length !== 13) fail(`항목 수가 16·13이 아닙니다: ${noteItems.length}·${pdfItems.length}`);
-if (noteItems.filter(i => i.core).length !== 6) fail('노트 핵심 항목은 6개여야 합니다.');
-if (pdfItems.filter(i => i.core).length !== 5) fail('PDF 핵심 항목은 5개여야 합니다.');
+/* ---------- 기능 목록 ---------- */
+const EXPECTED = { total: 87, top: 9 };
+const ids = ITEMS.map(i => i.id);
+if (ids.length !== EXPECTED.total) fail(`기능 수가 ${EXPECTED.total}개가 아닙니다: ${ids.length}`);
+if (new Set(ids).size !== ids.length) fail(`id가 중복됩니다: ${ids.filter((id, i) => ids.indexOf(id) !== i).join(', ')}`);
+if (ITEMS.filter(i => i.top).length !== EXPECTED.top) fail(`먼저 보이는 기능(top)은 ${EXPECTED.top}개여야 합니다.`);
+for (const i of ITEMS) {
+  if (!CATEGORIES.includes(i.cat)) fail(`분류 없음: ${i.id} → ${i.cat}`);
+  if (i.scene && !sceneExists(i.scene)) fail(`장면 없음: ${i.id} → ${i.scene}`);
+  if (i.top && !i.scene) fail(`먼저 보이는 기능은 장면이 있어야 합니다: ${i.id}`);
+}
+for (const c of CATEGORIES) {
+  if (!CATEGORY_COLORS[c]) fail(`분류 색 없음: ${c}`);
+  if (!ITEMS.some(i => i.cat === c)) fail(`빈 분류: ${c}`);
+}
+// 분류 순서대로 놓였는지(보이는 순서가 곧 목록 순서)
+const catOrder = ITEMS.map(i => CATEGORIES.indexOf(i.cat));
+if (catOrder.some((c, n) => n && c < catOrder[n - 1])) fail('기능이 분류 순서대로 놓이지 않았습니다.');
 
-// 장면 함수 존재
-const sceneKey = id => new RegExp(`(^|\\n)\\s*'?${id.replace(/-/g, '\\-')}'?\\s*:`);
-for (const i of noteItems) if (!sceneKey(i.id).test(noteSrc)) fail(`노트 장면 없음: ${i.id}`);
-for (const i of pdfItems) if (!sceneKey(i.id).test(pdfSrc)) fail(`PDF 장면 없음: ${i.id}`);
-
-// 한·영 문구
-for (const dict of [ko, en]) {
-  for (const i of all) {
-    const t = dict.items[i.id];
-    if (!t || !t.label || !t.title || !t.body) fail(`[${dict.lang}] 문구 누락: ${i.id}`);
-    if (!dict.categories[i.category]) fail(`[${dict.lang}] 분류 이름 누락: ${i.category}`);
-    if (i.chip && !dict.explorer.chips[i.chip]) fail(`[${dict.lang}] chip 이름 누락: ${i.chip}`);
+/* ---------- 단축키: 앱 문서에 있는 표기인지 ---------- */
+if (existsSync(shortcutsPath)) {
+  const doc = readFileSync(shortcutsPath, 'utf8').replace(/\s+/g, '');
+  // 문서 표 밖(입력 규칙·메뉴)에 있는 키는 따로 확인한 근거를 적는다
+  const elsewhere = {
+    'n-slash': '/ 메뉴 절', 'n-quote': '> + Space 입력 규칙', 'n-headings': '⌘⌥1~3 블록 전환 표', 'n-arrows': '-> 입력 보조 규칙',
+    'p-delete': 'PDF 필기 삭제(ui pdf_annotations)', 'p-undo': 'PDF 실행 취소', 'a-send': '⌘Enter 전송(학습도우미 절)',
+    'g-search': '⌘K 지도 검색(링크 절)', 'x-zoom': '⌘+ 브라우저 확대', 'n-blocks': '⌘⇧↑ 블록 이동',
+  };
+  for (const i of ITEMS) {
+    if (!i.keys || elsewhere[i.id]) continue;
+    const joined = i.keys.join('');
+    if (!doc.includes(joined)) fail(`단축키 문서에 없음: ${i.id} (${joined})`);
   }
-  for (const key of ['hero', 'problem', 'window', 'promises', 'notes', 'pdf', 'map', 'start', 'faq', 'closing', 'footer', 'dataDialog', 'scenes']) if (!dict[key]) fail(`[${dict.lang}] 섹션 문구 누락: ${key}`);
-  if (dict.faq.items.filter(f => /19,000|₩|\$|무료|free|price|요금|pricing/i.test(f.q + f.a)).length) fail(`[${dict.lang}] FAQ에 가격·무료 표현이 있습니다.`);
-  const D = dict.scenes.doc;
-  for (const k of ['selWord', 'selSmall', 'linkWord']) if (!D.target.includes(D[k])) fail(`[${dict.lang}] scenes.doc.${k}가 target 문장에 없습니다.`);
-  if (!dict.scenes.map.suggestions.some(s => s.includes(dict.scenes.map.query))) fail(`[${dict.lang}] 지도 검색어가 제안 목록에 없습니다.`);
+} else {
+  console.warn('참고: app/docs/keyboard-shortcuts.md가 없어 단축키 대조를 건너뜁니다.');
 }
 
-// 06 과목 지도 장면: 영어 번역표가 지도 데이터를 모두 덮는지, 검색어의 첫 결과가 장면이 여는 개념인지
+/* ---------- 한·영 문구 ---------- */
+const shape = (a, b, path = '') => {
+  for (const key of Object.keys(a)) {
+    if (path === 'scenes.atlas.' || path.startsWith('items.') || path.startsWith('faq.items.')) continue; // 영어 FAQ에는 '영어로 쓸 수 있나요'가 더 있다
+    if (!(key in b)) { fail(`[en] 문구 키 없음: ${path}${key}`); continue; }
+    const va = a[key], vb = b[key];
+    if (Array.isArray(va) !== Array.isArray(vb) || typeof va !== typeof vb) fail(`문구 모양이 다릅니다: ${path}${key}`);
+    else if (Array.isArray(va) && path.match(/^(hero\.chapters|features|promises|ai\.providers|ai\.facts|start\.steps|map\.legend)\.?$/) && va.length !== vb.length) fail(`문구 개수가 다릅니다: ${path}${key}`);
+    else if (va && typeof va === 'object') shape(va, vb, `${path}${key}.`);
+  }
+  for (const key of Object.keys(b)) if (!(key in a) && path !== 'scenes.atlas.' && !path.startsWith('faq.items')) fail(`[ko] 문구 키 없음: ${path}${key}`);
+};
+shape(ko, en);
+
+const PRICE = /₩|\$\s?\d|무료|요금|과금|결제|유료|가격|\bfree\b|\bprice|\bpricing\b|\bpaid\b|\bcost/i;
+const text = v => (typeof v === 'string' ? v : typeof v === 'function' ? '' : v && typeof v === 'object' ? Object.values(v).map(text).join(' ') : '');
+for (const dict of [ko, en]) {
+  const L = `[${dict.lang}]`;
+  for (const id of ids) {
+    const t = dict.items[id];
+    if (!Array.isArray(t) || t.length !== 3 || t.some(s => typeof s !== 'string' || !s.trim())) fail(`${L} 기능 문구(이름·설명·위치) 누락: ${id}`);
+  }
+  for (const c of CATEGORIES) if (!dict.categories[c]) fail(`${L} 분류 이름 누락: ${c}`);
+  // 핵심 기능 탭: 장면이 있어야 하고, 분류가 있어야 한다
+  const tabScenes = dict.features.flatMap(f => f.tabs.map(t => t.scene));
+  for (const f of dict.features) {
+    if (!CATEGORIES.includes(f.cat)) fail(`${L} 핵심 기능 분류 없음: ${f.id}`);
+    for (const t of f.tabs) if (!sceneExists(t.scene)) fail(`${L} 핵심 기능 장면 없음: ${f.id} → ${t.scene}`);
+  }
+  if (new Set(tabScenes).size !== tabScenes.length) fail(`${L} 핵심 기능 탭 장면이 겹칩니다.`);
+  // 첫 화면 다섯 장
+  const chapters = dict.hero.chapters.map(c => c.id);
+  if (chapters.join() !== 'write,ask,organize,interview,map') fail(`${L} 첫 화면 장 순서: ${chapters.join()}`);
+  // 가격·무료 표현 금지(페이지 문구 전체)
+  const { scenes, ...page } = dict;
+  if (PRICE.test(text(page))) fail(`${L} 가격·무료 표현이 있습니다: ${text(page).match(PRICE)[0]}`);
+  // 지원하지 않는 도구 이름
+  if (/Notion|GoodNotes|Notability|Obsidian|Gemini API|OpenAI API(?! ?(키|key))/i.test(text(page))) fail(`${L} 지원하지 않는 도구 이름이 있습니다.`);
+  // 음성 입력은 API 키가 필요하다고 밝힌다
+  if (!/API (키|key)/i.test(text(dict.features))) fail(`${L} 음성 입력의 API 키 안내가 없습니다.`);
+}
+
+/* ---------- 지식지도 장면: 영어 번역과 검색 결과 ---------- */
 const { ATLAS } = await import(resolve(root, 'src/scenes/atlas-data.js'));
 const { ATLAS_TOUR } = await import(resolve(root, 'src/scenes/atlas-loop.js'));
 const atlasIndex = name => ATLAS.concepts.findIndex(c => c.name === name);
@@ -61,7 +113,7 @@ for (const c of ATLAS.concepts) if (!E.names?.[c.name]) fail(`[en] 지도 개념
 for (const u of ATLAS.units) if (!E.units?.[u]) fail(`[en] 지도 단원 번역 누락: ${u}`);
 for (const s of ATLAS.sources) if (!E.sources?.[s.title]) fail(`[en] 지도 자료 이름 번역 누락: ${s.title}`);
 for (const t of tourTexts) if (!E.text?.[t]) fail(`[en] 지도 장면 문구 번역 누락: ${t}`);
-// graph_controls.rs matches: 공백을 빼고 소문자로 비교, 이름이 검색어와 같은 개념이 먼저, 나머지는 이름순
+// graph_controls.rs와 같은 규칙: 공백을 빼고 소문자로 비교, 이름이 검색어와 같은 개념이 먼저, 나머지는 이름순
 const squash = v => String(v).replace(/\s/g, '').toLowerCase();
 for (const dict of [ko, en]) {
   const query = dict.scenes.atlas?.query;
@@ -72,23 +124,30 @@ for (const dict of [ko, en]) {
   if (hits[0]?.name !== ATLAS_TOUR.question) fail(`[${dict.lang}] 지도 검색어 '${query}'의 첫 결과가 ${ATLAS_TOUR.question}가 아닙니다: ${hits[0]?.name}`);
 }
 
-// 단축키가 앱 문서에 있는지 (키 표기: ⌘⌥1 처럼 붙여 쓴 형태)
-const docText = shortcutsDoc.replace(/\s+/g, '');
-for (const i of noteItems) {
-  if (!i.keys) continue;
-  const joined = i.keys.join('').replace('Space', '');
-  if (i.id === 'markdown-quote') continue; // `>` 입력 규칙은 표가 아니라 본문에 있다
-  if (!docText.includes(joined)) fail(`단축키 문서에 없음: ${i.id} (${i.keys.join('')})`);
+/* ---------- 버전: config.js 한 곳에서만 ---------- */
+const version = readFileSync(resolve(root, 'src/config.js'), 'utf8').match(/DOWNLOAD_VERSION = '([^']+)'/)?.[1];
+if (!version) fail('src/config.js에서 DOWNLOAD_VERSION을 찾지 못했습니다.');
+for (const dict of [ko, en]) {
+  const text = JSON.stringify(dict);
+  // 0.2.2 같은 버전 꼴(앞자리 1~2자리). 2026.12.10 같은 날짜는 잡지 않는다
+  const hit = text.match(/.{0,30}(?<![\d.])\d{1,2}\.\d{1,3}\.\d{1,3}(?![\d.]).{0,10}/);
+  if (hit) fail(`[${dict.lang}] 문구에 버전 번호를 직접 적었습니다. {version}을 쓰세요: ${hit[0]}`);
+  if (!dict.hero.req.some(r => r.includes('{version}'))) fail(`[${dict.lang}] hero.req에 {version}이 없습니다.`);
 }
-// 키캡 표기: 수정자 순서 ⌃ ⌥ ⇧ ⌘
-const order = ['⌃', '⌥', '⇧', '⌘'];
-for (const i of all) {
-  if (!i.keys) continue;
-  const mods = i.keys.filter(k => order.includes(k));
-  const sorted = [...mods].sort((a, b) => order.indexOf(a) - order.indexOf(b));
-  if (mods.join('') !== sorted.join('') && i.keys.join('') !== '⌘⌥1' && !/^⌘⌥\d$/.test(i.keys.join('')) && i.keys.join('') !== '⌘⇧S') fail(`수정자 순서 확인: ${i.id} ${i.keys.join(' ')}`);
+for (const f of ['index.html', 'en/index.html']) {
+  const html = readFileSync(resolve(root, f), 'utf8');
+  if (!html.includes('"softwareVersion":"%DOWNLOAD_VERSION%"')) fail(`${f}: JSON-LD softwareVersion은 %DOWNLOAD_VERSION%이어야 합니다(빌드할 때 채운다).`);
 }
-// 실제 앱은 ⌘⌥·⌘⇧ 순서로 표기한다(keyboard-shortcuts.md). HIG 순서와 다르므로 앱 표기를 따른다는 뜻으로 위 예외를 둔다.
+
+/* ---------- 정적 파일 ---------- */
+for (const f of ['public/mark.png', 'public/og-ko.jpg', 'public/og-en.jpg', 'public/updates/appcast.xml', 'public/fonts/SUIT-Variable.woff2']) {
+  if (!existsSync(resolve(root, f))) fail(`파일 없음: ${f}`);
+}
+for (const p of ko.ai.providers) {
+  const file = ['public/media/providers/' + p.id + '.svg', 'public/media/providers/' + p.id + '.png'].find(f => existsSync(resolve(root, f)));
+  if (!file) fail(`공급자 아이콘 없음: ${p.id}`);
+}
 
 if (problems.length) { console.error('검사 실패:\n- ' + problems.join('\n- ')); process.exit(1); }
-console.log(`검사 통과: 노트 ${noteItems.length} · PDF ${pdfItems.length} · 장면 ${all.length} · 지도 개념 ${ATLAS.concepts.length} · 한/영 문구 일치`);
+const sceneCount = new Set(ITEMS.filter(i => i.scene).map(i => i.scene)).size;
+console.log(`검사 통과: 기능 ${ITEMS.length}개(장면 있는 기능 ${ITEMS.filter(i => i.scene).length}개, 장면 ${sceneCount}종) · 분류 ${CATEGORIES.length} · 지도 개념 ${ATLAS.concepts.length} · 한/영 문구 일치`);

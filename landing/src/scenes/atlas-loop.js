@@ -1,16 +1,22 @@
-// 06 과목 지도: 실제 앱의 지식지도 화면(지도 카드 + 개념과 원본 근거 패널)을 조작하는 장면을 약 23초로 반복한다.
-// 돌려 보기 → 개념 열기 → 배운 곳(강의자료 쪽수) → 전체 보기 → 다시 돌려 개념 검색·Enter → 내 질문에서 배운 곳 → 연결로 이동.
-// 지도는 atlas-engine.js가 캔버스에 그리고, 데이터는 로컬 앱 '검증용 학습 자료 (Claude)' 워크스페이스의 스냅숏이다.
+// 지식지도 장면. 실제 앱의 지식지도 화면(지도 카드 + '지도 탐색' 패널의 개념과 원본 근거)을 조작한다.
+// 전체(05 섹션, 약 24초): 돌려 보기 → 개념 열기 → 배운 곳 → 전체 보기 → 다시 돌려 개념 검색·Enter → 내 질문에서 배운 곳 → 연결로 이동.
+// 짧은 판(첫 화면 앱 창): 지도 펼치기 → 돌려 보기 → 개념 열기 → 배운 곳.
+// 지도는 atlas-engine.js가 캔버스에 그리고, 데이터는 예시 과목 '지구과학'이다(atlas-data.js).
 import { rectIn, linear, easeInOut, createKeyToast, createPointer } from './runtime.js';
-import { mountFrame, h, esc, icon } from './frames.js';
+import { mountFrame, buildApp, h, esc, icon } from './frames.js';
 import { UI } from './ui-labels.js';
 import { ATLAS } from './atlas-data.js';
 import { createAtlas, unitColor } from './atlas-engine.js';
 
 /** 장면이 차례로 여는 개념(데이터의 한국어 이름). 정적 검사가 영어 번역이 있는지 본다 */
-export const ATLAS_TOUR = { lecture: 'Cursor based 페이징', question: '제1정규형', next: '제2정규형' };
+export const ATLAS_TOUR = { lecture: '남중 고도', question: '근일점', next: '거리 때문이라는 오해' };
 /** 개념을 열기 전에 빈 곳을 끄는 거리(화면 px). 열린 개념 주변을 가까운 구체가 가리지 않도록 qa/atlas-composition.mjs로 골랐다 */
-export const ATLAS_DRAGS = { lecture: [-260, 0], question: [400, 60] };
+export const ATLAS_DRAGS = {
+  atlas: { lecture: [-260, 0], question: [-360, 0] },
+  window: { lecture: [-200, 0] },
+};
+/** 지도 영역의 설계 크기(구도 검사용). 브라우저에서 잰 값 */
+export const ATLAS_VIEW = { atlas: [752, 539], window: [586, 519] };
 
 const SVG = {
   network: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="5" r="2.3"/><circle cx="5" cy="18" r="2.3"/><circle cx="19" cy="18" r="2.3"/><path d="M10.8 7.2 6.3 15.8M13.2 7.2l4.5 8.6M7.6 18h8.8" stroke-dasharray="1.5 2.4"/></svg>',
@@ -69,7 +75,7 @@ function truncateMiddle(text, maxWidth, font) {
   return '…';
 }
 
-function panelMarkup(selected, { T, lang }) {
+function panelMarkup(selected, { T, lang, width }) {
   const A = UI.atlas, out = [];
   const name = i => T.name(ATLAS.concepts[i].name);
   if (selected !== null) {
@@ -89,8 +95,8 @@ function panelMarkup(selected, { T, lang }) {
       out.push(`<i class="ap-div"></i><div class="ap-sec" data-sec="places">${SVG.quote}<span>${A.places(c.placeCount)}</span></div>`);
       for (const [source, kind, index, quote] of c.places) {
         const src = ATLAS.sources[source];
-        const title = truncateMiddle(`${src.fromChat ? A.fromChat : ''}${T.source(src.title)} · ${kind} ${index}`, 240, '400 12.5px SUIT, sans-serif');
-        out.push(`<div class="gl place">${SVG.quote}<span>${esc(title)}</span></div><p class="ap-quote">${esc(T.text(quote))}</p>`);
+        const title = truncateMiddle(`${src.fromChat ? A.fromChat : ''}${T.source(src.title)} · ${kind} ${index}`, width - 90, '400 12px SUIT, sans-serif');
+        out.push(`<div class="gl place${src.fromChat ? ' chat' : ''}">${SVG.quote}<span>${esc(title)}</span></div><p class="ap-quote">${esc(T.text(quote))}</p>`);
       }
       if (c.placeCount > c.places.length) out.push(`<p class="ap-more">${A.more(c.placeCount - c.places.length)}</p>`);
     }
@@ -105,38 +111,56 @@ function panelMarkup(selected, { T, lang }) {
 }
 
 /* ---------- 프레임 ---------- */
-function buildAtlasFrame(root, { S, lang, reduced }) {
-  const { frame, wrap } = mountFrame(root, 'atlas', 'grid-atlas');
+function atlasCard() {
   const card = h('section', 'doc-card atlas-card');
-  card.innerHTML = `<div class="doc-head"><div><h2 class="doc-title">${UI.map.title}</h2><p class="doc-sub">${UI.map.sub}</p></div><div class="doc-actions"><button class="btn off">${UI.del}</button><button class="btn primary off">${UI.save}</button></div></div>
+  card.innerHTML = `<header class="doc-head"><div class="dh"><h2 class="doc-title">${UI.map.title}</h2><p class="doc-sub">${UI.map.sub}</p></div><div class="doc-actions"><button class="da off">${UI.del}</button><button class="da off">${UI.save}</button></div></header>
     <div class="atlas-view"><canvas aria-hidden="true"></canvas>
       <div class="atlas-filter"><div class="combo atlas-search"><span class="typed"></span><span class="ph">${UI.map.search}</span><i class="arrow">${icon('chevDown')}</i></div><span class="combo-x">×</span><div class="combo atlas-rel"><span>${UI.map.relations}</span>${SVG.updown}</div></div>
       <span class="hint">${UI.map.hint}</span></div>
-    <div class="doc-foot"><span class="atlas-status">${UI.map.footer}</span><button class="btn ghost">${UI.map.back}</button></div>`;
-  const panel = h('aside', 'side-panel atlas-panel');
-  panel.innerHTML = `<div class="tabs"><button class="tab on">${icon('folder')}<span>${UI.tabs.materials}</span></button><button class="tab">${icon('spark')}<span>${UI.tabs.ai}</span></button></div>
+    <footer class="doc-foot"><span class="atlas-status">${UI.map.footer}</span><button class="pill-btn">${UI.map.back}</button></footer>`;
+  return card;
+}
+function atlasPanel(kind) {
+  const panel = h('aside', `side-panel atlas-panel panel-${kind}`);
+  panel.innerHTML = `<div class="tabs"><button class="tab on">${SVG.network}<span>${UI.tabs.map}</span></button><button class="tab">${icon('spark')}<span>${UI.tabs.ai}</span></button></div>
     <div class="ap-head">${SVG.network}<b>${UI.atlas.panelTitle}</b><span class="ap-tools"><i class="ap-tool" title="${UI.atlas.cleanup}">${SVG.broom}</i><i class="ap-tool primary" title="${UI.atlas.importFiles}">${SVG.importFile}</i></span></div>
     <div class="ap-scroll"><div class="ap-list"></div></div>`;
-  frame.append(card, panel);
+  return panel;
+}
+
+function buildAtlasFrame(root, { S, lang, reduced, kind }) {
+  let frame, wrap, toast, pointer, app = null;
+  const card = atlasCard(), panel = atlasPanel(kind);
+  if (kind === 'window') {
+    app = buildApp(root, { S, reduced, kind: 'window', panel: false });
+    ({ frame, wrap, toast, pointer } = app);
+    frame.classList.remove('no-panel');
+    app.show(card);
+    frame.appendChild(panel);
+  } else {
+    ({ frame, wrap } = mountFrame(root, 'atlas', 'grid-atlas'));
+    frame.append(card, panel);
+    toast = createKeyToast(frame, { reduced });
+    pointer = createPointer(frame, 0, 0);
+  }
   const view = card.querySelector('.atlas-view'), canvas = view.querySelector('canvas');
-  const vw = view.clientWidth, vh = view.clientHeight;
+  const vw = view.clientWidth || ATLAS_VIEW[kind][0], vh = view.clientHeight || ATLAS_VIEW[kind][1];
   const scale = parseFloat(wrap.dataset.scale) || 1;
   const T = translator(S.scenes.atlas);
   const engine = createAtlas(canvas, {
-    concepts: ATLAS.concepts.map(c => ({ id: c.id, name: T.name(c.name), unit: c.unit })),
+    concepts: ATLAS.concepts.map(c => ({ id: c.id, name: T.name(c.name), unit: c.unit, materials: c.materials })),
     links: ATLAS.links,
   }, { width: vw, height: vh, pixelRatio: Math.min(2.5, Math.max(1, scale * (window.devicePixelRatio || 1))), reduced });
   const list = panel.querySelector('.ap-list');
   const combo = card.querySelector('.atlas-search');
+  const panelWidth = panel.clientWidth || (kind === 'window' ? 300 : 330);
   return {
-    frame, card, panel, view, canvas, vw, vh, engine, list, combo, T,
+    app, frame, card, panel, view, canvas, vw, vh, engine, list, combo, T, toast, pointer,
     clear: card.querySelector('.combo-x'),
     status: card.querySelector('.atlas-status'),
     typed: combo.querySelector('.typed'), ph: combo.querySelector('.ph'),
-    toast: createKeyToast(frame, { reduced }),
-    pointer: createPointer(frame, 0, 0),
     showPanel(selected) {
-      list.innerHTML = panelMarkup(selected, { T, lang });
+      list.innerHTML = panelMarkup(selected, { T, lang, width: panelWidth });
       list.style.transform = '';
       if (reduced) return;
       list.classList.add('swap');
@@ -146,10 +170,14 @@ function buildAtlasFrame(root, { S, lang, reduced }) {
 }
 
 /* ---------- 타임라인 ---------- */
+/** ctx.kind: 'atlas'(05 섹션, 전체) | 'window'(첫 화면 앱 창, 짧은 판) */
 export function atlasLoop(ctx) {
   const { root, tl, S, lang, reduced } = ctx;
-  const f = buildAtlasFrame(root, { S, lang, reduced });
+  const kind = ctx.kind === 'window' ? 'window' : 'atlas';
+  const short = kind === 'window';
+  const f = buildAtlasFrame(root, { S, lang, reduced, kind });
   const E = f.engine, P = f.pointer, A = S.scenes.atlas;
+  const drags = ATLAS_DRAGS[kind];
   const idx = name => ATLAS.concepts.findIndex(c => c.name === name);
   const lecture = idx(ATLAS_TOUR.lecture), question = idx(ATLAS_TOUR.question), next = idx(ATLAS_TOUR.next);
   const R = el => rectIn(f.frame, el);
@@ -158,6 +186,7 @@ export function atlasLoop(ctx) {
   const center = el => () => { const r = R(el); return [r.x + r.w / 2, r.y + r.h / 2]; };
   const rowOf = selector => () => { const el = f.list.querySelector(selector); const r = el ? R(el) : R(f.list); return [r.x + Math.min(r.w * .45, 150), r.y + r.h / 2]; };
   const hot = selector => { f.list.querySelectorAll('.gl.hot').forEach(el => el.classList.remove('hot')); f.list.querySelector(selector)?.classList.add('hot'); };
+  const focus = el => { if (f.app) f.app.focus(el, 8); };
   /** 개념 구체와 이름표에서 가장 먼 빈 자리. 더블클릭이 개념을 고르지 않게 한다 */
   const emptySpot = () => {
     const v = R(f.view);
@@ -199,18 +228,18 @@ export function atlasLoop(ctx) {
   const setQuery = text => { f.typed.textContent = text; f.ph.classList.toggle('off', !!text); E.search(text); };
 
   // 0. 지도가 열린다: 개념이 가운데서 펼쳐진다
-  tl.at(0, () => { f.showPanel(null); E.enter(); });
+  tl.at(0, () => { f.showPanel(null); E.enter(); focus(f.view); });
   tl.at(650, () => P.el.classList.remove('hidden'));
 
   // 1. 빈 곳을 끌어 3D로 돌려 본다. 회전량은 다음에 여는 개념 주변을 가리는 구체가 없도록 골랐다
   let t = glide(700, 550, () => viewAt(.68, .58));
-  t = dragMap(t + 120, 1600, ...ATLAS_DRAGS.lecture);
+  t = dragMap(t + 120, short ? 1300 : 1600, ...drags.lecture);
 
   // 2. 개념에 올려 이웃을 보고 눌러 연다. 오른쪽 패널에 설명·연결·배운 곳이 열린다
   t = glide(t + 350, 950, () => nodeAt(lecture));
   tl.at(t, () => E.hover(lecture));
   t = click(t + 300);
-  tl.at(t, () => { E.select(lecture); f.showPanel(lecture); });
+  tl.at(t, () => { E.select(lecture); f.showPanel(lecture); focus(f.panel); });
 
   // 3. 패널을 내려 배운 곳(강의자료 쪽수와 인용)을 확인한다
   t = glide(t + 1000, 700, () => { const r = R(f.list.parentElement); return [r.x + r.w * .5, r.y + r.h * .55]; });
@@ -225,37 +254,42 @@ export function atlasLoop(ctx) {
   t = glide(t + 200, 600, rowOf('.gl.place'));
   tl.at(t, () => hot('.gl.place'));
 
-  // 4. 빈 곳을 더블클릭해 전체 보기로 돌아온다(카메라도 기본 각도로)
-  let spot = null;
-  t = glide(t + 1000, 800, () => (spot ||= emptySpot()));
-  click(t + 80);
-  tl.at(t + 80, () => { E.clear(); f.showPanel(null); });
-  t = click(t + 230);
+  let END;
+  if (short) {
+    END = t + 2600;
+  } else {
+    // 4. 빈 곳을 더블클릭해 전체 보기로 돌아온다(카메라도 기본 각도로)
+    let spot = null;
+    t = glide(t + 1000, 800, () => (spot ||= emptySpot()));
+    click(t + 80);
+    tl.at(t + 80, () => { E.clear(); f.showPanel(null); });
+    t = click(t + 230);
 
-  // 5. 다시 돌린 뒤 개념 검색에 입력하고 Enter: 이름이 맞는 개념이 표시되고 첫 결과가 열린다
-  t = glide(t + 700, 600, () => viewAt(.2, .36));
-  t = dragMap(t + 120, 1600, ...ATLAS_DRAGS.question);
-  t = glide(t + 350, 650, center(f.combo));
-  t = click(t + 60);
-  tl.at(t, () => f.combo.classList.add('focus'));
-  const chars = [...A.query], speed = lang === 'en' ? 70 : 150;
-  chars.forEach((_, i) => tl.at(t + 250 + i * speed, () => { setQuery(chars.slice(0, i + 1).join('')); setStatus(UI.atlas.searching); }));
-  t += 250 + chars.length * speed + 800;
-  f.toast.key(tl, t, ['Enter'], 900);
-  tl.at(t + 60, () => { f.combo.classList.remove('focus'); E.select(question); f.showPanel(question); });
+    // 5. 다시 돌린 뒤 개념 검색에 입력하고 Enter: 이름이 맞는 개념이 표시되고 첫 결과가 열린다
+    t = glide(t + 700, 600, () => viewAt(.2, .36));
+    t = dragMap(t + 120, 1600, ...drags.question);
+    t = glide(t + 350, 650, center(f.combo));
+    t = click(t + 60);
+    tl.at(t, () => f.combo.classList.add('focus'));
+    const chars = [...A.query], speed = lang === 'en' ? 90 : 170;
+    chars.forEach((_, i) => tl.at(t + 250 + i * speed, () => { setQuery(chars.slice(0, i + 1).join('')); setStatus(UI.atlas.searching); }));
+    t += 250 + chars.length * speed + 800;
+    f.toast.key(tl, t, ['Enter'], 900);
+    tl.at(t + 60, () => { f.combo.classList.remove('focus'); E.select(question); f.showPanel(question); });
 
-  // 6. 내 질문에서 배운 곳을 보고, 연결 문장을 눌러 이어진 개념으로 넘어간다
-  t = glide(t + 1100, 750, rowOf('.gl.place'));
-  tl.at(t, () => hot('.gl.place'));
-  t = glide(t + 800, 600, rowOf(`.gl[data-node="${next}"]`));
-  tl.at(t, () => hot(`.gl[data-node="${next}"]`));
-  t = click(t + 250);
-  tl.at(t, () => { E.select(next); f.showPanel(next); });
+    // 6. 내 질문에서 배운 곳을 보고, 연결 문장을 눌러 이어진 개념으로 넘어간다
+    t = glide(t + 1100, 750, rowOf('.gl.place.chat'));
+    tl.at(t, () => hot('.gl.place.chat'));
+    t = glide(t + 1000, 600, rowOf(`.gl[data-node="${next}"]`));
+    tl.at(t, () => hot(`.gl[data-node="${next}"]`));
+    t = click(t + 250);
+    tl.at(t, () => { E.select(next); f.showPanel(next); });
+    END = t + 2600;
+  }
 
   // 지도·이름표의 움직임은 장면이 끝날 때까지 매 프레임 진행한다
-  const END = t + 2600;
   let clock = 0;
   tl.during(0, END, p => { const now = p * END / 1000; E.tick(now - clock); clock = now; }, linear);
   if (reduced) tl.at(END, () => E.settle());
-  return { hold: 0, gap: 900 };
+  return { hold: 0, gap: short ? 0 : 900 };
 }

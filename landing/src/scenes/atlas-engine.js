@@ -17,6 +17,15 @@ const UNIT_COLORS = [0x16857b, 0xc77724, 0xbc5774, 0x3884b2, 0x83912e, 0xa16d44,
 const MAP_BACKGROUND = 'rgb(248,249,253)';
 const LINK_LABELS = { kind_of: '종류', part_of: '구성', prerequisite: '선행', cause: '원인', contrast: '대조', example: '예시', applies: '적용', related: '관련' };
 export const unitColor = position => '#' + UNIT_COLORS[position % UNIT_COLORS.length].toString(16).padStart(6, '0');
+/* 개념 색의 진하기(graph.rs material_color): 자료 1개면 회색에 가깝고, 20개 이상이면 단원 색을 가장 진하게 */
+const MATERIAL_STEPS = 20, FAINT = 0xa6abba, FAINT_HUE = .1, DEEPEST = .28;
+const materialDepth = m => (Math.min(MATERIAL_STEPS, Math.max(1, m || 1)) - 1) / (MATERIAL_STEPS - 1);
+function materialColor(hue, materials) {
+  const faint = srgb(FAINT), deep = hue.map(v => v * (1 - DEEPEST)), k = FAINT_HUE + (1 - FAINT_HUE) * materialDepth(materials);
+  return toLinear(faint.map((v, i) => v + (deep[i] - v) * k));
+}
+/** 패널의 단원 구체와 범례가 쓰는 표시 색(sRGB 16진) */
+export const materialHex = (unit, materials) => '#' + materialColor(srgb(UNIT_COLORS[unit % UNIT_COLORS.length]), materials).map(v => Math.round(Math.min(1, Math.max(0, (v <= .0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - .055))) * 255).toString(16).padStart(2, '0')).join('');
 
 /* ---------- 벡터 ---------- */
 const v3 = (x, y, z) => [x, y, z];
@@ -279,14 +288,14 @@ const approach = (now, goal, rate, eps) => (Math.abs(goal - now) > eps && rate <
 
 /**
  * createAtlas(canvas, graph, options)
- * graph: { concepts:[{id,name,unit,aliases?}], links:[{s,o,kind,inferred,cond}] }
+ * graph: { concepts:[{id,name,unit,materials?,aliases?}], links:[{s,o,kind,inferred,cond}] }
  * options: { width, height, pixelRatio, font, reduced, insets:{top,bottom} }
  */
 export function createAtlas(canvas, graph, { width, height, pixelRatio = 2, font = 'SUIT, sans-serif', reduced = false, insets = { top: 48, bottom: 30 } } = {}) {
   const ctx = canvas.getContext('2d');
   canvas.width = Math.round(width * pixelRatio); canvas.height = Math.round(height * pixelRatio);
   const W = width, H = height, n = graph.concepts.length;
-  const nodes = graph.concepts.map(c => ({ id: c.id, name: c.name, keys: [normalizeText(c.name), ...(c.aliases || []).map(normalizeText)], unit: c.unit, albedo: toLinear(srgb(UNIT_COLORS[c.unit % UNIT_COLORS.length])) }));
+  const nodes = graph.concepts.map(c => ({ id: c.id, name: c.name, keys: [normalizeText(c.name), ...(c.aliases || []).map(normalizeText)], unit: c.unit, albedo: materialColor(srgb(UNIT_COLORS[c.unit % UNIT_COLORS.length]), c.materials ?? MATERIAL_STEPS) }));
   const links = graph.links.map(l => ({ a: l.s, b: l.o, kind: l.kind, directed: !(l.kind === 'contrast' || l.kind === 'related'), inferred: !!l.inferred, label: (LINK_LABELS[l.kind] || '관련') + (l.cond ? ' · 조건' : '') }));
   const adjacency = nodes.map(() => []);
   for (const l of links) if (l.a !== l.b) { adjacency[l.a].push(l.b); adjacency[l.b].push(l.a); }
