@@ -1,20 +1,28 @@
 // 앱 화면에 실제로 적힌 글자(UI 크롬). 앱 UI가 한국어뿐이므로 영어 페이지에서도 그대로 쓴다.
-// 사용자가 만든 데이터(과목 이름, 파일 이름, 본문, 질문)는 i18n의 scenes에 언어별로 둔다.
-// 출처: app/ui/src/main.rs, chat_panel.rs, document_tree.rs, pdf_annotations.rs, pdf_session.rs
+// 사용자가 만든 데이터(과목·파일 이름, 본문, 질문, 답)는 i18n의 scenes에 언어별로 둔다.
+// 출처: app/ui/src/main.rs, chat_panel.rs, chat_messages.rs, chat_note.rs, learning_note/card.rs,
+//       document_tree.rs, quick_tools.rs, interview.rs, interview_finish.rs, browser.rs,
+//       provider_dialog.rs, ai_settings.rs, pdf_annotations.rs, app/native/speech/SpeechInput.m (2026-12-10 기준)
 export const UI = Object.freeze({
+  // 왼쪽 사이드바
   workspaceHeader: '워크스페이스',
   addWorkspace: '워크스페이스 추가',
+  aiSettings: 'AI 설정',
   connect: '구독 계정 연결',
   connectHint: '구독을 선택해 주세요',
-  connectedHint: 'Claude · 연결됨',
+  connectedHint: 'Codex · Claude 연결됨',
   localNote: '내 Mac에 보관됩니다',
-  tabs: { materials: '자료', ai: 'AI' },
+  // 오른쪽 패널
+  tabs: { materials: '자료', ai: 'AI', map: '지도 탐색' },
   archive: '자료 보관함',
+  fresh: n => `새 자료 ${n}개`,
   search: '파일 검색',
-  root: '과목 루트',
   drafts: '작성 중',
+  draftSeg: ['개인', 'AI'],
+  noDrafts: '아직 작성 중인 노트가 없어요',
+  // 문서 카드
   docMeta: '분석 미완료',
-  docSub: '과목 루트 · 변경 사항 자동 저장',
+  docSub: folder => `${folder} · 변경 사항 자동 저장`,
   del: '삭제',
   save: '저장',
   local: '이 Mac에 보관된 자료',
@@ -22,7 +30,7 @@ export const UI = Object.freeze({
   pdfSub: 'PDF 필기 · 변경 사항은 같은 파일에 자동 저장됩니다',
   pdfSaved: 'PDF에 저장됨',
   pdfSaving: '저장 중',
-  // 도구 막대 순서는 실제 화면(pdf-overview.jpg) 기준
+  // PDF 도구 막대 순서(pdf_annotations.rs)
   tools: [
     { id: 'read', label: '읽기' },
     { id: 'select', label: '선택' },
@@ -36,7 +44,9 @@ export const UI = Object.freeze({
     { id: 'redo', label: '다시 실행' },
     { id: 'trash', label: '삭제' },
   ],
+  // 자료 트리 우클릭(document_tree.rs)
   ctx: {
+    explain: '말로 설명하기',
     analyze: '분석',
     reorganize: '꼼꼼하게 다시 정리',
     rename: '이름 변경',
@@ -44,6 +54,10 @@ export const UI = Object.freeze({
     pptxAnnotate: 'PDF로 필기',
     pptxConvert: '새 PDF로 변환',
     share: 'PDF 공유…',
+    renameFolder: '폴더 이름 변경…',
+    newNote: '새 노트',
+    newFolder: '새 폴더…',
+    wholeChat: '대화 전체 정리',
   },
   analysis: {
     title: '자료 분석',
@@ -53,16 +67,139 @@ export const UI = Object.freeze({
     starting: '최신 필기 저장 후 분석을 시작합니다…',
     running: '자료 분석 중… · 필기와 편집을 계속할 수 있습니다',
   },
+  // 학습도우미(chat_panel.rs, chat_messages.rs)
   chat: {
     placeholder: '질문을 입력하세요…',
-    hint: '입력한 대화만 전송돼요 · ⌘ + Enter 전송',
+    hint: '질문과 직접 첨부한 내용만 전송돼요 · ⌘ + Enter 전송',
     send: '질문 전송',
     newChat: '새 대화',
     searchChats: '대화 검색',
-    toNote: '노트로 정리',
+    model: 'Codex · GPT-6.2-Sol',
+    provider: 'Codex',
+    effort: '기본',
+    acts: ['복사', '나중에 정리', '노트로 정리', '그대로 저장'],
     making: '노트 초안을 만드는 중이에요 · 자료 탭 ✦ 정리 제안에 모여요',
+    sources: '관련 자료',
+    page: (title, p) => `${title} · ${p}쪽`,
+    blocks: n => `선택한 블록 ${n}개`,
+    writing: '답변 작성 중',
+    imageTag: n => `Image #${n}`,
+    wholeOrganize: '대화 전체 정리',
+    modelMenu: ['Claude · Opus 5.5', 'Codex · GPT-6.2-Sol', 'Antigravity · Gemini 4 Carbon'],
+    excerpt: '과목 자료 발췌로 비교 답변 생성…',
     suggestions: '정리 제안',
-    provider: 'claude',
+  },
+  // 대화 전체 정리 → 학습 노트 카드(learning_note/card.rs)
+  learning: {
+    title: '이 대화를 학습 노트로',
+    dest: '자료 › 작성 중 › AI에 초안으로 저장됩니다.',
+    scope: n => `현재 대화 전체 ${n}턴`,
+    route: (model, n) => `${model} · AI 요청 ${n}회`,
+    settings: '▸  정리 설정 · 내용에 맞게',
+    formats: ['내용에 맞게', '이해 중심', '복습 중심'],
+    extra: '추가 설명·예시 보충',
+    guide: '▸  과목 정리 지침',
+    details: '▸  전송 세부 정보',
+    cancel: '취소',
+    make: '초안 만들기',
+    making: '초안을 생성하고 있어요…',
+    ready: '학습 노트 초안 준비 완료 · 자료의 ‘작성 중 → AI’에서 열 수 있어요',
+  },
+  // 정리 제안(✦) 팝업(main.rs)
+  suggest: {
+    title: '정리 제안',
+    count: n => `${n}개`,
+    all: '전체 정리',
+    chips: { draft: '초안', ai: 'AI 초안', pre: '정리 전' },
+    links: { register: '등록', edit: '수정', del: '삭제', make: '초안 만들기' },
+    registered: (title, folder) => `‘${title}’ 노트를 ${folder}에 등록했어요 · 다음 과목 정리 때 지도에 들어가요`,
+    folder: '학습도우미 정리',
+  },
+  // 자동 정리 동의(chat_panel.rs)
+  consent: {
+    title: '이 대화를 노트로 정리해 둘까요?',
+    body: '여러 번 물었거나 표시해 둔 답을 다시 보기 좋은 노트 초안으로 정리할 수 있어요.',
+    buttons: ['이번만 정리', '앞으로 중요한 것만 알아서', '괜찮아요'],
+  },
+  // 노트 `/` 메뉴(quick_tools.rs)와 서식 막대
+  // [제목, 힌트, 찾는 말]. 입력한 글자로 제목이나 찾는 말이 시작하는 항목만 남는다(quick_tools.rs QUICK_COMMANDS)
+  slash: [
+    ['제목 1', '#', ['h1', 'heading', 'title']], ['제목 2', '##', ['h2', 'heading']], ['제목 3', '###', ['h3', 'heading']],
+    ['불릿 목록', '-', ['목록', '글머리', 'bullet', 'list', 'ul']], ['번호 목록', '1.', ['목록', 'number', 'list', 'ol']],
+    ['체크리스트', '[]', ['할 일', '할일', 'todo', 'task', 'check']], ['인용', '>', ['quote']], ['코드 블록', '```', ['code']],
+    ['표', '⌘⇧A', ['table']], ['구분선', '---', ['선', 'rule', 'divider', 'line', 'hr']], ['다이어그램', '⌘⇧D', ['그림', 'diagram', 'draw']],
+  ],
+  // 다이어그램 캔버스(main.rs 다이어그램 편집기, keyboard-shortcuts.md)
+  diagram: {
+    cancel: '취소', done: '완료',
+    tools: [['select', 'V'], ['area-select', 'M'], ['rect', 'R'], ['ellipse', 'O'], ['diamond', 'D'], ['arrow', 'A'], ['pen', 'P'], ['text', 'T'], ['undo', ''], ['redo', ''], ['trash', '']],
+    stroke: '선 색', fill: '채우기', textColor: '텍스트 색',
+    status: '도구를 고르고 캔버스에서 드래그하세요',
+  },
+  // 구술 면접(interview.rs, interview_finish.rs)
+  interview: {
+    title: '구술 면접',
+    meta: (n, time, model) => `질문 ${n} / 8 · ${time} / 10:00 · ${model}`,
+    attached: '첨부 자료',
+    head: (n, follow) => `질문 ${n}${follow ? ' · 꼬리 질문' : ''}`,
+    first: '첫 질문',
+    preparing: '준비 중',
+    preparingBody: '자료를 보지 않고 내 말로 설명하는 시간이에요. 첫 질문을 준비하고 있어요.',
+    starting: '자료를 읽고 면접을 준비하는 중…',
+    picking: '질문을 고르고 있어요…',
+    sending: '답변을 보내는 중…',
+    hint: '⌘E를 눌러 말하고, 다시 ⌘E를 누르면 글로 옮겨 바로 보내요. 직접 쓴 답은 ⌘↩로 보내세요.',
+    next: '다음 질문을 고르는 중…',
+    history: (n, q) => `질문 ${n}. ${q}`,
+    speak: '말로 답하기  ⌘E',
+    send: '답변 보내기  ⌘↩',
+    end: '면접 끝내기',
+    makeResult: '결과 만들기',
+    complete: '모든 질문을 마쳤어요',
+    completeBody: '‘결과 만들기’를 누르면 답한 내용을 자료와 비교해 정리하고, 말로 답한 질문은 말하기 습관도 함께 점검해 드려요.',
+    completeStatus: '질문을 모두 마쳤어요. 결과를 만들어 보세요.',
+    quit: '그만두기',
+    working: '면접 결과를 정리하는 중',
+    workingDetail: '답변을 자료와 비교하고 있어요. 다른 작업을 계속해도 돼요.',
+    done: '면접 결과를 만들었어요',
+    doneDetail: '‘작성 중 → AI’에도 들어 있어요.',
+    open: '열기',
+    close: '닫기',
+    // 결과 노트 글자(core interview.rs render, render_delivery)
+    sections: { summary: '요약', concepts: '개념별 점검', missing: '빠짐', partial: '일부만', explained: '설명함', fix: '바로잡을 내용', again: '다음에 다시 답해 볼 질문', speech: '말하기 점검', byQuestion: '질문별', record: '면접 기록' },
+    resultHead: (date, n, titles) => `구술 면접 · ${date} · 질문 ${n}개 · 자료: ${titles.join(', ')}`,
+    asked: n => `질문 ${n}`,
+    speechNote: n => `말로 답한 질문 ${n}개의 전사를 기준으로 봤어요. 군말은 세지 않았어요.`,
+    speechCols: ['질문', '말한 시간', '빠르기', '2초 넘게 멈춤', '문장'],
+    pace: n => `분당 ${n}음절`,
+    pauses: n => `${n}번`,
+    said: '말한 내용: ',
+    source: '자료 기준: ',
+    structure: { first: '결론 먼저', late: '결론이 뒤에', vague: '결론이 흐림' },
+    tryOpening: '이렇게 시작해 보세요: ',
+  },
+  // 음성 입력(SpeechInput.m)
+  voice: { listening: '듣는 중   ⌘E', transcribing: '전사 중…' },
+  // 노트 옆 브라우저(browser.rs)
+  browser: {
+    newTab: '새 탭',
+    address: '검색어 또는 주소 입력',
+    start: '무엇을 찾아볼까요?',
+    tiles: [['G', 'Google'], ['N', '네이버'], ['W', '위키백과'], ['Y', 'YouTube']],
+    zoomKeys: '페이지 확대 ⌘+  ·  축소 ⌘−  ·  원래 크기 ⌘0',
+  },
+  // 구독 연결 창(provider_dialog.rs)
+  provider: {
+    title: '구독 연결',
+    sub: '연결한 공급자의 모델을 채팅에서 자유롭게 고를 수 있어요.',
+    rows: [['Codex', 'ChatGPT 계정'], ['Claude', 'Claude 계정'], ['Antigravity', 'Google 계정']],
+    connected: '연결됨',
+    login: '로그인 필요',
+    cli: '공식 CLI',
+    installed: '설치됨',
+    loggedIn: '로그인됨',
+    foot: '원문과 이미지는 선택한 모델의 공급자에게 전송됩니다. 로그인은 공식 CLI가 관리하며 API 과금으로 자동 전환하지 않습니다.',
+    close: '닫기',
   },
   map: {
     title: '지식지도',
@@ -73,7 +210,7 @@ export const UI = Object.freeze({
     hint: '드래그 · 3D 회전   스크롤/핀치 · 줌   개념 드래그 · 놓으면 복귀   더블클릭 · 전체 보기',
     footer: '개념을 선택해 연결된 원본 근거를 확인하세요',
   },
-  // 지식지도의 오른쪽 패널(main.rs render_graph_side)과 상태 문구. 개념 종류는 core ontology.rs concept_kind_label
+  // 지식지도 오른쪽 패널(main.rs render_graph_side)과 상태 문구. 개념 종류는 core ontology.rs concept_kind_label
   atlas: {
     panelTitle: '개념과 원본 근거',
     importFiles: '자료 추가하기',
@@ -95,6 +232,8 @@ export const UI = Object.freeze({
   },
   pptx: {
     preparing: '필기용 PDF를 준비합니다… · 원본 PPTX는 유지됩니다',
+    storing: '같은 폴더에 필기용 PDF를 보관합니다…',
+    done: '필기용 PDF를 만들었습니다 · 분석은 파일 메뉴에서 요청하세요',
     status: 'PPTX 미리보기 · 설치된 LibreOffice로 렌더링 · 원본 보관됨',
   },
   share: {

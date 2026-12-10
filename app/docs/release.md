@@ -27,7 +27,7 @@ Stology Local은 앱 안의 Sparkle이 웹에 게시된 `appcast.xml`을 읽어 
 2. 빌드·서명·공증·appcast 생성(몇 분): `./app/scripts/release.sh 0.1.2 3`
 3. DMG를 먼저 올린다: `gh release create v0.1.2 app/dist/updates/Stology-Local-0.1.2-arm64.dmg --title "Stology 0.1.2" --notes "Stology Local 0.1.2" --prerelease` (정식이면 `--prerelease` 제외)
 4. 다운로드 확인: `curl -sIL -o /dev/null -w "%{http_code}\n" https://github.com/kjhh2605/Stology-App/releases/download/v0.1.2/Stology-Local-0.1.2-arm64.dmg` → `200`
-5. 랜딩 버전과 appcast 게시: `landing/src/config.js`의 `DOWNLOAD_VERSION`을 새 버전으로 바꾸고 `landing/public/updates/appcast.xml`과 함께 커밋·푸시한다.
+5. 랜딩 버전과 appcast 게시: `landing/src/config.js`의 `DOWNLOAD_VERSION`을 새 버전으로 바꾸고 `landing/public/updates/appcast.xml`과 함께 커밋·푸시한다. 랜딩의 다운로드 주소·요구 사항 줄·FAQ·구조화 데이터는 이 값 하나로 채워지므로 다른 곳은 고치지 않는다.
 6. 게시 확인: `curl -s https://stology-app.vercel.app/updates/appcast.xml | grep -o "<sparkle:shortVersionString>[^<]*"` (Vercel 반영에 1분 정도)
 
 **순서를 지킨다.** DMG 업로드(3·4) 뒤에 appcast를 게시(5)해야 한다. 순서가 바뀌면 사용자가 아직 없는 파일을 받으려 한다. DMG 다운로드 주소가 로그인하지 않은 브라우저에서 열려야 하므로 저장소는 공개 상태여야 한다.

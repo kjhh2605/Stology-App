@@ -1,18 +1,25 @@
 import { defineConfig, loadEnv } from 'vite';
 import { resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
 
 // 한국어 `/`와 영어 `/en/`을 각각의 HTML로 만든다. VITE_SITE_URL이 있으면 canonical·hreflang·og:url·og:image(절대 URL)를 넣는다.
+// JSON-LD의 softwareVersion은 config.js의 DOWNLOAD_VERSION으로 채운다.
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), 'VITE_');
   const site = (env.VITE_SITE_URL || '').replace(/\/$/, '');
+  // 버전은 src/config.js의 DOWNLOAD_VERSION 한 곳에서만 바꾼다. HTML의 %DOWNLOAD_VERSION%(JSON-LD)을 이 값으로 채운다
+  const version = readFileSync(resolve(__dirname, 'src/config.js'), 'utf8').match(/DOWNLOAD_VERSION = '([^']+)'/)?.[1];
+  if (!version) throw new Error('src/config.js에서 DOWNLOAD_VERSION을 찾지 못했습니다.');
   return {
     build: { rollupOptions: { input: { main: resolve(__dirname, 'index.html'), en: resolve(__dirname, 'en/index.html'), notfound: resolve(__dirname, '404.html') } } },
     plugins: [{
       name: 'stology-locale-head',
       transformIndexHtml(html, ctx) {
+        // 404는 색인하지 않는 안내 페이지라 공유·canonical·hreflang 태그를 넣지 않는다
+        if (/[\\/]404\.html$/.test(ctx.filename) || ctx.path === '/404.html') return html;
         const isEn = /[\\/]en[\\/]index\.html$/.test(ctx.filename) || ctx.path?.startsWith('/en/');
         const page = isEn ? '/en/' : '/';
-        const og = isEn ? '/og-en.png' : '/og-ko.png';
+        const og = isEn ? '/og-en.jpg' : '/og-ko.jpg';
         const tags = [{ tag: 'meta', attrs: { property: 'og:image', content: site ? site + og : og }, injectTo: 'head' }, { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' }, injectTo: 'head' }, { tag: 'meta', attrs: { property: 'og:image:height', content: '630' }, injectTo: 'head' }, { tag: 'meta', attrs: { name: 'twitter:image', content: site ? site + og : og }, injectTo: 'head' }];
         if (site) {
           tags.push(
@@ -23,7 +30,7 @@ export default defineConfig(({ mode }) => {
             { tag: 'meta', attrs: { property: 'og:url', content: site + page }, injectTo: 'head' },
           );
         }
-        return tags;
+        return { html: html.replaceAll('%DOWNLOAD_VERSION%', version), tags };
       },
     }],
   };

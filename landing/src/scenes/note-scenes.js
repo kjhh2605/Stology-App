@@ -1,201 +1,405 @@
-// 노트 기능 장면 16개. 실제 앱의 중앙 문서를 재현한 프레임 위에서 입력 → 선택 → 키 → 결과를 보여 준다.
-import { typeChars, sweepSelect, clearSelect, markRange, rectIn } from './runtime.js';
-import { buildDocumentFrame, buildMapFrame, linkPopover } from './frames.js';
-import { UI } from './ui-labels.js';
+// 노트 장면. 실제 앱의 문서 카드를 재현한 프레임에서 입력 → 선택 → 키 → 결과를 보여 준다.
+// 키는 app/docs/keyboard-shortcuts.md와 앱 단축키 패널(shortcut_panel.rs)을 따른다.
+import { sweepSelect, clearSelect, markRange, typeChars } from './runtime.js';
+import { buildApp, makeLine, tableBlock, diagramBlock, buildDiagramEditor, buildBrowser, slashMenu, formatBar, linkPopover, h } from './frames.js';
+import { typeSpeed, spot, moveTo, clickOn, focusAt, typeLine, typeLines, colorCode } from './kit.js';
 
-const speed = lang => (lang === 'ko' ? 55 : 35);
-const base = (ctx, lines) => buildDocumentFrame(ctx.root, { S: ctx.S, reduced: ctx.reduced, lines });
-
-/** 공통: 문장 입력 → 구절 선택 → 단축키 → 인라인 서식 */
-function inlineFormat(ctx, keys, cls, wordKey = 'selWord') {
-  const { tl, S, lang } = ctx, D = S.scenes.doc;
-  const f = base(ctx, [{ text: D.h2, kind: 'h2' }, { text: D.line1 }, { text: D.target, typed: true }]);
-  const line = f.doc.lines[2];
-  line.caretOn();
-  let t = typeChars(tl, 400, line.chars, speed(lang));
-  const [a, b] = line.range(D[wordKey]);
-  t = sweepSelect(tl, t + 600, line.chars, a, b);
-  const press = t + 450;
-  f.toast.key(tl, press, keys, 1000);
-  tl.at(press + 60, () => markRange(line.chars, a, b, cls));
-  tl.at(press + 1000, () => { clearSelect(line.chars); });
-  return { hold: 1500 };
+const noteApp = (ctx, blocks, opts = {}) => buildApp(ctx.root, {
+  S: ctx.S, reduced: ctx.reduced, kind: ctx.kind || 'pane',
+  panel: { mode: 'materials', selected: 'note' }, doc: { blocks }, ...opts,
+});
+/** 문서 흐름의 ref 줄 뒤에 새 블록을 넣는다 */
+function insertAfter(app, ref, spec) {
+  const b = spec.el ? spec : makeLine(spec);
+  ref.el.after(b.el);
+  return b;
+}
+/** 블록을 위로 옮기며 제자리로 미끄러지게(FLIP) */
+function flipMoveUp(el) {
+  const prev = el.previousElementSibling;
+  if (!prev) return;
+  const a = el.offsetTop, b = prev.offsetTop;
+  prev.before(el);
+  const da = a - el.offsetTop, db = b - prev.offsetTop;
+  [[el, da], [prev, db]].forEach(([node, d]) => {
+    node.style.transition = 'none'; node.style.transform = `translateY(${d}px)`;
+    void node.offsetWidth;
+    node.style.transition = 'transform .32s cubic-bezier(.3,.7,.2,1), background .2s'; node.style.transform = '';
+  });
 }
 
-function heading(ctx, level) {
-  const { tl, S, lang } = ctx, D = S.scenes.doc, sp = speed(lang);
-  const f = base(ctx, [{ text: D.line1 }, { text: D.h2b, typed: true }]);
-  const line = f.doc.lines[1];
-  line.caretOn();
-  let t = typeChars(tl, 400, line.chars, sp);
-  const press = t + 500;
-  f.toast.key(tl, press, ['⌘', '⌥', String(level)], 950);
-  tl.at(press + 60, () => line.setKind(`h${level}`));
-  // 두 번째 방법: Markdown 입력. `#` 다음 Space에서 바뀐다.
-  const md = f.doc.addLine('#'.repeat(level) + ' ' + D.h2c, 'p', { typed: true });
-  const hashes = level + 1;
-  tl.at(press + 1500, () => { line.caretOff(); md.caretOn(); });
-  t = typeChars(tl, press + 1600, md.chars.slice(0, hashes), 140);
-  f.toast.key(tl, t - 140, ['Space'], 800);
-  tl.at(t, () => { md.hideRange(0, hashes); md.setKind(`h${level}`); });
-  t = typeChars(tl, t + 300, md.chars.slice(hashes), sp);
-  tl.at(t + 200, () => md.caretOff());
+/* ---------- 선택한 글자에 서식 ---------- */
+function inlineFormat(ctx, keys, cls, f = cls, pick = 'word') {
+  const { tl, S, lang } = ctx, N = S.scenes.note, F = S.scenes.fmt;
+  const text = pick === 'formula' ? F.formulaLine : F.line, word = pick === 'formula' ? F.formula : F.word;
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, { kind: 'p', text: N.blocks[0].text }, { kind: 'p', text, typed: true }]);
+  const L = app.doc.lines[2];
+  focusAt(app, tl, 0, L.el, 60);
+  let t = typeLine(tl, 400, L, typeSpeed(lang));
+  const [a, b] = L.range(word);
+  tl.at(t + 250, () => L.caretOff());
+  t = sweepSelect(tl, t + 400, L.chars, a, b, 420);
+  let bar;
+  tl.at(t + 60, () => { const r = app.R(L.chars[a]); bar = formatBar(app.frame, r.x - 4, r.y - 38); bar.show(); });
+  const press = t + 700;
+  app.toast.key(tl, press, keys, 1100);
+  tl.at(press + 40, () => { bar?.hot(f); markRange(L.chars, a, b, cls); });
+  tl.at(press + 1000, () => { clearSelect(L.chars); bar?.hide(); });
   return { hold: 1700 };
 }
 
-function listScene(ctx, keys, kind) {
-  const { tl, S, lang } = ctx, D = S.scenes.doc, sp = speed(lang);
-  const f = base(ctx, [{ text: D.h2b, kind: 'h2' }, ...D.list.map(text => ({ text, typed: true }))]);
-  const items = f.doc.lines.slice(1);
-  let t = 400;
-  items.forEach((l, i) => { tl.at(t, () => { items[i - 1]?.caretOff(); l.caretOn(); }); t = typeChars(tl, t, l.chars, Math.max(24, sp - 20)) + 120; });
+function linkScene(ctx) {
+  const { tl, S, lang } = ctx, N = S.scenes.note, F = S.scenes.fmt;
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, { kind: 'p', text: N.blocks[0].text }, { kind: 'p', text: F.linkLine, typed: true }]);
+  const L = app.doc.lines[2];
+  focusAt(app, tl, 0, L.el, 60);
+  let t = typeLine(tl, 400, L, typeSpeed(lang));
+  const [a, b] = L.range(F.linkWord);
+  tl.at(t + 250, () => L.caretOff());
+  t = sweepSelect(tl, t + 400, L.chars, a, b, 380);
+  const press = t + 500;
+  app.toast.key(tl, press, ['⌘', 'K'], 900);
+  let pop, url = [];
+  tl.at(press + 80, () => { const r = app.R(L.chars[a]); pop = linkPopover(app.frame, r.x - 4, r.y + r.h + 8); pop.show(); });
+  const chars = [...F.url];
+  chars.forEach((c, i) => tl.at(press + 500 + i * 45, () => { if (!url.length) { pop.ph.classList.add('off'); url = pop.type(F.url); } url[i]?.classList.add('on'); }));
+  const enter = press + 500 + chars.length * 45 + 350;
+  app.toast.key(tl, enter, ['Enter'], 800);
+  tl.at(enter + 60, () => { pop?.hide(); clearSelect(L.chars); markRange(L.chars, a, b, 'a'); });
+  return { hold: 1700 };
+}
+
+/* ---------- 문단 형식 ---------- */
+function headings(ctx) {
+  const { tl, S, lang } = ctx, N = S.scenes.note, F = S.scenes.fmt, sp = typeSpeed(lang);
+  const app = noteApp(ctx, [{ kind: 'p', text: N.blocks[0].text }, { kind: 'p', text: F.heading, typed: true }]);
+  const L = app.doc.lines[1];
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  let t = typeLine(tl, 400, L, sp);
+  const press = t + 450;
+  app.toast.key(tl, press, ['⌘', '⌥', '2'], 1000);
+  tl.at(press + 60, () => L.setKind('h2'));
+  // Markdown으로: ## 다음 Space에서 제목으로 바뀐다
+  const md = insertAfter(app, L, { kind: 'p', text: '### ' + N.blocks[1].text, typed: true });
+  const marks = 4;
+  tl.at(press + 1300, () => { L.caretOff(); md.caretOn(); });
+  t = typeChars(tl, press + 1400, md.chars.slice(0, 3), 150);
+  app.toast.key(tl, t + 80, ['Space'], 800);
+  tl.at(t + 160, () => { md.chars.slice(0, marks).forEach(c => c.remove()); md.chars.splice(0, marks); md.setKind('h3'); });
+  t = typeChars(tl, t + 420, md.chars, sp);
+  tl.at(t + 300, () => md.caretOff());
+  return { hold: 1700 };
+}
+
+function bullet(ctx) {
+  const { tl, S, lang } = ctx, F = S.scenes.fmt, sp = Math.max(24, typeSpeed(lang) - 18);
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, ...F.bullets.map(text => ({ kind: 'p', text, typed: true }))]);
+  const items = app.doc.lines.slice(1);
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  let t = typeLines(tl, 400, items, sp);
   tl.at(t, () => items.at(-1).caretOff());
-  // 세 줄 선택
-  items.forEach((l, i) => { sweepSelect(tl, t + 300 + i * 160, l.chars, 0, l.chars.length, 220); });
-  t += 300 + items.length * 160 + 150;
-  f.toast.key(tl, t, keys, 950);
-  tl.at(t + 60, () => items.forEach((l, i) => { l.setKind(kind, { n: i + 1 }); }));
-  tl.at(t + 950, () => items.forEach(l => clearSelect(l.chars)));
-  return { f, items, t: t + 1000 };
+  items.forEach((l, i) => sweepSelect(tl, t + 300 + i * 150, l.chars, 0, l.chars.length, 200));
+  t += 300 + items.length * 150 + 200;
+  app.toast.key(tl, t, ['⌘', '⌥', '5'], 1000);
+  tl.at(t + 60, () => items.forEach(l => l.setKind('ul')));
+  tl.at(t + 900, () => items.forEach(l => clearSelect(l.chars)));
+  // 첫 항목 끝에서 Enter → Tab으로 들여쓴 하위 항목
+  const child = insertAfter(app, items[0], { kind: 'ul', text: F.child, typed: true });
+  child.el.hidden = true;
+  t += 1400;
+  tl.at(t, () => items[0].caretOn());
+  app.toast.key(tl, t + 300, ['Enter'], 600);
+  tl.at(t + 360, () => { items[0].caretOff(); child.el.hidden = false; child.caretOn(); });
+  app.toast.key(tl, t + 1000, ['Tab'], 700);
+  tl.at(t + 1060, () => child.setKind('ul', { indent: 1 }));
+  t = typeChars(tl, t + 1400, child.chars, sp);
+  tl.at(t + 300, () => child.caretOff());
+  return { hold: 1600 };
+}
+
+function numbered(ctx) {
+  const { tl, S, lang } = ctx, F = S.scenes.fmt, sp = Math.max(24, typeSpeed(lang) - 14);
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, ...F.numbered.map(text => ({ kind: 'p', text: '1. ' + text, typed: true }))]);
+  const items = app.doc.lines.slice(1);
+  items.slice(1).forEach(l => { l.el.hidden = true; });
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  // 첫 줄: 1. 다음 Space → 번호 목록. 이후 Enter마다 번호가 이어진다
+  const first = items[0];
+  tl.at(400, () => first.caretOn());
+  let t = typeChars(tl, 500, first.chars.slice(0, 2), 160);
+  app.toast.key(tl, t + 60, ['Space'], 700);
+  tl.at(t + 140, () => { first.chars.slice(0, 3).forEach(c => c.remove()); first.chars.splice(0, 3); first.setKind('ol', { n: 1 }); });
+  t = typeChars(tl, t + 380, first.chars, sp);
+  items.slice(1).forEach((l, i) => {
+    app.toast.key(tl, t + 300, ['Enter'], 600);
+    tl.at(t + 360, () => { items[i].caretOff(); l.chars.slice(0, 3).forEach(c => c.remove()); l.chars.splice(0, 3); l.setKind('ol', { n: i + 2 }); l.el.hidden = false; l.caretOn(); });
+    t = typeChars(tl, t + 600, l.chars, sp);
+  });
+  tl.at(t + 300, () => items.at(-1).caretOff());
+  return { hold: 1700 };
+}
+
+function checklist(ctx) {
+  const { tl, S, lang } = ctx, F = S.scenes.fmt, sp = Math.max(24, typeSpeed(lang) - 14);
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, ...F.checks.map(text => ({ kind: 'p', text, typed: true }))]);
+  const items = app.doc.lines.slice(1);
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  let t = typeLines(tl, 400, items, sp);
+  tl.at(t, () => items.at(-1).caretOff());
+  items.forEach((l, i) => sweepSelect(tl, t + 300 + i * 150, l.chars, 0, l.chars.length, 200));
+  t += 300 + items.length * 150 + 200;
+  app.toast.key(tl, t, ['⌘', '⌥', '4'], 1000);
+  tl.at(t + 60, () => items.forEach(l => l.setKind('check')));
+  tl.at(t + 900, () => items.forEach(l => clearSelect(l.chars)));
+  t = clickOn(app, tl, t + 1100, () => items[0].pre.querySelector('.cb'), { dur: 600, onClick: () => items[0].check(true) });
+  return { hold: 1700 };
+}
+
+function quote(ctx) {
+  const { tl, S, lang } = ctx, N = S.scenes.note, F = S.scenes.fmt, sp = typeSpeed(lang);
+  const app = noteApp(ctx, [{ kind: 'p', text: N.blocks[0].text }, { kind: 'p', text: '> ' + F.quote, typed: true }, { kind: 'p', text: F.afterQuote, typed: true }]);
+  const [, q, after] = app.doc.lines;
+  after.el.hidden = true;
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  tl.at(400, () => q.caretOn());
+  let t = typeChars(tl, 500, q.chars.slice(0, 1), 150);
+  app.toast.key(tl, t + 60, ['Space'], 700);
+  tl.at(t + 140, () => { q.chars.slice(0, 2).forEach(c => c.remove()); q.chars.splice(0, 2); q.setKind('quote'); });
+  t = typeChars(tl, t + 400, q.chars, sp);
+  app.toast.key(tl, t + 300, ['Enter'], 700);
+  tl.at(t + 360, () => { q.caretOff(); after.el.hidden = false; after.caretOn(); });
+  t = typeChars(tl, t + 700, after.chars, sp);
+  tl.at(t + 300, () => after.caretOff());
+  return { hold: 1700 };
+}
+
+function codeBlock(ctx) {
+  const { tl, S } = ctx, F = S.scenes.fmt;
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, { kind: 'p', text: F.formulaLine }, { kind: 'p', text: '```' + F.codeLang, typed: true }]);
+  const fence = app.doc.lines[2];
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  const block = h('div', 'ln code', `<span class="pre"><span class="lang">${F.codeLang}</span></span>`);
+  const rows = F.code.map(text => { const row = makeLine({ kind: 'p', text, typed: true }); row.el.className = 'code-row'; colorCode(row); block.appendChild(row.el); return row; });
+  block.hidden = true;
+  fence.el.after(block);
+  let t = typeLine(tl, 400, fence, 95);
+  app.toast.key(tl, t + 200, ['Enter'], 700);
+  tl.at(t + 260, () => { fence.el.remove(); block.hidden = false; });
+  t = typeLines(tl, t + 600, rows, 30, 220);
+  tl.at(t, () => rows.at(-1).caretOff());
+  return { hold: 1800 };
+}
+
+/** ⌘⇧A: 2×2 표. 마지막 칸에서 Tab을 누르면 행이 늘어난다 */
+function table(ctx, { viaSlash = false } = {}) {
+  const { tl, S, lang } = ctx, N = S.scenes.note, sp = typeSpeed(lang);
+  const lines = N.blocks.slice(0, 5).map(b => ({ ...b }));
+  const app = noteApp(ctx, [...lines, { kind: 'p', text: viaSlash ? '/' + N.slashFilter : '', typed: true }]);
+  const L = app.doc.lines.at(-1);
+  const tb = tableBlock(N.table, { typed: true });
+  const extra = tb.el.querySelectorAll('tr')[2];
+  extra.hidden = true;
+  tb.el.hidden = true;
+  L.el.after(tb.el);
+  focusAt(app, tl, 0, L.el, 120);
+  let t = 500;
+  tl.at(t, () => L.caretOn());
+  if (viaSlash) {
+    // `/` → 메뉴, 글자를 치면 항목이 좁혀진다 → Enter
+    let menu;
+    t = 900;
+    tl.at(t, () => { L.chars[0].classList.add('on'); const r = app.R(L.el); menu = slashMenu(app.frame, r.x + 4, r.y + r.h + 2); menu.show(); menu.hot(0); });
+    const q = [...N.slashFilter];
+    q.forEach((_, i) => tl.at(t + 700 + i * 170, () => { L.chars[i + 1].classList.add('on'); menu.filter(q.slice(0, i + 1).join('')); }));
+    t += 700 + q.length * 170 + 600;
+    app.toast.key(tl, t, ['Enter'], 800);
+    tl.at(t + 60, () => { menu.hide(); L.el.hidden = true; tb.el.hidden = false; });
+  } else {
+    t = 800;
+    app.toast.key(tl, t, ['⌘', '⇧', 'A'], 1000);
+    tl.at(t + 60, () => { L.el.hidden = true; tb.el.hidden = false; });
+  }
+  // 칸을 차례로 채운다. 칸 사이는 Tab
+  const caret = h('i', 'caret');
+  const cells = tb.cells.flat();
+  t += 500;
+  cells.forEach((cell, i) => {
+    if (i === 4) { app.toast.key(tl, t, ['Tab'], 600); tl.at(t + 60, () => { extra.hidden = false; }); t += 400; }
+    else if (i) { app.toast.key(tl, t, ['Tab'], 450); t += 250; }
+    tl.at(t, () => cell.td.appendChild(caret));
+    t = typeChars(tl, t + 80, cell.chars, sp) + 260;
+  });
+  tl.at(t, () => caret.remove());
+  return { hold: 1800 };
+}
+
+/** Esc로 블록 선택, ⌘⇧↑로 옮기기 */
+function blocks(ctx) {
+  const { tl, S } = ctx, F = S.scenes.fmt;
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, ...F.moveLines.map(text => ({ kind: 'ul', text }))]);
+  const items = app.doc.lines.slice(1);
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  const last = items[2];
+  tl.at(500, () => last.caretOn());
+  app.toast.key(tl, 1100, ['Esc'], 800);
+  tl.at(1160, () => { last.caretOff(); last.block(true); });
+  app.toast.key(tl, 2200, ['⌘', '⇧', '↑'], 900);
+  tl.at(2260, () => flipMoveUp(last.el));
+  app.toast.key(tl, 3600, ['Esc'], 700);
+  tl.at(3660, () => { last.block(false); last.caretOn(); });
+  tl.at(4400, () => last.caretOff());
+  return { hold: 1500 };
+}
+
+/** ⌘D: 낱말 → 문장 → 블록 → 노트 전체 */
+function expand(ctx) {
+  const { tl, S } = ctx, F = S.scenes.fmt;
+  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, { kind: 'p', text: F.expand }, { kind: 'ul', text: F.bullets[0] }, { kind: 'ul', text: F.bullets[1] }]);
+  const L = app.doc.lines[1], all = app.doc.lines;
+  const [a, b] = L.range(F.expandWord);
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  tl.at(500, () => L.caretAt(a + 1));
+  app.toast.key(tl, 1300, ['⌘', 'D'], 700);
+  tl.at(1360, () => { L.caretOff(); markRange(L.chars, a, b, 'sel'); });
+  app.toast.key(tl, 2500, ['⌘', 'D'], 700);
+  tl.at(2560, () => markRange(L.chars, 0, L.chars.length, 'sel'));
+  app.toast.key(tl, 3700, ['⌘', 'D'], 700);
+  tl.at(3760, () => { clearSelect(L.chars); L.block(true); });
+  app.toast.key(tl, 4900, ['⌘', 'D'], 700);
+  tl.at(4960, () => all.forEach(l => l.block(true)));
+  return { hold: 1600 };
+}
+
+/** Markdown 입력: #, -, [], > 다음 Space */
+function markdown(ctx) {
+  const { tl, S, lang } = ctx, F = S.scenes.fmt, sp = Math.max(26, typeSpeed(lang) - 10);
+  const specs = [['# ', F.heading, 'h1'], ['- ', F.bullets[0], 'ul'], ['[] ', F.checks[0], 'check'], ['> ', F.quote, 'quote']];
+  const app = noteApp(ctx, specs.map(([mark, text]) => ({ kind: 'p', text: mark + text, typed: true })));
+  const lines = app.doc.lines;
+  lines.slice(1).forEach(l => { l.el.hidden = true; });
+  focusAt(app, tl, 0, app.doc.flow, 20);
+  let t = 400;
+  specs.forEach(([mark, , kind], i) => {
+    const l = lines[i], n = [...mark].length;
+    tl.at(t, () => { lines[i - 1]?.caretOff(); l.el.hidden = false; l.caretOn(); });
+    t = typeChars(tl, t + 100, l.chars.slice(0, n - 1), 150);
+    app.toast.key(tl, t + 40, ['Space'], 600);
+    tl.at(t + 120, () => { l.chars.slice(0, n).forEach(c => c.remove()); l.chars.splice(0, n); l.setKind(kind); });
+    t = typeChars(tl, t + 320, l.chars, sp) + 300;
+  });
+  tl.at(t, () => lines.at(-1).caretOff());
+  return { hold: 1600 };
+}
+
+/* ---------- 다이어그램(⌘⇧D) ---------- */
+function diagram(ctx) {
+  const { tl, S } = ctx, N = S.scenes.note, D = N.diagram;
+  const app = noteApp(ctx, [...N.blocks.slice(0, 5)]);
+  const doc = app.doc, last = doc.lines.at(-1);
+  focusAt(app, tl, 0, doc.el, 0);
+  tl.at(400, () => last.caretOn());
+  let t = 1000;
+  app.toast.key(tl, t, ['⌘', '⇧', 'D'], 1000);
+  let ed;
+  tl.at(t + 80, () => { last.caretOff(); ed = buildDiagramEditor(S, { title: N.diagramTitle, width: 420 }); app.show(ed.el); });
+  // 사각형 도구로 첫 상자를 끌어 그리고 이름을 쓴다
+  const E = () => ed;
+  t += 700;
+  t = clickOn(app, tl, t, () => E().toolbar.button('rect'), { dur: 600, onClick: () => E().toolbar.set('rect') });
+  let ghost, box0;
+  const corner = (fx, fy) => () => { box0 = E().fig.tops[0]; const r = app.R(box0); return [r.x + r.w * fx, r.y + r.h * fy]; };
+  t = app.pointer.moveTo(tl, t + 100, corner(0, 0), 500);
+  t = app.pointer.drag(tl, t + 100, corner(0, 0), corner(1, 1), 700, p => {
+    if (!ghost) { ghost = E().ghost(); }
+    const b = E().fig.tops[0];
+    Object.assign(ghost.style, { left: b.offsetLeft + 'px', top: b.offsetTop + 26 + 'px', width: b.offsetWidth * p + 'px', height: b.offsetHeight * p + 'px' });
+  });
+  tl.at(t + 60, () => { ghost?.remove(); ghost = null; const b = E().fig.tops[0]; b.classList.add('on', 'sel'); E().mini.classList.add('on'); });
+  const label = [...D.top[0]];
+  label.forEach((_, i) => tl.at(t + 400 + i * 90, () => E().fig.label(E().fig.tops[0], label.slice(0, i + 1).join(''))));
+  t += 400 + label.length * 90 + 300;
+  // 나머지 상자와 화살표는 빠르게(같은 방법으로 그린다)
+  const total = 11;
+  const steps = [];
+  for (let i = 1; i < total; i++) steps.push(i);
+  steps.forEach((i, k) => {
+    const at = t + k * 230;
+    tl.at(at, () => {
+      const f = E().fig, part = f.parts[i];
+      f.tops.concat(f.bottoms).forEach(b => b.classList.remove('sel'));
+      if (part.classList.contains('bx')) {
+        const idx = f.tops.indexOf(part);
+        const text = idx >= 0 ? D.top[idx] : D.bottom[f.bottoms.indexOf(part)];
+        f.label(part, text); part.classList.add('sel');
+      }
+      f.reveal(i);
+    });
+    app.pointer.moveTo(tl, at - 200, () => { const p = E().fig.parts[i]; const r = app.R(p.tagName === 'path' ? E().fig.el : p); return p.tagName === 'path' ? [r.x + r.w * (.2 + (k % 3) * .3), r.y + r.h * .45] : [r.x + r.w * .7, r.y + r.h * .7]; }, 200);
+  });
+  t += steps.length * 230 + 300;
+  tl.at(t, () => E().fig.tops.concat(E().fig.bottoms).forEach(b => b.classList.remove('sel')));
+  // 완료 → 노트에 그림이 들어간다
+  t = clickOn(app, tl, t + 400, () => E().done, { dur: 700 });
+  let block;
+  tl.at(t, () => {
+    app.show(doc.el);
+    block = diagramBlock(D, { width: 470, shown: true });
+    last.el.after(block.el);
+    doc.scrollTo(Math.max(0, block.el.offsetTop - 120));
+  });
+  app.pointer.hide(tl, t + 300);
+  return { hold: 2400 };
+}
+
+/* ---------- 노트 옆 브라우저 ---------- */
+function browser(ctx) {
+  const { tl, S, lang } = ctx, N = S.scenes.note, B = S.scenes.browser;
+  const app = noteApp(ctx, [...N.blocks.slice(0, 4), { kind: 'p', text: N.browserLine, typed: true }], { panel: false, titlebar: true });
+  const doc = app.doc, extra = doc.lines.at(-1);
+  extra.el.hidden = true;
+  const br = buildBrowser(S);
+  let t = clickOn(app, tl, 500, app.globe, { dur: 700, hover: on => app.globe.classList.toggle('hot', on) });
+  tl.at(t, () => { app.center.classList.add('split'); app.center.appendChild(br.el); app.globe.classList.add('hot'); });
+  focusAt(app, tl, t, br.el, 0);
+  t = clickOn(app, tl, t + 600, br.address, { dur: 600, onClick: () => br.address.classList.add('focus') });
+  let typed = [];
+  const q = [...B.query];
+  q.forEach((_, i) => tl.at(t + 200 + i * typeSpeed(lang), () => { if (!typed.length) typed = br.type(B.query); typed[i]?.classList.add('on'); }));
+  t += 200 + q.length * typeSpeed(lang) + 350;
+  app.toast.key(tl, t, ['Enter'], 700);
+  tl.at(t + 40, () => br.address.classList.remove('focus'));
+  t = tl.during(t + 60, 900, p => br.load(p));
+  tl.at(t, () => { br.load(0); br.open(); });
+  app.toast.key(tl, t + 900, ['⌘', '+'], 900);
+  tl.at(t + 960, () => br.setZoom(125));
+  // 찾은 내용을 노트에 적는다
+  focusAt(app, tl, t + 2000, doc.el, 0);
+  tl.at(t + 2000, () => { extra.el.hidden = false; extra.caretOn(); });
+  t = typeChars(tl, t + 2100, extra.chars, typeSpeed(lang));
+  tl.at(t + 300, () => extra.caretOff());
+  app.pointer.hide(tl, t);
+  return { hold: 2000 };
 }
 
 export const noteScenes = {
+  'note-slash': ctx => table(ctx, { viaSlash: true }),
+  table: ctx => table(ctx),
+  diagram,
+  browser,
   bold: ctx => inlineFormat(ctx, ['⌘', 'B'], 'b'),
   italic: ctx => inlineFormat(ctx, ['⌘', 'I'], 'i'),
   underline: ctx => inlineFormat(ctx, ['⌘', 'U'], 'u'),
-  strikethrough: ctx => inlineFormat(ctx, ['⌘', '⇧', 'S'], 's'),
-  'inline-code': ctx => inlineFormat(ctx, ['⌘', 'E'], 'code', 'selSmall'),
-
-  link: ctx => {
-    const { tl, S, lang } = ctx, D = S.scenes.doc;
-    const f = base(ctx, [{ text: D.h2, kind: 'h2' }, { text: D.line1 }, { text: D.target, typed: true }]);
-    const line = f.doc.lines[2];
-    line.caretOn();
-    let t = typeChars(tl, 400, line.chars, speed(lang));
-    const [a, b] = line.range(D.linkWord);
-    t = sweepSelect(tl, t + 500, line.chars, a, b);
-    const press = t + 400;
-    f.toast.key(tl, press, ['⌘', 'K'], 900);
-    let pop;
-    tl.at(press + 80, () => {
-      const r = rectIn(f.frame, line.chars[a]);
-      pop = linkPopover(f.frame, Math.min(r.x, 380), r.y + 30); pop.show();
-      pop.chars = pop.typeTarget(D.url);
-    });
-    tl.at(press + 700, () => pop.ph.classList.add('off'));
-    [...D.url].forEach((_, i) => tl.at(press + 700 + i * 28, () => pop.chars[i].classList.add('on')));
-    const enter = press + 700 + D.url.length * 28 + 350;
-    f.toast.key(tl, enter, ['Enter'], 800);
-    tl.at(enter + 60, () => { pop.hide(); markRange(line.chars, a, b, 'a'); clearSelect(line.chars); });
-    return { hold: 1500 };
-  },
-
-  'block-1': ctx => heading(ctx, 1),
-  'block-2': ctx => heading(ctx, 2),
-  'block-3': ctx => heading(ctx, 3),
-
-  checklist: ctx => {
-    const { tl } = ctx;
-    const { f, items, t } = listScene(ctx, ['⌘', '⌥', '4'], 'check');
-    const r = rectIn(f.frame, items[0].el);
-    f.pointer.show(tl, t + 200);
-    f.pointer.jump(tl, t + 200, r.x + 80, r.y + 70);
-    f.pointer.moveTo(tl, t + 250, r.x + 9, r.y + 13, 500);
-    f.pointer.click(tl, t + 800);
-    tl.at(t + 860, () => items[0].check(true));
-    return { hold: 1700 };
-  },
-
-  bullet: ctx => {
-    const { tl } = ctx;
-    const { f, items, t } = listScene(ctx, ['⌘', '⌥', '5'], 'ul');
-    tl.at(t + 300, () => items[1].caretOn());
-    f.toast.key(tl, t + 700, ['Tab'], 850);
-    tl.at(t + 760, () => items[1].setKind('ul', { indent: 1 }));
-    tl.at(t + 1500, () => items[1].caretOff());
-    return { hold: 1700 };
-  },
-
-  numbered: ctx => {
-    const { tl, S, lang } = ctx;
-    const { f, items, t } = listScene(ctx, ['⌘', '⌥', '6'], 'ol');
-    tl.at(t + 300, () => items[2].caretOn());
-    f.toast.key(tl, t + 700, ['Enter'], 850);
-    const next = f.doc.addLine(S.scenes.doc.list4, 'ol', { typed: true, kindOpts: { n: 4 } });
-    tl.at(t + 760, () => { items[2].caretOff(); next.caretOn(); });
-    const end = typeChars(tl, t + 1000, next.chars, speed(lang));
-    tl.at(end + 200, () => next.caretOff());
-    return { hold: 1600 };
-  },
-
-  'block-code': ctx => {
-    const { tl, S } = ctx, D = S.scenes.doc;
-    const f = base(ctx, [{ text: D.h2, kind: 'h2' }, { text: D.line1 }, { text: D.code, typed: true }]);
-    const line = f.doc.lines[2];
-    line.caretOn();
-    let t = typeChars(tl, 400, line.chars, 40);
-    t = sweepSelect(tl, t + 500, line.chars, 0, line.chars.length, 300);
-    const press = t + 400;
-    f.toast.key(tl, press, ['⌘', '⌥', '8'], 950);
-    tl.at(press + 60, () => { line.caretOff(); line.setKind('code', { lang: UI.codeLang }); clearSelect(line.chars); });
-    return { hold: 1700 };
-  },
-
-  'markdown-quote': ctx => {
-    const { tl, S, lang } = ctx, D = S.scenes.doc, sp = speed(lang);
-    const f = base(ctx, [{ text: D.h2, kind: 'h2' }, { text: D.line1 }, { text: '> ' + D.quote, typed: true }]);
-    const line = f.doc.lines[2];
-    line.caretOn();
-    let t = typeChars(tl, 500, line.chars.slice(0, 2), 180);
-    f.toast.key(tl, t - 180, ['Space'], 800);
-    tl.at(t, () => { line.hideRange(0, 2); line.setKind('quote'); });
-    t = typeChars(tl, t + 300, line.chars.slice(2), sp);
-    f.toast.key(tl, t + 500, ['Enter'], 850);
-    const next = f.doc.addLine(D.afterQuote, 'p', { typed: true });
-    tl.at(t + 560, () => { line.caretOff(); next.caretOn(); });
-    const end = typeChars(tl, t + 900, next.chars, sp);
-    tl.at(end + 200, () => next.caretOff());
-    return { hold: 1500 };
-  },
-
-  selection: ctx => {
-    const { tl, S } = ctx, D = S.scenes.doc;
-    const f = base(ctx, [{ text: D.h2, kind: 'h2' }, { text: D.line1 }, { text: D.target }]);
-    const [h2, l1, l2] = f.doc.lines;
-    const [a, b] = l2.range(D.selSmall);
-    // 캐럿을 단어 안에 둔다
-    tl.at(300, () => { l2.chars[a].before(l2.caret); });
-    const k1 = 900;
-    f.toast.key(tl, k1, ['⌘', 'D'], 1200);
-    tl.at(k1 + 60, () => markRange(l2.chars, a, b, 'sel'));
-    const k2 = k1 + 1500;
-    tl.at(k2, () => f.toast.pulse(['⌘', 'D']));
-    tl.at(k2 + 60, () => markRange(l2.chars, 0, l2.chars.length, 'sel'));
-    const k3 = k2 + 1500;
-    tl.at(k3, () => f.toast.pulse(['⌘', 'D']));
-    tl.at(k3 + 60, () => { [h2, l1].forEach(l => markRange(l.chars, 0, l.chars.length, 'sel')); });
-    tl.at(k3 + 1200, () => f.toast.hide());
-    tl.wait(k3, 1300);
-    return { hold: 1500 };
-  },
-
-  'map-search-focus': ctx => {
-    const { tl, S, lang } = ctx, M = S.scenes.map;
-    const f = buildMapFrame(ctx.root, { S, reduced: ctx.reduced });
-    const press = 700;
-    f.toast.key(tl, press, ['⌘', 'K'], 900);
-    tl.at(press + 60, () => f.focus(true));
-    const { chars, ph } = f.typeTarget(M.query);
-    tl.at(press + 600, () => ph.classList.add('off'));
-    let t = typeChars(tl, press + 650, chars, speed(lang) + 20);
-    tl.at(t + 150, () => {
-      f.sugg.classList.add('on');
-      [...f.sugg.children].forEach((d, i) => { d.innerHTML = esc(M.suggestions[i]).replace(esc(M.query), `<em>${esc(M.query)}</em>`); d.classList.toggle('hot', i === 0); });
-    });
-    tl.at(t + 900, () => { f.glow.style.left = '150px'; f.glow.style.top = '120px'; f.glow.classList.add('on'); });
-    tl.wait(t, 1400);
-    return { hold: 1600 };
-  },
+  strike: ctx => inlineFormat(ctx, ['⌘', '⇧', 'S'], 's'),
+  'inline-code': ctx => inlineFormat(ctx, ['⌘', '⇧', 'E'], 'code', 'code', 'formula'),
+  mark: ctx => inlineFormat(ctx, ['⌘', '⇧', 'H'], 'mark'),
+  link: linkScene,
+  headings,
+  bullet,
+  numbered,
+  checklist,
+  quote,
+  codeblock: codeBlock,
+  blocks,
+  expand,
+  markdown,
 };
-
-const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
