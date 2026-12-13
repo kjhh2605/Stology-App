@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "summary", "concepts", "not_covered", "misconceptions", "review_questions"],
+  "properties": {
+    "title": {"type": "string", "minLength": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "concepts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "questions", "status", "note", "material", "quote"],
+        "properties": {
+          "name": {"type": "string"},
+          "questions": {"type": "array", "items": {"type": "integer"}},
+          "status": {"type": "string", "enum": ["explained", "partial", "missing"]},
+          "note": {"type": "string"},
+          "material": {"type": "string"},
+          "quote": {"type": "string"}
+        }
+      }
+    },
+    "not_covered": {"type": "array", "items": {"type": "string"}},
+    "misconceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["said", "correction", "material", "quote"],
+        "properties": {
+          "said": {"type": "string"},
+          "correction": {"type": "string"},
+          "material": {"type": "string"},
+          "quote": {"type": "string"}
+        }
+      }
+    },
+    "review_questions": {"type": "array", "items": {"type": "string"}}
+  }
+}

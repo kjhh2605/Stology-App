@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "habits", "answers"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1},
+    "habits": {"type": "array", "items": {"type": "string"}},
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "structure", "note", "rewrite"],
+        "properties": {
+          "number": {"type": "integer"},
+          "structure": {"type": "string", "enum": ["conclusion_first", "conclusion_late", "no_conclusion"]},
+          "note": {"type": "string"},
+          "rewrite": {"type": "string"}
+        }
+      }
+    }
+  }
+}

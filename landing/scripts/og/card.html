@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- 공유 미리보기(public/og-ko.jpg·og-en.jpg) 렌더러. 개발 서버에서 /scripts/og/card.html?lang=ko|en 을 1200×630으로 열어 캡처한다.
+     문구는 i18n(hero.title·hero.req·og.lead), 오른쪽 앱 화면은 첫 화면 투어의 '질문' 장면(ask-blocks)을 끝 상태로 그린 것이다.
+     렌더가 끝나면 window.__ogReady가 true가 된다. 빌드에는 들어가지 않는다.
+     다시 만들기: aside repl --file landing/scripts/og/capture.js > /tmp/og.txt && node landing/scripts/og/save.mjs /tmp/og.txt -->
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>Stology OG</title>
+<style>
+  @font-face{font-family:SUIT;src:url('/fonts/SUIT-Variable.woff2') format('woff2');font-weight:100 900}
+  html,body{margin:0;background:#fff}
+  .og{position:relative;width:1200px;height:630px;overflow:hidden;font-family:SUIT,-apple-system,BlinkMacSystemFont,sans-serif;color:#15162a;-webkit-font-smoothing:antialiased;
+    background:radial-gradient(720px 520px at 86% 4%,#e4e2ff,transparent 70%),radial-gradient(560px 380px at 64% 112%,#fff1bd,transparent 62%),linear-gradient(180deg,#f6f6fc,#fff 70%)}
+  .brand{position:absolute;left:72px;top:62px;display:flex;align-items:center;gap:12px;font-size:30px;font-weight:800;letter-spacing:-.035em}
+  .brand img{width:38px;height:38px}
+  h1{position:absolute;left:72px;top:170px;margin:0;font-size:60px;line-height:1.22;font-weight:800;letter-spacing:-.045em;white-space:nowrap}
+  h1 mark.hl{color:inherit;background:linear-gradient(transparent 60%,#ffe066 60%,#ffe066 94%,transparent 94%);padding:0 .06em}
+  .lead{position:absolute;left:72px;top:352px;width:440px;margin:0;font-size:22px;line-height:1.6;color:#5f627b;word-break:keep-all;text-wrap:balance}
+  .req{position:absolute;left:72px;bottom:58px;margin:0;font-size:16px;color:#8f92a9;letter-spacing:.01em}
+  /* 폭 620px 미만이면 장면이 모바일 카메라(확대)로 바뀐다(runtime.js fitFrame). 그보다 넓게 둔다 */
+  .shot{position:absolute;left:548px;top:124px;width:628px}
+  .shot .key-toast{display:none}
+  .shot .app-frame-wrap{box-shadow:0 50px 100px -44px rgba(38,33,120,.42),0 20px 44px -24px rgba(38,33,120,.24),0 0 0 1px rgba(60,60,120,.09)}
+</style>
+</head>
+<body>
+<div class="og"><div class="brand"><img src="/mark.png" alt="">Stology</div><h1></h1><p class="lead"></p><p class="req"></p><div class="shot"></div></div>
+<script type="module">
+import '/src/app-ui.css';
+import ko from '/src/i18n/ko.js';
+import en from '/src/i18n/en.js';
+import { createPlayer } from '/src/scenes/runtime.js';
+import { loadScene } from '/src/scenes/index.js';
+
+const lang = new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'ko';
+document.documentElement.lang = lang;
+const S = lang === 'en' ? en : ko;
+const h1 = document.querySelector('h1');
+h1.innerHTML = S.hero.title.join('<br>');
+document.querySelector('.lead').textContent = S.og.lead;
+// 버전은 넣지 않는다. 새 버전마다 카드를 다시 그리지 않아도 되게
+document.querySelector('.req').textContent = S.hero.req.filter(r => !r.includes('{version}')).join(' · ');
+await document.fonts.ready;
+// 제목이 앱 화면에 닿지 않게 글자 크기를 줄인다(왼쪽 글 영역 450px)
+for (let size = 60; h1.scrollWidth > 450 && size > 40; size -= 1) h1.style.fontSize = size + 'px';
+const build = await loadScene('ask-blocks');
+createPlayer(document.querySelector('.shot'), ctx => build({ ...ctx, S, lang, kind: 'window' }), { reduced: true });
+await new Promise(r => setTimeout(r, 600));
+window.__ogReady = true;
+</script>
+</body>
+</html>
