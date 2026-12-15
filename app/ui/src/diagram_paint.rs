@@ -25,9 +25,27 @@ pub fn region(a: Point, b: Point) -> NSRect {
 fn point([x, y]: Point) -> NSPoint {
     NSPoint::new(x, y)
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Measure,
+    Draw,
+    // Leaves the label to the text field above it, but keeps its gap in an arrow.
+    DrawUnderField,
+}
+/// The size of a label as it is drawn, line breaks included.
+pub unsafe fn label_size(text: &str, font_size: f64) -> [f64; 2] {
+    let font = crate::font::regular(font_size);
+    let attrs = NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]);
+    let width = text
+        .split('\n')
+        .map(|line| NSString::from_str(line).sizeWithAttributes(Some(&attrs)).width)
+        .fold(0., f64::max);
+    [width, text.split('\n').count() as f64 * font_size * 1.25]
+}
 // Measure the same paths and font layout that we paint. In particular, an
 // attached arrow's stored endpoints need not coincide with its visible ends.
-unsafe fn render_element(e: &Element, diagram: &Diagram, drawing: bool, line_width: f64) -> Option<NSRect> {
+unsafe fn render_element(e: &Element, diagram: &Diagram, pass: Pass, line_width: f64) -> Option<NSRect> {
+    let drawing = pass != Pass::Measure;
     let mut extents: Option<NSRect> = None;
     let mut include = |r: NSRect| {
         extents = Some(extents.map_or(r, |bounds| NSUnionRect(bounds, r)));
@@ -121,6 +139,9 @@ unsafe fn render_element(e: &Element, diagram: &Diagram, drawing: bool, line_wid
             include(NSInsetRect(path.bounds(), -0.85, -0.85));
         }
     }
+    if pass == Pass::DrawUnderField {
+        return None;
+    }
     for (text, frame) in label {
         if drawing {
             text.drawAtPoint_withAttributes(frame.origin, attrs);
@@ -150,21 +171,32 @@ pub unsafe fn outline(e: &Element) -> Retained<NSBezierPath> {
     }
 }
 pub unsafe fn element_bounds(e: &Element, diagram: &Diagram) -> NSRect {
-    render_element(e, diagram, false, 1.7).unwrap_or_else(|| region(e.a, e.b))
+    render_element(e, diagram, Pass::Measure, 1.7).unwrap_or_else(|| region(e.a, e.b))
 }
 pub unsafe fn paint(diagram: &Diagram) {
     paint_with_line_width(diagram, 1.7);
 }
 pub unsafe fn paint_with_line_width(diagram: &Diagram, width: f64) {
     for e in &diagram.0 {
-        render_element(e, diagram, true, width);
+        render_element(e, diagram, Pass::Draw, width);
+    }
+}
+/// Paints everything but the label of element `i`, which currently reads `text`.
+pub unsafe fn paint_editing(diagram: &Diagram, i: usize, text: &str) {
+    for (n, e) in diagram.0.iter().enumerate() {
+        if n == i {
+            let edited = Element { text: text.into(), ..e.clone() };
+            render_element(&edited, diagram, Pass::DrawUnderField, 1.7);
+        } else {
+            render_element(e, diagram, Pass::Draw, 1.7);
+        }
     }
 }
 pub unsafe fn content_bounds(diagram: &Diagram) -> NSRect {
     let bounds = diagram
         .0
         .iter()
-        .filter_map(|e| render_element(e, diagram, false, 1.7))
+        .filter_map(|e| render_element(e, diagram, Pass::Measure, 1.7))
         .reduce(|a, b| NSUnionRect(a, b))
         .unwrap_or_else(|| NSRect::new(NSPoint::ZERO, NSSize::new(80., 48.)));
     NSIntegralRect(bounds)

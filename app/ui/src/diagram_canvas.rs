@@ -1,6 +1,6 @@
 //! Native note diagram editor. A pointer gesture contributes one undo step.
 use super::*;
-use editor::diagram_paint::{color, element_bounds, paint, region};
+use editor::diagram_paint::{color, element_bounds, label_size, paint, paint_editing, region};
 use objc2::DefinedClass;
 use stology_core::diagram_svg::{Diagram, Element, Kind, Point, HEIGHT, WIDTH};
 
@@ -83,15 +83,10 @@ impl Model {
     fn bounds(&self, i: usize) -> (Point, Point) {
         let e = &self.document.0[i];
         if e.kind == Kind::Text {
-            let width = e
-                .text
-                .chars()
-                .map(|c| if c.is_ascii() { 0.62 } else { 1. })
-                .sum::<f64>()
-                * e.font_size;
+            let [width, height] = unsafe { label_size(&e.text, e.font_size) };
             return (
-                [e.a[0], e.a[1] - e.font_size * 0.65],
-                [e.a[0] + width.max(14.), e.a[1] + e.font_size * 0.65],
+                [e.a[0], e.a[1] - height / 2.],
+                [e.a[0] + width.max(14.), e.a[1] + height / 2.],
             );
         }
         e.corners(&self.document.0)
@@ -446,16 +441,7 @@ define_class!(
             }else{false}
         }
         #[unsafe(method(controlTextDidChange:))]
-        fn change_text(&self,_:&NSNotification){unsafe{
-            if let Some((_, field)) = self.ivars().field.borrow().as_ref() {
-                if let Some(editor) = field.currentEditor() {
-                    let mut frame = field.frame();
-                    let rows = editor.string().to_string().split('\n').count();
-                    frame.size.height = (rows as f64 * field.font().unwrap().pointSize() * 1.25 + 8.).max(26.);
-                    field.setFrame(frame);
-                }
-            }
-        }}
+        fn change_text(&self,_:&NSNotification){unsafe{self.fit_field();}}
         #[unsafe(method(controlTextDidEndEditing:))]
         fn end_text(&self,_:&NSNotification){unsafe{self.finish_text(true);}}
     }
@@ -465,13 +451,30 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))] fn accepts(&self)->bool{true}
         #[unsafe(method(drawRect:))] fn draw(&self,dirty:NSRect){unsafe{
             NSColor::whiteColor().setFill();NSBezierPath::fillRect(dirty);
-            let m=self.ivars().model.borrow();paint(&m.document);
+            let m=self.ivars().model.borrow();
+            let editing = self.editing();
+            match &editing {
+                Some((i, text, _)) => paint_editing(&m.document, *i, text),
+                None => paint(&m.document),
+            }
             for &i in &m.selected {
+                if editing.as_ref().is_some_and(|(edited, ..)| *edited == i) { continue; }
                 let(a,b)=m.bounds(i);
                 let path=NSBezierPath::bezierPathWithRect(NSInsetRect(region(a,b), -1., -1.));crate::theme::accent_medium(1.0).setStroke();let dash=[3.,3.];path.setLineDash_count_phase(dash.as_ptr(),2,0.);path.stroke();
                 if m.selected.len() != 1 || m.tool == AREA_SELECT { continue; }
                 let e=&m.document.0[i];let handles=if e.kind==Kind::Arrow{let(a,b)=e.ends(&m.document.0);vec![a,b]}else{vec![b]};
                 for [x,y] in handles{crate::theme::accent_medium(1.0).setFill();NSBezierPath::fillRect(rect(x-3.5,y-3.5,7.,7.));}
+            }
+            // The text being typed sits where it will stay, in a light frame of its own.
+            if let Some((.., frame)) = editing {
+                let frame = NSInsetRect(frame, -4., -3.);
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 5., 5.);
+                let accent = crate::theme::accent_medium(1.0);
+                accent.colorWithAlphaComponent(0.07).setFill();
+                path.fill();
+                accent.colorWithAlphaComponent(0.75).setStroke();
+                path.setLineWidth(1.25 / self.canvas_zoom());
+                path.stroke();
             }
             if let Some(g) = &m.drag {
                 g.paint_guides(self.canvas_zoom());
@@ -490,6 +493,7 @@ define_class!(
                 path.stroke();
             }
         }}
+        #[unsafe(method(composing:))] fn composing(&self,_:&NSNotification){unsafe{self.fit_field();}}
         #[unsafe(method(mouseDown:))]fn down(&self,event:&NSEvent){unsafe{
             self.palette().close();
             self.ivars().pan_anchor.set(None);
@@ -712,24 +716,16 @@ impl Surface {
         if e.kind == Kind::Pen {
             return;
         }
-        let (a, b) = e.corners(&m.document.0);
-        let [cx, cy] = e.label_point(&m.document.0);
-        let width = (b[0] - a[0]).max(140.).min(450.);
-        let x = if e.kind == Kind::Text {
-            a[0]
-        } else {
-            cx - width / 2.
-        };
-        let field = NSTextField::initWithFrame(
-            NSTextField::alloc(mtm()),
-            rect(
-                x.clamp(0., WIDTH - width),
-                (cy - 13.).max(0.),
-                width,
-                (e.label_lines().count() as f64 * e.font_size * 1.25 + 8.).max(26.),
-            ),
-        );
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm()), NSRect::ZERO);
+        // The canvas draws the frame, so the text alone shows over the drawing.
+        field.setBezeled(false);
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
         field.setMaximumNumberOfLines(0);
+        if e.kind != Kind::Text {
+            field.setAlignment(NSTextAlignment::Center);
+        }
         field.setFont(Some(&font::regular(e.font_size)));
         field.setTextColor(Some(&color(e.label_color())));
         field.setStringValue(&NSString::from_str(&e.text));
@@ -738,11 +734,52 @@ impl Surface {
         drop(m);
         self.addSubview(&field);
         *self.ivars().field.borrow_mut() = Some((i, field.clone()));
+        self.fit_field();
         field.selectText(None);
+        // A syllable still being composed changes the selection but reports no
+        // text change, and the field has to grow with it.
+        if let Some(editor) = field.currentEditor() {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(composing:),
+                Some(NSTextViewDidChangeSelectionNotification),
+                Some(&editor),
+            );
+        }
+    }
+    /// The element being edited, its text so far with any unfinished syllable,
+    /// and where the field is.
+    fn editing(&self) -> Option<(usize, String, NSRect)> {
+        let field = self.ivars().field.borrow();
+        let (i, field) = field.as_ref()?;
+        let text = field.currentEditor().map_or_else(|| field.stringValue(), |editor| editor.string());
+        Some((*i, text.to_string(), field.frame()))
+    }
+    /// Keeps the field exactly over the place where its text will be drawn.
+    unsafe fn fit_field(&self) {
+        let Some((i, text, _)) = self.editing() else { return };
+        let m = self.ivars().model.borrow();
+        let e = &m.document.0[i];
+        let [width, height] = label_size(&text, e.font_size);
+        // Room for the caret, and two points the text cell keeps free on each side.
+        let width = width.max(e.font_size * 2.) + 10.;
+        let [cx, cy] = e.label_point(&m.document.0);
+        let x = if e.kind == Kind::Text { e.a[0] - 2. } else { cx - width / 2. };
+        let frame = rect(x.min(WIDTH - width).max(0.), (cy - height / 2.).max(0.), width, height);
+        drop(m);
+        if let Some((_, field)) = self.ivars().field.borrow().as_ref() {
+            field.setFrame(frame);
+        }
+        self.setNeedsDisplay(true);
     }
     unsafe fn finish_text(&self, commit: bool) {
         let taken = self.ivars().field.borrow_mut().take();
         if let Some((i, field)) = taken {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                self,
+                Some(NSTextViewDidChangeSelectionNotification),
+                None,
+            );
             let mut m = self.ivars().model.borrow_mut();
             // A standalone label starts as a temporary empty element. Keep its
             // insertion and its first committed text in the same undo step.

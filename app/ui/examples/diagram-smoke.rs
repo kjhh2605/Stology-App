@@ -90,7 +90,18 @@ unsafe fn menu_item(tag: isize) -> Retained<NSMenuItem> {
     item
 }
 unsafe fn item_title(menu: &NSMenu, index: isize) -> String {
-    menu.itemAtIndex(index).unwrap().title().to_string()
+    // The inline icon is an attachment character and a space before the title.
+    let title = menu.itemAtIndex(index).unwrap().title().to_string();
+    title.trim_start_matches(['\u{fffc}', '\u{2002}']).to_owned()
+}
+// Writes what the view shows when a directory is given in DIAGRAM_SHOTS.
+unsafe fn shot(view: &NSView, name: &str) {
+    let Ok(dir) = std::env::var("DIAGRAM_SHOTS") else { return };
+    view.displayIfNeeded();
+    let rep = view.bitmapImageRepForCachingDisplayInRect(view.bounds()).unwrap();
+    view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);
+    let png = rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()).unwrap();
+    std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png.to_vec()).unwrap();
 }
 
 fn main() {
@@ -107,6 +118,7 @@ fn main() {
             false,
         );
         window.setReleasedWhenClosed(false);
+        window.setAppearance(NSAppearance::appearanceNamed(NSAppearanceNameAqua).as_deref());
         let canvas = diagram_canvas::Canvas::new(Default::default(), "제목 없음".into(), NSRange::new(0, 0), None);
         let divider = |frame: NSRect| rect(28., frame.max().y + 1., frame.size.width - 42., 1.);
         canvas.layout(frame, divider(frame));
@@ -481,6 +493,49 @@ fn main() {
         let svg = labelled.svg("화살표").unwrap();
         assert!(svg.contains("stroke-dasharray") && svg.matches("<text").count() == 1);
         assert_eq!(stology_core::diagram_svg::Diagram::read(&svg).unwrap().0, labelled);
+
+        // While a label is typed, only the field shows it, over the place it will be drawn.
+        use stology_core::diagram_svg::{Diagram, Element, Kind};
+        let mut frame_box = Element::new(1, Kind::Rect, [60., 70.]);
+        frame_box.b = [420., 300.];
+        let mut title = Element::new(2, Kind::Text, [185., 40.]);
+        (title.text, title.font_size) = ("Skills".into(), 38.);
+        let mut note = Element::new(3, Kind::Text, [120., 104.]);
+        (note.text, note.font_size) = ("(아래 항목은 전부 임시)".into(), 20.);
+        let mut item = Element::new(4, Kind::Text, [170., 200.]);
+        (item.text, item.font_size) = ("* crowd-erd".into(), 18.);
+        let canvas = diagram_canvas::Canvas::new(Diagram(vec![frame_box, title, note, item]), "글자".into(), NSRange::new(0, 0), None);
+        canvas.layout(frame, divider(frame));
+        window.setContentView(Some(&canvas.root));
+        window.makeKeyAndOrderFront(None);
+        let scroll = canvas.root.subviews().objectAtIndex(0).downcast::<NSScrollView>().unwrap();
+        let surface = scroll.documentView().unwrap();
+        canvas.focus();
+        let at = |x: f64, y: f64| surface.convertPoint_toView(NSPoint::new(x, y), None);
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(150., 104.));
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(150., 104.));
+        shot(&canvas.root, "1-selected");
+        key(&window, "\r", 36);
+        let field = surface.subviews().objectAtIndex(0).downcast::<NSTextField>().unwrap();
+        assert!(!field.isBezeled() && !field.drawsBackground() && field.focusRingType() == NSFocusRingType::None);
+        assert!((field.frame().mid().y - 104.).abs() < 1e-6 && field.frame().origin.x == 118.);
+        shot(&canvas.root, "2-editing");
+        let full = field.frame().size.width;
+        let input = field.currentEditor().unwrap().downcast::<NSTextView>().unwrap();
+        // The field follows unfinished syllables, not only finished words.
+        let _: () = msg_send![&input, insertText:&*NSString::from_str("(아래 항"), replacementRange:NSRange::new(usize::MAX,0)];
+        let marked = NSString::from_str("칭");
+        let short = field.frame().size.width;
+        let _: () = msg_send![&input, setMarkedText:&*marked, selectedRange:NSRange::new(1,0), replacementRange:NSRange::new(usize::MAX,0)];
+        let composing = field.frame().size.width;
+        assert!(short < composing && composing < full, "{short} {composing} {full}");
+        shot(&canvas.root, "3-composing");
+        let _: () = msg_send![&input, unmarkText];
+        let _: () = msg_send![&input, insertText:&*NSString::from_str(" 항목\n둘째 줄"), replacementRange:NSRange::new(usize::MAX,0)];
+        assert_eq!(field.frame().size.height, 50.);
+        shot(&canvas.root, "4-two-lines");
+        assert_eq!(canvas.document().0[2].text, "(아래 항칭 항목\n둘째 줄");
+        shot(&canvas.root, "5-committed");
         println!("diagram-smoke passed");
     }
 }
