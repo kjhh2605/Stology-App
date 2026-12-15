@@ -6,6 +6,7 @@
 - 제품 정책: [docs/product-policy.md](docs/product-policy.md)
 - 단축키와 Markdown 입력: [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md)
 - 노트 이미지·다이어그램: [docs/note-images.md](docs/note-images.md)
+- 라이선스: [GPL-3.0](../LICENSE)
 - 외부 코드·라이선스: [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md)
 
 아래 빌드 명령은 저장소 루트 기준이며 `dist/`는 `app/dist/`를 뜻한다.

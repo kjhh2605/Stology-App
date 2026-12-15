@@ -31,3 +31,11 @@
 | PDF               | 필기, 분석                       |
 | PNG · JPEG · HEIC | 미리보기, 분석                     |
 | PPTX              | 미리보기, 분석 (`.ppt`는 지원하지 않습니다) |
+
+## 라이선스
+
+Copyright (C) 2026 kjhh2605
+
+Stology의 소스 코드는 [GNU General Public License v3.0](LICENSE)(`GPL-3.0-only`)으로 배포합니다. 수정하거나 포함한 프로그램을 배포할 때는 같은 라이선스로 소스 코드를 함께 제공해야 합니다. 이 프로그램은 어떠한 보증도 없이 제공됩니다.
+
+함께 포함된 글꼴·아이콘·라이브러리에는 각각의 라이선스가 적용됩니다. [외부 코드·라이선스 기록](app/docs/THIRD-PARTY.md)

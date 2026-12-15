@@ -17,8 +17,8 @@ if [[ "$INSTALL" == true ]]; then
 fi
 ID="$(python3 "$ROOT/scripts/signing-identity.py")"
 # 공개 배포(scripts/release.sh)가 지정한다. 개발 빌드는 기본값과 Sparkle 없는 앱을 쓴다.
-VERSION="${STOLOGY_VERSION:-1.0.0}"
-BUILD="${STOLOGY_BUILD:-11}"
+VERSION="${STOLOGY_VERSION:-1.0.1}"
+BUILD="${STOLOGY_BUILD:-12}"
 SPARKLE="${STOLOGY_SPARKLE:-}"
 FEED_URL='https://stology-app.vercel.app/updates/appcast.xml'
 SPARKLE_PUBLIC_KEY='pWi1bdG0ZNvvkjO7LTCdSwWH7gia/gQ/Nuo0EX+uJtg='
@@ -37,6 +37,7 @@ xcrun swiftc -O -target arm64-apple-macosx14.0 "$ROOT/native/Extraction.swift" -
 cp -R "$ROOT/core/ai" "$APP/Contents/Resources/"
 python3 "$ROOT/scripts/third-party.py"
 mkdir -p "$APP/Contents/Resources/Licenses"
+cp "$ROOT/../LICENSE" "$APP/Contents/Resources/Licenses/Stology-GPL-3.0.txt"
 cp "$ROOT/docs/THIRD-PARTY.md" "$APP/Contents/Resources/Licenses/"
 cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/Licenses/SUIT-OFL.txt"
 cp -R "$ROOT/docs/third-party" "$APP/Contents/Resources/Licenses/"
