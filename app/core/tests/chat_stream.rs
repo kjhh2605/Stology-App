@@ -38,7 +38,8 @@ for line in sys.stdin:
   assert v['params']['model']=='gpt-6.1-terra'
   if v['params']['input'][0]['type']=='text':
    assert v['params']['input'][0]['text'].startswith('https://example.org/notes')
-   print(json.dumps({'method':'item/started','params':{'item':{'type':'webSearch'}}}),flush=True)
+   for step in ['started','started','completed','completed']:
+    print(json.dumps({'method':'item/'+step,'params':{'item':{'type':'webSearch'}}}),flush=True)
    print(json.dumps({'method':'item/agentMessage/delta','params':{'delta':mode}}),flush=True)
    print(json.dumps({'method':'turn/completed','params':{'turn':{'status':'completed'}}}),flush=True)
    continue
@@ -198,6 +199,10 @@ for line in sys.stdin:
   reported=tools.split(',')
   if (pathlib.Path(__file__).parents[2]/'extra-tool').exists():reported.append('Read')
   print(json.dumps({'type':'system','subtype':'init','tools':reported,'session_id':'claude-fixture'}),flush=True)
+  if (pathlib.Path(__file__).parents[2]/'search-first').exists():
+   for name in ['WebSearch','WebFetch']:
+    print(json.dumps({'type':'stream_event','event':{'type':'content_block_start','content_block':{'type':'tool_use','name':name}}}),flush=True)
+   print(json.dumps({'type':'user','message':{'content':[{'type':'tool_result'},{'type':'tool_result'}]}}),flush=True)
   print(json.dumps({'type':'stream_event','event':{'delta':{'type':'text_delta','text':'fixture answer'}}}),flush=True)
   print(json.dumps({'type':'result','is_error':False}),flush=True)
 "##).unwrap();
@@ -285,6 +290,7 @@ fn web_access_is_always_on_for_new_and_resumed_chats_even_with_an_old_opt_out() 
             "text":"https://example.org/notes 에서 강의 자료 찾아줘"});
         let events = stream(root, question);
         assert_eq!(events.last().unwrap()["answer"], "live", "{events:?}");
+        assert_eq!(searches(&events), [true, false]);
         let state = call(json!({"op":"chat.get","provider":"codex","workspace_id":subject}));
         assert!(state.get("web_enabled").is_none());
         assert_eq!(state["session_id"], "fixture-session");
@@ -294,6 +300,22 @@ fn web_access_is_always_on_for_new_and_resumed_chats_even_with_an_old_opt_out() 
         let events = run_claude(root, subject, "claude-opus-4-6", "high");
         assert_eq!(events.last().unwrap()["event"], "completed", "{events:?}");
     }
+}
+
+/// The search states announced before the first word of the answer.
+fn searches(events: &[Value]) -> Vec<bool> {
+    events.iter().take_while(|e| e["event"] != "text_delta")
+        .filter(|e| e["event"] == "web_search")
+        .map(|e| e["active"].as_bool().unwrap()).collect()
+}
+#[test]
+fn claude_announces_a_web_search_once_and_its_end() {
+    let (dir, ws) = claude_fixture();
+    assert!(searches(&run_claude(dir.path(), &ws, "claude-opus-4-6", "high")).is_empty());
+    fs::write(dir.path().join("search-first"), "").unwrap();
+    let events = run_claude(dir.path(), &ws, "claude-opus-4-6", "high");
+    assert_eq!(searches(&events), [true, false], "{events:?}");
+    assert_eq!(events.last().unwrap()["answer"], "fixture answer");
 }
 
 #[test]

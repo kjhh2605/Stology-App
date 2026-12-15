@@ -117,9 +117,20 @@ unsafe fn footer_title(button: &NSButton) {
     title.addAttribute_value_range(NSFontAttributeName, &font::regular(10.), range);
     button.setAttributedTitle(&title);
 }
+/// 답변이 끝나기 전 상태 문구. 글이 없을 때는 점 옆에, 있으면 말풍선 아래에 적는다.
+fn progress(empty: bool, searching: Option<bool>) -> &'static str {
+    match (empty, searching) {
+        (true, None) => "",
+        (true, Some(true)) => "웹에서 찾는 중…",
+        (true, Some(false)) => "답변 작성 중…",
+        (false, Some(true)) => "웹에서 찾는 중 · 답변 작성 중",
+        (false, _) => "답변 작성 중",
+    }
+}
 /// Layer animations keep the waiting dots smooth without another UI timer.
 struct WaitingDots {
     view: Retained<NSView>,
+    caption: Retained<NSTextField>,
     dots: Vec<Retained<NSView>>,
     animating: Cell<bool>,
 }
@@ -141,8 +152,23 @@ impl WaitingDots {
             view.addSubview(&dot);
             dots.push(dot);
         }
+        let caption = text_label("", rect(38., 1., 0., 16.), 12., false);
+        caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        view.addSubview(&caption);
         view.setHidden(true);
-        Self { view, dots, animating: Cell::new(false) }
+        Self { view, caption, dots, animating: Cell::new(false) }
+    }
+    unsafe fn describe(&self, text: &str) {
+        self.caption.setStringValue(&NSString::from_str(text));
+        self.caption.setHidden(text.is_empty());
+        let size = self.caption.intrinsicContentSize();
+        let width = if text.is_empty() { 0. } else { size.width.ceil() };
+        self.caption.setFrame(rect(38., ((18. - size.height) / 2.).round(), width, size.height));
+        let label = if text.is_empty() { "답변 대기 중" } else { text };
+        let _: () = msg_send![&self.view, setAccessibilityLabel:&*NSString::from_str(label)];
+    }
+    fn width(&self) -> f64 {
+        if self.caption.isHidden() { 32. } else { self.caption.frame().max().x }
     }
     unsafe fn update(&self, waiting: bool) {
         self.view.setHidden(!waiting);
@@ -189,6 +215,7 @@ struct Bubble {
     user: bool,
     body: String,
     state: String,
+    searching: Option<bool>,
     /// 이 답의 정리 표시와 진행 상태.
     marks: String,
 }
@@ -414,6 +441,7 @@ impl Messages {
                                 user,
                                 body: String::new(),
                                 state: String::new(),
+                                searching: None,
                                 marks: String::new(),
                             },
                         );
@@ -439,7 +467,8 @@ impl Messages {
                         b.followup=follow.clone();
                         changed=true;
                     }
-                    if b.body != body || b.state != state || b.marks != marks || changed {
+                    let searching = if user { None } else { t["searching"].as_bool() };
+                    if b.body != body || b.state != state || b.searching != searching || b.marks != marks || changed {
                         let selection = NSTextInputClient::selectedRange(&*b.text);
                         b.text.setString(&NSString::from_str(&body));
                         if selection.location + selection.length <= b.text.string().length() {
@@ -453,13 +482,14 @@ impl Messages {
                             "Claude"
                         };
                         let status = match state.as_str() {
-                            "running" if !body.is_empty() => "답변 작성 중",
+                            "running" if !body.is_empty() => progress(false, searching),
                             "interrupted" => "중단됨",
                             "failed" => "실패",
                             _ => "",
                         };
                         b.label.setStringValue(&NSString::from_str(status));
                         b.label.setHidden(status.is_empty());
+                        b.waiting.describe(progress(true, searching));
                         let _: () = msg_send![&b.text,setAccessibilityLabel:&*NSString::from_str(&format!("{role} 메시지"))];
                         if let Some(copy) = &b.copy {
                             copy.setEnabled(!body.is_empty());
@@ -488,6 +518,7 @@ impl Messages {
                         }
                         b.body = body;
                         b.state = state;
+                        b.searching = searching;
                         b.marks = marks;
                         changed = true;
                     }
@@ -535,7 +566,7 @@ impl Messages {
             let b = &self.bubbles[key];
             let waiting = !b.user && b.body.is_empty() && b.state == "running";
             let (text_width, height) =
-                if waiting { (32., 18.) }
+                if waiting { (b.waiting.width(), 18.) }
                 else if let Some(rich) = b.rich.as_ref().filter(|r| r.ready) { (max_text, rich.height) }
                 else if let (Some(c), Some(l)) = (b.text.textContainer(), b.text.layoutManager()) {
                     c.setContainerSize(NSSize::new(max_text, f64::MAX));
@@ -576,7 +607,7 @@ impl Messages {
             b.background.setNeedsDisplay(true);
             b.text.setFrame(rect(bubble_x + pad_x, top + pad_y, text_width + 1., height));
             if let Some(rich) = &b.rich { rich.view.setFrame(rect(pad_x, pad_y, text_width, height)); }
-            b.waiting.view.setFrame(rect(pad_x, pad_y, 32., 18.));
+            b.waiting.view.setFrame(rect(pad_x, pad_y, b.waiting.width(), 18.));
             let mut next = 9.;
             if let Some(copy) = &b.copy {
                 copy.setFrame(rect(next, bubble_height + 2., 30., 18.));
@@ -593,7 +624,7 @@ impl Messages {
                     next += width + 4.;
                 }
             }
-            b.label.setFrame(rect(next + 2., bubble_height + 4., 120., 14.));
+            b.label.setFrame(rect(next + 2., bubble_height + 4., (row_width - next - 2.).max(0.), 14.));
             y += row_height + 10.;
         }
         // 말풍선 사이는 10pt, 마지막 말풍선 아래는 그 절반만 남긴다.

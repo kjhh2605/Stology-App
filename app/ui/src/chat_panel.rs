@@ -223,6 +223,8 @@ struct Running {
     accepted: bool,
     terminal: bool,
     answer: String,
+    /// 웹 검색이 진행 중인지. 이 답에서 검색한 적이 없으면 `None`.
+    searching: Option<bool>,
     prompt: String,
     images: usize,
     /// 이 질문에 붙인 노트.
@@ -1197,6 +1199,12 @@ impl Panel {
             self.notice.setStringValue(&NSString::from_str(notice));
         }
 
+        // 과목을 오가며 대화를 다시 읽어도 진행 상태가 남도록 그릴 때마다 적는다.
+        if let Some(r) = &self.running {
+            let turn = self.data["turns"].as_array_mut()
+                .and_then(|turns| turns.iter_mut().find(|t| t["id"] == r.turn));
+            if let Some(turn) = turn { turn["searching"] = json!(r.searching); }
+        }
         let pending = self.running.as_ref()
             .filter(|r| r.pending_in(self.workspace.as_deref(), &self.selected) && !r.terminal)
             .map(|r| &r.pending);
@@ -1256,6 +1264,8 @@ impl Panel {
             } else if r.accepted {
                 if r.answer.is_empty() {
                     String::new()
+                } else if r.searching == Some(true) {
+                    "웹에서 찾는 중… 이어서 답변을 작성해요".into()
                 } else {
                     "답변 작성 중…".into()
                 }
@@ -1350,6 +1360,7 @@ impl Panel {
             accepted: false,
             terminal: false,
             answer: String::new(),
+            searching: None,
             prompt,
             images: self.attachments.len(),
             context,
@@ -1828,8 +1839,13 @@ impl Panel {
                 }
                 r.sequence = seq;
             }
+            if kind == "web_search" {
+                r.searching = Some(e["active"] == true);
+            }
             if kind == "text_delta" {
                 r.answer.push_str(&strv(&e, "text"));
+                // 글이 다시 나오면 검색은 끝난 것이다.
+                r.searching = r.searching.map(|_| false);
             }
             if matches!(kind, "completed" | "interrupted" | "failed") {
                 r.terminal = true;

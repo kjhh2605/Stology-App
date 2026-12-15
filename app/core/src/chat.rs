@@ -850,6 +850,22 @@ fn friendly_error(message: &str, diagnostic: &str) -> String {
     message.into()
 }
 
+/// Web tool calls one Claude stream message opens, and results it brings back.
+fn claude_lookups_started(v: &Value) -> usize {
+    let block = &v["event"]["content_block"];
+    (v["type"] == "stream_event"
+        && v["event"]["type"] == "content_block_start"
+        && block["type"] == "tool_use"
+        && block["name"].as_str().is_some_and(|name| CLAUDE_TOOLS.contains(&name))) as usize
+}
+fn claude_lookups_finished(v: &Value) -> usize {
+    if v["type"] != "user" {
+        return 0;
+    }
+    v["message"]["content"].as_array().into_iter().flatten()
+        .filter(|block| block["type"] == "tool_result").count()
+}
+
 pub fn stream(root: &Path) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -991,6 +1007,8 @@ fn run(
     let mut cancelled = None;
     let mut last_save = Instant::now();
     let mut session_missing = false;
+    // Web lookups in flight. The panel names the silence they cause.
+    let mut searching = 0usize;
     let result = (|| -> Result<&str> {
         emit("accepted", json!({"text":prompt,"images":images.len(),"context":context}))?;
         if p == "codex" {
@@ -1130,8 +1148,20 @@ fn run(
                 if v["method"] == "turn/started" {
                     provider_turn = v["params"]["turn"]["id"].as_str().unwrap_or("").into();
                 }
+                if v["params"]["item"]["type"] == "webSearch" {
+                    let pending = match v["method"].as_str() {
+                        Some("item/started") => searching + 1,
+                        Some("item/completed") => searching.saturating_sub(1),
+                        _ => searching,
+                    };
+                    if (pending > 0) != (searching > 0) {
+                        emit("web_search", json!({"active":pending > 0}))?;
+                    }
+                    searching = pending;
+                }
                 if v["method"] == "item/agentMessage/delta" {
                     if let Some(delta) = v["params"]["delta"].as_str() {
+                        searching = 0;
                         answer.push_str(delta);
                         emit("text_delta", json!({"text":delta}))?;
                     }
@@ -1172,8 +1202,15 @@ fn run(
                         params![thread_id, id],
                     )?;
                 }
+                let pending = searching + claude_lookups_started(&v);
+                let pending = pending.saturating_sub(claude_lookups_finished(&v));
+                if (pending > 0) != (searching > 0) {
+                    emit("web_search", json!({"active":pending > 0}))?;
+                }
+                searching = pending;
                 if v["type"] == "stream_event" && v["event"]["delta"]["type"] == "text_delta" {
                     if let Some(delta) = v["event"]["delta"]["text"].as_str() {
+                        searching = 0;
                         answer.push_str(delta);
                         emit("text_delta", json!({"text":delta}))?;
                     }
