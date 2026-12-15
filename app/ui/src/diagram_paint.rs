@@ -42,6 +42,19 @@ pub unsafe fn label_size(text: &str, font_size: f64) -> [f64; 2] {
         .fold(0., f64::max);
     [width, text.split('\n').count() as f64 * font_size * 1.25]
 }
+/// Where a text box's `b` belongs while an arrow is attached to it.
+pub unsafe fn label_end(e: &Element) -> Point {
+    let [width, _] = label_size(&e.text, e.font_size);
+    [(e.a[0] + width.max(14.)).min(WIDTH), e.a[1]]
+}
+/// Records the drawn width of every text box that holds an arrow, so that the
+/// file alone tells where the arrow ends. Other text boxes keep no width.
+pub unsafe fn fit_labels(diagram: &mut Diagram) {
+    let held: std::collections::HashSet<_> = diagram.0.iter().flat_map(|e| [e.from, e.to]).flatten().collect();
+    for e in diagram.0.iter_mut().filter(|e| e.kind == Kind::Text) {
+        e.b = if held.contains(&e.id) { label_end(e) } else { e.a };
+    }
+}
 // Measure the same paths and font layout that we paint. In particular, an
 // attached arrow's stored endpoints need not coincide with its visible ends.
 unsafe fn render_element(e: &Element, diagram: &Diagram, pass: Pass, line_width: f64) -> Option<NSRect> {
@@ -183,13 +196,13 @@ pub unsafe fn paint_with_line_width(diagram: &Diagram, width: f64) {
 }
 /// Paints everything but the label of element `i`, which currently reads `text`.
 pub unsafe fn paint_editing(diagram: &Diagram, i: usize, text: &str) {
-    for (n, e) in diagram.0.iter().enumerate() {
-        if n == i {
-            let edited = Element { text: text.into(), ..e.clone() };
-            render_element(&edited, diagram, Pass::DrawUnderField, 1.7);
-        } else {
-            render_element(e, diagram, Pass::Draw, 1.7);
-        }
+    let mut shown = diagram.clone();
+    shown.0[i].text = text.into();
+    // Arrows attached to the text make room as it grows.
+    fit_labels(&mut shown);
+    for (n, e) in shown.0.iter().enumerate() {
+        let pass = if n == i { Pass::DrawUnderField } else { Pass::Draw };
+        render_element(e, &shown, pass, 1.7);
     }
 }
 pub unsafe fn content_bounds(diagram: &Diagram) -> NSRect {

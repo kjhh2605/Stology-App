@@ -275,7 +275,7 @@ impl Model {
             }
         }
     }
-    /// Where the arrow tool would start at `p`: attached to a shape, or in line
+    /// Where the arrow tool would start at `p`: attached to a shape or text, or in line
     /// with the end of another arrow.
     pub(super) fn aim_start(&mut self, p: Point, tolerance: Option<f64>) -> Point {
         self.guides.clear();
@@ -347,7 +347,7 @@ impl Model {
         let part = |line: Point, (lo, hi): Bounds, k: usize| {
             Some((line[k] - lo[k]) / (hi[k] - lo[k])).filter(|at| *at > 0. && *at < 1.)
         };
-        let (lo, hi) = self.bounds(j);
+        let (lo, hi) = self.document.0[j].frame();
         let through = |line: Point| {
             (0..2)
                 .filter(|&k| (p[k] - line[k]).abs() <= radius)
@@ -382,7 +382,7 @@ impl Model {
         let Some(tail) = self.document.0.iter().position(|e| Some(e.id) == from) else {
             return;
         };
-        let Some(tail_at) = part(line, self.bounds(tail), k) else {
+        let Some(tail_at) = part(line, self.document.0[tail].frame(), k) else {
             return;
         };
         let end = reach(side, at);

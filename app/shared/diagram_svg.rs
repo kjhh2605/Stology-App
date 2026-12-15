@@ -50,7 +50,13 @@ impl Kind {
     pub fn shape(self) -> bool {
         matches!(self, Self::Rect | Self::Ellipse | Self::Diamond)
     }
+    /// Whether an arrow end can attach to it: every shape, and a text box.
+    pub fn holds_arrows(self) -> bool {
+        self.shape() || self == Self::Text
+    }
 }
+/// The room between a text box's letters and the arrows attached to it.
+pub const TEXT_PAD: Point = [6., 3.];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +105,8 @@ pub struct Element {
     pub id: u32,
     pub kind: Kind,
     pub a: Point,
+    // A text box starts at `a` and is as wide as `b` says while an arrow is
+    // attached to it; otherwise its `b` equals `a`.
     pub b: Point,
     pub points: Vec<Point>,
     pub from: Option<u32>,
@@ -173,16 +181,32 @@ impl Element {
             .sum();
         width * self.font_size / 15.
     }
+    /// The box arrows attach to. Around text it leaves some room, inside the canvas.
+    pub fn frame(&self) -> (Point, Point) {
+        let mut lo = [self.a[0].min(self.b[0]), self.a[1].min(self.b[1])];
+        let mut hi = [self.a[0].max(self.b[0]), self.a[1].max(self.b[1])];
+        if self.kind == Kind::Text {
+            let half = [0., self.label_lines().count() as f64 * self.font_size * 0.625];
+            for k in 0..2 {
+                lo[k] = (lo[k] - half[k] - TEXT_PAD[k]).max(0.);
+                hi[k] = (hi[k] + half[k] + TEXT_PAD[k]).min([WIDTH, HEIGHT][k]);
+            }
+        }
+        (lo, hi)
+    }
     pub fn center(&self) -> Point {
-        [(self.a[0] + self.b[0]) / 2., (self.a[1] + self.b[1]) / 2.]
+        let (lo, hi) = self.frame();
+        [(lo[0] + hi[0]) / 2., (lo[1] + hi[1]) / 2.]
+    }
+    /// Half the width and height of the box arrows attach to.
+    pub fn radii(&self) -> Point {
+        let (lo, hi) = self.frame();
+        [(hi[0] - lo[0]) / 2., (hi[1] - lo[1]) / 2.]
     }
     fn edge(&self, toward: Point) -> Point {
         let [x, y] = self.center();
         let (dx, dy) = (toward[0] - x, toward[1] - y);
-        let (rx, ry) = (
-            (self.b[0] - x).abs().max(0.01),
-            (self.b[1] - y).abs().max(0.01),
-        );
+        let [rx, ry] = self.radii().map(|r| r.max(0.01));
         let (u, v) = (dx.abs() / rx, dy.abs() / ry);
         let divisor = match self.kind {
             Kind::Ellipse => u.hypot(v),
@@ -199,7 +223,8 @@ impl Element {
     pub fn anchor(&self, side: Side) -> Point {
         let [x, y] = self.center();
         let [nx, ny] = side.normal();
-        [x + nx * (self.b[0] - x).abs(), y + ny * (self.b[1] - y).abs()]
+        let [rx, ry] = self.radii();
+        [x + nx * rx, y + ny * ry]
     }
     /// The point of the outline `at` of the way along one side of the box.
     pub fn anchor_at(&self, side: Side, at: Option<f64>) -> Point {
@@ -215,7 +240,7 @@ impl Element {
             _ => 1.,
         };
         let [x, y] = self.center();
-        let (rx, ry) = ((self.b[0] - x).abs(), (self.b[1] - y).abs());
+        let [rx, ry] = self.radii();
         if nx != 0. {
             [x + nx * rx * v, y + ry * u]
         } else {
@@ -225,10 +250,7 @@ impl Element {
     fn facing(&self, toward: Point) -> Side {
         let [x, y] = self.center();
         let (dx, dy) = (toward[0] - x, toward[1] - y);
-        let (rx, ry) = (
-            (self.b[0] - x).abs().max(0.01),
-            (self.b[1] - y).abs().max(0.01),
-        );
+        let [rx, ry] = self.radii().map(|r| r.max(0.01));
         match (dx.abs() / rx >= dy.abs() / ry, dx >= 0., dy >= 0.) {
             (true, true, _) => Side::Right,
             (true, false, _) => Side::Left,
@@ -238,7 +260,7 @@ impl Element {
     }
     /// The visible path of an arrow, always at least two points.
     pub fn route(&self, items: &[Self]) -> Vec<Point> {
-        let find = |id| items.iter().find(|v| Some(v.id) == id && v.kind.shape());
+        let find = |id| items.iter().find(|v| Some(v.id) == id && v.kind.holds_arrows());
         let (from, to) = (find(self.from), find(self.to));
         let aim = |shape: Option<&Self>, side: Option<Side>, at: Option<f64>, free: Point| match (shape, side) {
             (Some(s), Some(side)) => s.anchor_at(side, at),
@@ -484,16 +506,26 @@ pub fn cut(line: &[Point], lo: Point, hi: Point) -> Vec<Vec<Point>> {
 #[serde(transparent)]
 pub struct Diagram(pub Vec<Element>);
 impl Diagram {
+    /// Whether an earlier release would misread the file: arrows attached to
+    /// text, or to a point other than the middle of a side.
+    fn needs_version_4(&self) -> bool {
+        let texts: HashSet<_> = self.0.iter().filter(|e| e.kind == Kind::Text).map(|e| e.id).collect();
+        self.0.iter().any(|e| {
+            e.from_at.is_some()
+                || e.to_at.is_some()
+                || [e.from, e.to].into_iter().flatten().any(|id| texts.contains(&id))
+        })
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.0.len() <= 2000,
             "도형은 2,000개까지 저장할 수 있습니다"
         );
         let mut ids = HashSet::new();
-        let shapes: HashSet<_> = self
+        let holders: HashSet<_> = self
             .0
             .iter()
-            .filter(|e| e.kind.shape())
+            .filter(|e| e.kind.holds_arrows())
             .map(|e| e.id)
             .collect();
         for e in &self.0 {
@@ -519,7 +551,7 @@ impl Diagram {
             );
             for id in [e.from, e.to].into_iter().flatten() {
                 ensure!(
-                    e.kind == Kind::Arrow && shapes.contains(&id),
+                    e.kind == Kind::Arrow && holders.contains(&id),
                     "잘못된 화살표 연결입니다"
                 );
             }
@@ -576,7 +608,7 @@ impl Diagram {
         let (w, h) = (right - x, bottom - y);
         let json = quick_xml::escape::escape(serde_json::to_string(self)?).into_owned();
         // Files without a version 4 option stay readable by earlier releases.
-        let version = if self.0.iter().any(|e| e.from_at.is_some() || e.to_at.is_some()) { 4 } else { 3 };
+        let version = if self.needs_version_4() { 4 } else { 3 };
         let mut out = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}"><title>{title}</title><metadata><stology-diagram version="{version}">{json}</stology-diagram></metadata>"#
         );
@@ -822,6 +854,32 @@ mod tests {
             (arrow.to_side, arrow.to_at) = (side, at);
             assert!(Diagram(items(&shapes, &arrow)).validate().is_err());
         }
+    }
+    #[test]
+    fn arrows_attach_around_the_letters_of_a_text_box() {
+        let mut text = Element::new(2, Kind::Text, [200., 30.]);
+        (text.text, text.font_size) = ("두\n줄".into(), 16.);
+        let plain = Diagram(vec![boxed(1, [0., 0.], [100., 60.]), text.clone()]);
+        assert!(plain.svg("").unwrap().contains("version=\"3\""));
+        text.b[0] = 260.;
+        // Two 20pt lines and the room around them.
+        assert_eq!(text.frame(), ([194., 7.], [266., 53.]));
+        let mut arrow = linked(1, 2);
+        let mut items = vec![plain.0[0].clone(), text, arrow.clone()];
+        assert_eq!(arrow.route(&items), vec![[100., 30.], [194., 30.]]);
+        arrow.to_side = Some(Side::Bottom);
+        assert_eq!(arrow.ends(&items).1, [230., 53.]);
+        arrow.elbow = true;
+        assert_eq!(arrow.route(&items).last(), Some(&[230., 53.]));
+        items[2] = arrow;
+        let diagram = Diagram(items);
+        let svg = diagram.svg("").unwrap();
+        assert!(svg.contains("version=\"4\"") && svg.contains(r#"<text x="200""#));
+        assert_eq!(Diagram::read(&svg).unwrap().0, diagram);
+        // The room never reaches past the canvas, where no end could be saved.
+        let mut corner = Element::new(1, Kind::Text, [0., 0.]);
+        corner.b[0] = 20.;
+        assert_eq!(corner.frame().0, [0., 0.]);
     }
     #[test]
     fn elbow_routes_leave_and_enter_shapes_head_on() {

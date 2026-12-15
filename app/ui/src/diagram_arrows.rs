@@ -1,8 +1,8 @@
-//! Arrow behavior beyond a plain line: attaching ends to shapes, holding an
+//! Arrow behavior beyond a plain line: attaching ends to shapes and text, holding an
 //! angle, the three kinds the arrow tool draws, and the arrow context menu.
 use super::*;
 use std::cell::Cell;
-use stology_core::diagram_svg::{Head, Side};
+use stology_core::diagram_svg::{Head, Side, TEXT_PAD};
 
 pub(super) const ARROW_TOOL: usize = 4;
 // How far outside a shape an arrow end still attaches, and how near the
@@ -64,10 +64,12 @@ impl Direction {
     }
 }
 
-fn within(e: &Element, p: Point, slack: f64) -> bool {
-    let c = e.center();
-    let u = (p[0] - c[0]).abs() / ((e.b[0] - c[0]).abs() + slack);
-    let v = (p[1] - c[1]).abs() / ((e.b[1] - c[1]).abs() + slack);
+fn within(e: &Element, p: Point) -> bool {
+    // The room around text already counts toward the reach.
+    let slack = if e.kind == Kind::Text { REACH - TEXT_PAD[0] } else { REACH };
+    let (c, r) = (e.center(), e.radii());
+    let u = (p[0] - c[0]).abs() / (r[0] + slack);
+    let v = (p[1] - c[1]).abs() / (r[1] + slack);
     match e.kind {
         Kind::Ellipse => u * u + v * v <= 1.,
         Kind::Diamond => u + v <= 1.,
@@ -75,18 +77,48 @@ fn within(e: &Element, p: Point, slack: f64) -> bool {
     }
 }
 impl Model {
-    /// The shape an arrow end at `p` attaches to, and the side it pins to.
+    /// Element `i` with the box arrows attach to, also before one is attached.
+    pub(super) fn holder(&self, i: usize) -> Element {
+        let mut e = self.document.0[i].clone();
+        if e.kind == Kind::Text {
+            e.b = unsafe { label_end(&e) };
+        }
+        e
+    }
+    /// The shape or text an arrow end at `p` attaches to, and the side it pins
+    /// to. The topmost one wins. Only between text and a shape that shows with
+    /// it does the nearer pinning point win, and without one the text.
     pub(super) fn attach(&self, p: Point) -> Option<(usize, Option<Side>)> {
-        self.document.0.iter().enumerate().rev().find_map(|(i, e)| {
-            if !e.kind.shape() {
-                return None;
+        let mut best: Option<(usize, Option<Side>, bool, f64)> = None;
+        for (i, e) in self.document.0.iter().enumerate().rev() {
+            let label = e.kind == Kind::Text;
+            if !e.kind.holds_arrows() || (label && e.text.is_empty()) {
+                continue;
             }
-            let side = Side::ALL.into_iter().find(|&side| {
-                let q = e.anchor(side);
-                (p[0] - q[0]).hypot(p[1] - q[1]) <= PIN
-            });
-            (side.is_some() || within(e, p, REACH)).then_some((i, side))
-        })
+            let e = self.holder(i);
+            let away = |side: &Side| {
+                let q = e.anchor(*side);
+                (p[0] - q[0]).hypot(p[1] - q[1])
+            };
+            let side = Side::ALL
+                .into_iter()
+                .filter(|side| away(side) <= PIN)
+                .min_by(|a, b| away(a).total_cmp(&away(b)));
+            if side.is_none() && !within(&e, p) {
+                continue;
+            }
+            let far = side.as_ref().map_or(f64::INFINITY, away);
+            if best.is_none_or(|(.., was_label, was_far)| {
+                label != was_label && (far < was_far || (far == was_far && label))
+            }) {
+                best = Some((i, side, label, far));
+            }
+            // Nothing under a filled shape can be seen.
+            if !label && e.fill != "none" {
+                break;
+            }
+        }
+        best.map(|(i, side, ..)| (i, side))
     }
     /// An arrow whose free end lies in the shape its other end is attached to.
     pub(super) fn loops(&self, i: usize) -> bool {
@@ -99,7 +131,7 @@ impl Model {
         self.document
             .0
             .iter()
-            .any(|shape| shape.id == id && within(shape, free, REACH))
+            .any(|shape| shape.id == id && within(shape, free))
     }
     /// The point the arrow's other end starts from, or aims through its shape.
     pub(super) fn origin(&self, i: usize, start: bool) -> Point {
@@ -147,10 +179,15 @@ impl Model {
     }
 }
 
-/// Marks the shape an arrow end will attach to and its four pinning points.
+/// Marks the shape or text an arrow end will attach to and its four pinning points.
 pub(super) unsafe fn highlight(e: &Element, pinned: Option<Side>) {
     let accent = crate::theme::accent_medium(1.0);
-    let path = editor::diagram_paint::outline(e);
+    let path = if e.kind == Kind::Text {
+        let (lo, hi) = e.frame();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(region(lo, hi), 5., 5.)
+    } else {
+        editor::diagram_paint::outline(e)
+    };
     path.setLineWidth(2.5);
     accent.colorWithAlphaComponent(0.45).setStroke();
     path.stroke();
@@ -477,4 +514,94 @@ mod tests {
         assert_eq!(m.document.0[3].end_head, Head::Open);
     }
 
+    fn label(id: u32, at: Point, text: &str) -> Element {
+        let mut e = Element::new(id, Kind::Text, at);
+        e.text = text.into();
+        e
+    }
+
+    #[test]
+    fn text_holds_arrows_like_a_shape_and_keeps_them_at_its_edge() {
+        let mut m = model();
+        m.document.0.push(label(3, [300., 60.], "Skills"));
+        let before = m.document.clone();
+        m.command(ARROW_TOOL);
+        // The four points show before anything is drawn, and change nothing yet.
+        let (lo, hi) = m.holder(2).frame();
+        let middle = [(lo[0] + hi[0]) / 2., 60.];
+        assert_eq!(m.attach(middle), Some((2, None)));
+        assert_eq!(m.attach([lo[0] - 3., 60.]), Some((2, Some(Side::Left))));
+        assert_eq!(m.attach([lo[0] - 12., 60.]), None);
+        assert_eq!(m.document, before);
+
+        drag(&mut m, [90., 70.], [lo[0] - 3., 60.]);
+        let arrow = &m.document.0[3];
+        assert_eq!((arrow.from, arrow.to, arrow.to_side), (Some(1), Some(3), Some(Side::Left)));
+        assert!(close(arrow.ends(&m.document.0).1, [lo[0], 60.]));
+        assert_eq!(m.document.validate().ok(), Some(()));
+        // An arrow from the text to a shape starts below the text.
+        m.command(ARROW_TOOL);
+        drag(&mut m, [middle[0], hi[1]], [350., 230.]);
+        let arrow = &m.document.0[4];
+        assert_eq!((arrow.from, arrow.from_side, arrow.to), (Some(3), Some(Side::Bottom), Some(2)));
+        assert!(close(arrow.ends(&m.document.0).0, [middle[0], hi[1]]));
+
+        // Moving and resizing the text takes the arrows along.
+        m.selected.clear();
+        drag(&mut m, middle, [middle[0] + 40., 80.]);
+        assert!(close(m.document.0[3].ends(&m.document.0).1, [lo[0] + 40., 80.]));
+        let corner = m.bounds(2).1;
+        drag(&mut m, corner, [corner[0], corner[1] + 20.]);
+        let (big, after) = (m.document.0[2].frame(), m.document.0[4].ends(&m.document.0).0);
+        assert!(big.1[0] > hi[0] + 60. && close(after, [(big.0[0] + big.1[0]) / 2., big.1[1]]));
+
+        // Text that holds no arrow keeps no width, so undo and files stay exact.
+        m.selected = vec![3, 4];
+        m.command(9);
+        assert_eq!(m.document.0[2].b, m.document.0[2].a);
+        // Deleting the text deletes its arrows.
+        m.command(7);
+        m.selected = vec![2];
+        m.command(9);
+        assert_eq!(m.document.0.len(), 2);
+        for _ in 0..5 {
+            m.command(7);
+        }
+        assert_eq!(m.document, before);
+    }
+
+    #[test]
+    fn text_and_the_shape_around_it_can_both_be_reached() {
+        let mut m = model();
+        m.document.0.insert(0, label(3, [70., 70.], "Skills"));
+        // The frame was drawn after the text, but the text shows through it.
+        let on_text = m.holder(0).center();
+        assert_eq!(m.attach(on_text), Some((0, None)));
+        assert_eq!(m.attach([50., 50.]), Some((1, None)));
+        m.document.0[1].fill = "#E7E5FF".into();
+        assert_eq!(m.attach(on_text), Some((1, None)));
+        // A caption right above a shape leaves the middle of its side reachable.
+        m.document.0.push(label(4, [330., 186.], "Caption"));
+        assert_eq!(m.attach([350., 201.]), Some((2, Some(Side::Top))));
+        assert_eq!(m.attach([350., 186.]).map(|(i, _)| i), Some(3));
+    }
+
+    #[test]
+    fn an_arrow_levels_with_text_and_survives_the_canvas_edge() {
+        let mut m = model();
+        m.document.0.push(label(3, [300., 76.], "Skills"));
+        m.command(ARROW_TOOL);
+        m.start([90., 70.]);
+        m.drag_pointer([m.holder(2).center()[0], 72.], false, Some(5.));
+        let arrow = &m.document.0[3];
+        assert_eq!((arrow.to, arrow.to_side), (Some(3), Some(Side::Left)));
+        let (a, b) = arrow.ends(&m.document.0);
+        assert!(close(a, [140., 70.]) && close(b, [294., 70.]));
+        m.end();
+        m.document.0.push(label(5, [0., 400.], "Edge"));
+        m.command(ARROW_TOOL);
+        drag(&mut m, [200., 400.], [1., 400.]);
+        assert_eq!(m.document.0[5].to_side, Some(Side::Left));
+        assert_eq!(m.document.validate().ok(), Some(()));
+    }
 }

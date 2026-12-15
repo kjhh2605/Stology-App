@@ -1,6 +1,6 @@
 //! Native note diagram editor. A pointer gesture contributes one undo step.
 use super::*;
-use editor::diagram_paint::{color, element_bounds, label_size, paint, paint_editing, region};
+use editor::diagram_paint::{color, element_bounds, fit_labels, label_end, label_size, paint, paint_editing, region};
 use objc2::DefinedClass;
 use stology_core::diagram_svg::{Diagram, Element, Kind, Point, HEIGHT, WIDTH};
 
@@ -57,7 +57,7 @@ struct Gesture {
     at: Point,
     before: Diagram,
     rest: Rest,
-    // A new arrow that began in a shape away from the middle of its sides.
+    // A new arrow that began in a shape or text away from the middle of its sides.
     floating: bool,
 }
 struct Model {
@@ -74,7 +74,7 @@ struct Model {
     direction: Direction,
     // A drawing tool chosen by double-click stays active after each drawing.
     locked: bool,
-    // The shape, and its pinned side, that the moving arrow end would attach to.
+    // The shape or text, and its pinned side, that the moving arrow end would attach to.
     snap: Option<(usize, Option<Side>)>,
 }
 impl Model {
@@ -193,7 +193,7 @@ impl Model {
             if kind == Kind::Arrow {
                 self.direction.apply(&mut e);
                 if let Some((i, side)) = self.attach(p) {
-                    let shape = &self.document.0[i];
+                    let shape = self.holder(i);
                     (e.from, e.from_side) = (Some(shape.id), side);
                     if let Some(side) = side {
                         e.a = shape.anchor(side);
@@ -205,6 +205,7 @@ impl Model {
             }
             self.selected = vec![self.document.0.len()];
             self.document.0.push(e);
+            unsafe { fit_labels(&mut self.document) };
             Motion::Create
         };
         if !self.selected.is_empty() {
@@ -241,6 +242,7 @@ impl Model {
                     *q = shift(*old);
                 }
             }
+            unsafe { fit_labels(&mut self.document) };
             return;
         }
         let Some(i) = self.single_selection() else {
@@ -253,7 +255,7 @@ impl Model {
                 .attach(p)
                 .filter(|&(j, _)| Some(self.document.0[j].id) != other);
             match link {
-                Some((j, Some(side))) => p = self.document.0[j].anchor(side),
+                Some((j, Some(side))) => p = self.holder(j).anchor(side),
                 None if constrain => p = self.constrained(i, start, p),
                 _ => (),
             }
@@ -265,6 +267,7 @@ impl Model {
                 (e.from_side, e.from_at) = (None, None);
             }
             place(e, start, p, target, link.and_then(|(_, side)| side), None);
+            unsafe { fit_labels(&mut self.document) };
             return;
         }
         let y = g.at[1];
@@ -283,6 +286,7 @@ impl Model {
                 let (a, b) = original.corners(&g.before.0);
                 if e.kind == Kind::Text {
                     e.font_size = (original.font_size + (p[1] - y)).clamp(8., 72.);
+                    unsafe { fit_labels(&mut self.document) };
                 } else {
                     let end = [
                         p[0].max(a[0] + 1.).min(WIDTH),
@@ -387,15 +391,20 @@ impl Model {
                 .iter()
                 .map(|&i| self.document.0[i].id)
                 .collect();
-            self.document.0.retain(|e| {
-                ![Some(e.id), e.from, e.to]
-                    .into_iter()
-                    .flatten()
-                    .any(|id| ids.contains(&id))
-            });
-            self.selected.clear();
+            self.remove(&ids);
         }
         self.remember(old);
+    }
+    /// Removes elements together with the arrows attached to them.
+    fn remove(&mut self, ids: &std::collections::HashSet<u32>) {
+        self.document.0.retain(|e| {
+            ![Some(e.id), e.from, e.to]
+                .into_iter()
+                .flatten()
+                .any(|id| ids.contains(&id))
+        });
+        unsafe { fit_labels(&mut self.document) };
+        self.selected.clear();
     }
 }
 fn near(p: Point, q: Point) -> bool {
@@ -475,7 +484,7 @@ define_class!(
             }
             paint_guides(&m.guides, self.canvas_zoom());
             if let Some((i, side)) = m.snap {
-                diagram_arrows::highlight(&m.document.0[i], side);
+                diagram_arrows::highlight(&m.holder(i), side);
             }
             if let Some((a,b)) = m.marquee {
                 let path = NSBezierPath::bezierPathWithRect(region(a,b));
@@ -798,9 +807,10 @@ impl Surface {
                 m.document.0[i].text = field.stringValue().to_string();
             }
             if m.document.0[i].kind == Kind::Text && m.document.0[i].text.is_empty() {
-                m.document.0.remove(i);
-                m.selected.clear();
+                let id = m.document.0[i].id;
+                m.remove(&[id].into());
             }
+            fit_labels(&mut m.document);
             m.remember(old);
             drop(m);
             field.removeFromSuperview();

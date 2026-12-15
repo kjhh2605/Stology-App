@@ -576,6 +576,62 @@ fn main() {
         mouse(&surface, &window, NSEventType::LeftMouseUp, at(193., 300.));
         let drawn = canvas.document();
         assert_eq!((drawn.0[4].a, drawn.0[4].b), ([140., 260.], [190., 300.]));
+
+        // Text boxes show the same attachment points as shapes and hold arrows.
+        let mut node = Element::new(1, Kind::Rect, [60., 60.]);
+        node.b = [180., 130.];
+        let mut first = Element::new(2, Kind::Text, [320., 84.]);
+        (first.text, first.font_size) = ("텍스트 박스".into(), 20.);
+        let mut second = Element::new(3, Kind::Text, [320., 220.]);
+        (second.text, second.font_size) = ("두 줄짜리\n글자".into(), 18.);
+        let canvas = diagram_canvas::Canvas::new(Diagram(vec![node, first, second]), "연결".into(), NSRange::new(0, 0), None);
+        canvas.layout(frame, divider(frame));
+        window.setContentView(Some(&canvas.root));
+        let scroll = canvas.root.subviews().objectAtIndex(0).downcast::<NSScrollView>().unwrap();
+        let surface = scroll.documentView().unwrap();
+        canvas.focus();
+        let at = |x: f64, y: f64| surface.convertPoint_toView(NSPoint::new(x, y), None);
+        key(&window, "a", 0);
+        let hover = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::MouseMoved, at(350., 84.), plain, 0., window.windowNumber(), None, 0, 0, 0.).unwrap();
+        let _: () = msg_send![&*surface, mouseMoved: &*hover];
+        shot(&canvas.root, "10-text-hover");
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(120., 95.));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(312., 84.));
+        shot(&canvas.root, "11-text-pinned");
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(312., 84.));
+        let drawn = canvas.document();
+        assert_eq!((drawn.0[3].to, drawn.0[3].to_side), (Some(2), Some(Side::Left)));
+        assert_eq!(drawn.0[3].ends(&drawn.0).1, [314., 84.]);
+        let below = drawn.0[1].anchor(Side::Bottom);
+        key(&window, "a", 0);
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(below[0], below[1]));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(350., 220.));
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(350., 220.));
+        let linked = canvas.document();
+        assert_eq!((linked.0[4].from, linked.0[4].from_side, linked.0[4].to), (Some(2), Some(Side::Bottom), Some(3)));
+        shot(&canvas.root, "12-text-linked");
+        let svg = linked.svg("연결").unwrap();
+        assert_eq!(Diagram::read(&svg).unwrap().0, linked);
+        // Typing more text moves the arrow below it along; clearing the text removes its arrows.
+        let retype = |text: &str| {
+            mouse(&surface, &window, NSEventType::LeftMouseDown, at(350., 84.));
+            mouse(&surface, &window, NSEventType::LeftMouseUp, at(350., 84.));
+            key(&window, "\r", 36);
+            let field = surface.subviews().objectAtIndex(0).downcast::<NSTextField>().unwrap();
+            let input = field.currentEditor().unwrap().downcast::<NSTextView>().unwrap();
+            let _: () = msg_send![&input, insertText:&*NSString::from_str(text), replacementRange:NSRange::new(0, input.string().length())];
+        };
+        retype("더 길어진 텍스트 박스");
+        shot(&canvas.root, "13-text-grows");
+        let longer = canvas.document();
+        assert!(longer.0[4].ends(&longer.0).0[0] > below[0] + 20.);
+        retype("");
+        let cleared = canvas.document();
+        assert_eq!(cleared.0.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 3]);
+        assert!(cleared.validate().is_ok());
+        choose(&canvas.root, 7);
+        assert_eq!(canvas.document(), longer);
         println!("diagram-smoke passed");
     }
 }

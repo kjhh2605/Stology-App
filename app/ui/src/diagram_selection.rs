@@ -73,6 +73,7 @@ impl Model {
         let start = self.document.0.len();
         let old = self.document.clone();
         self.document.0.extend(group.0);
+        unsafe { editor::diagram_paint::fit_labels(&mut self.document) };
         if self.document.svg("").is_err() {
             self.document = old;
             return false;
