@@ -19,6 +19,10 @@ use stology_core::diagram_svg::Side;
 
 #[path = "diagram_selection.rs"]
 mod diagram_selection;
+
+#[path = "diagram_guides.rs"]
+mod diagram_guides;
+use diagram_guides::{paint_guides, place, Guide, Rest};
 const AREA_SELECT: usize = 18;
 const TOOLS: [(usize, &str, &str); 11] = [
     (0, "선택 (V)", "cursorarrow"),
@@ -50,9 +54,11 @@ enum Motion {
 }
 struct Gesture {
     motion: Motion,
-    guides: [Option<diagram_selection::Guide>; 2],
     at: Point,
     before: Diagram,
+    rest: Rest,
+    // A new arrow that began in a shape away from the middle of its sides.
+    floating: bool,
 }
 struct Model {
     document: Diagram,
@@ -60,6 +66,8 @@ struct Model {
     selected: Vec<usize>,
     marquee: Option<(Point, Point)>,
     drag: Option<Gesture>,
+    // Lines shown while something is in line with what is being drawn or moved.
+    guides: Vec<Guide>,
     undo: Vec<Diagram>,
     redo: Vec<Diagram>,
     // The kind of arrow drawn next.
@@ -200,12 +208,12 @@ impl Model {
             Motion::Create
         };
         if !self.selected.is_empty() {
-            self.drag = Some(Gesture {
-                motion,
-                guides: [None; 2],
-                at: p,
-                before,
-            });
+            let drawn = &self.document.0[self.selected[0]];
+            let arrow = matches!(motion, Motion::Create) && drawn.kind == Kind::Arrow;
+            let floating = arrow && drawn.from.is_some() && drawn.from_side.is_none();
+            let aligns = arrow || matches!(motion, Motion::Move { .. } | Motion::Endpoint(_));
+            let rest = if aligns { self.rest() } else { Rest::default() };
+            self.drag = Some(Gesture { motion, at: p, before, rest, floating });
         }
     }
     // `constrain` holds a free arrow end to 45° steps around the other end.
@@ -238,17 +246,10 @@ impl Model {
         let Some(i) = self.single_selection() else {
             return;
         };
-        // Some(true) while the start of an arrow moves, Some(false) for its end.
-        let moving = match g.motion {
-            Motion::Create if self.document.0[i].kind == Kind::Arrow => Some(false),
-            Motion::Endpoint(start) => Some(start),
-            _ => None,
-        };
-        let mut link = None;
-        if let Some(start) = moving {
+        if let Some((_, start)) = self.moving_end() {
             let e = &self.document.0[i];
             let other = if start { e.to } else { e.from };
-            link = self
+            let link = self
                 .attach(p)
                 .filter(|&(j, _)| Some(self.document.0[j].id) != other);
             match link {
@@ -257,8 +258,15 @@ impl Model {
                 _ => (),
             }
             self.snap = link;
+            let target = link.map(|(j, _)| self.document.0[j].id);
+            let floating = g.floating;
+            let e = &mut self.document.0[i];
+            if floating {
+                (e.from_side, e.from_at) = (None, None);
+            }
+            place(e, start, p, target, link.and_then(|(_, side)| side), None);
+            return;
         }
-        let (target, side) = link.map_or((None, None), |(j, side)| (Some(self.document.0[j].id), side));
         let y = g.at[1];
         let e = &mut self.document.0[i];
         match g.motion {
@@ -268,20 +276,8 @@ impl Model {
                 }
                 e.b = p;
             }
-            Motion::Create => {
-                e.b = p;
-                (e.to, e.to_side) = (target, side);
-            }
-            Motion::Endpoint(start) => {
-                if start {
-                    e.a = p;
-                    (e.from, e.from_side) = (target, side);
-                } else {
-                    e.b = p;
-                    (e.to, e.to_side) = (target, side);
-                }
-            }
-            Motion::Move { .. } => unreachable!(),
+            Motion::Create => e.b = p,
+            Motion::Move { .. } | Motion::Endpoint(_) => unreachable!(),
             Motion::Resize => {
                 let original = &g.before.0[i];
                 let (a, b) = original.corners(&g.before.0);
@@ -308,6 +304,7 @@ impl Model {
     }
     fn end(&mut self) {
         self.snap = None;
+        self.guides.clear();
         if let Some((start, end)) = self.marquee.take() {
             let area = region(start, end);
             if area.size.width > 0. && area.size.height > 0. {
@@ -476,9 +473,7 @@ define_class!(
                 path.setLineWidth(1.25 / self.canvas_zoom());
                 path.stroke();
             }
-            if let Some(g) = &m.drag {
-                g.paint_guides(self.canvas_zoom());
-            }
+            paint_guides(&m.guides, self.canvas_zoom());
             if let Some((i, side)) = m.snap {
                 diagram_arrows::highlight(&m.document.0[i], side);
             }
@@ -511,6 +506,7 @@ define_class!(
                 }
             }
             if event.clickCount()==2 && m.tool==0 && m.hit(p,false).is_some(){m.selected=m.hit(p,false).into_iter().collect();drop(m);self.edit_text();self.refresh();return}
+            let p = if m.tool == ARROW_TOOL { m.aim_start(p, self.snap_radius(event)) } else { p };
             m.start(p);let text=m.tool==6 && m.drag.is_some();
             if m.tool == 0 && m.selected.is_empty() {
                 if let Some(scroll) = self.enclosingScrollView() {
@@ -525,21 +521,25 @@ define_class!(
             } else {
                 let p=self.point(event);
                 let constrain = event.modifierFlags().contains(NSEventModifierFlags::Shift);
-                let free = event.modifierFlags().contains(NSEventModifierFlags::Option);
-                let tolerance = (!free).then(|| 5. / self.canvas_zoom());
-                self.ivars().model.borrow_mut().drag_pointer(p, constrain, tolerance);
+                self.ivars().model.borrow_mut().drag_pointer(p, constrain, self.snap_radius(event));
                 self.redraw_document();
             }}
-        // With the arrow tool, show where the pointer would attach before the drag starts.
+        // With the arrow tool, show what the pointer would attach to or line up with before the drag starts.
         #[unsafe(method(mouseMoved:))]fn moved(&self,event:&NSEvent){
             let p=self.point(event);
             let mut m=self.ivars().model.borrow_mut();
-            let snap = if m.tool == ARROW_TOOL && m.drag.is_none() { m.attach(p) } else { None };
-            if snap != m.snap { m.snap = snap; drop(m); self.setNeedsDisplay(true); }
+            if m.tool != ARROW_TOOL || m.drag.is_some() { return; }
+            let shown = (m.snap, m.guides.clone());
+            m.aim_start(p, self.snap_radius(event));
+            if shown != (m.snap, m.guides.clone()) { drop(m); self.setNeedsDisplay(true); }
         }
         #[unsafe(method(mouseExited:))]fn exited(&self,_:&NSEvent){
-            let cleared = self.ivars().model.borrow_mut().snap.take().is_some();
-            if cleared { self.setNeedsDisplay(true); }
+            let mut m = self.ivars().model.borrow_mut();
+            if m.drag.is_some() || (m.snap.is_none() && m.guides.is_empty()) { return; }
+            m.snap = None;
+            m.guides.clear();
+            drop(m);
+            self.setNeedsDisplay(true);
         }
         #[unsafe(method(mouseUp:))]fn up(&self,event:&NSEvent){
             self.ivars().pan_anchor.set(None);
@@ -646,6 +646,11 @@ impl Surface {
     }
     fn canvas_zoom(&self) -> f64 {
         self.enclosingScrollView().map_or(1., |scroll| scroll.magnification())
+    }
+    /// How near the pointer must come to a guide. Option turns guides off.
+    fn snap_radius(&self, event: &NSEvent) -> Option<f64> {
+        let free = event.modifierFlags().contains(NSEventModifierFlags::Option);
+        (!free).then(|| 5. / self.canvas_zoom())
     }
     fn point(&self, event: &NSEvent) -> Point {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -832,6 +837,7 @@ impl Canvas {
                 marquee: None,
                 tool: 0,
                 drag: None,
+                guides: vec![],
                 undo: vec![],
                 redo: vec![],
                 direction: Direction::last(),

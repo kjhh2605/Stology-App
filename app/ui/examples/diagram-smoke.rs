@@ -536,6 +536,46 @@ fn main() {
         shot(&canvas.root, "4-two-lines");
         assert_eq!(canvas.document().0[2].text, "(아래 항칭 항목\n둘째 줄");
         shot(&canvas.root, "5-committed");
+
+        // Guides during a drag: a label centered in its frame, then equal gaps.
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(200., 200.));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(222., 230.));
+        shot(&canvas.root, "6-label-guide");
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(222., 230.));
+        let shapes = [([60., 60.], [140., 120.]), ([190., 70.], [270., 130.]), ([300., 300.], [380., 360.])];
+        let mut items: Vec<_> = shapes.iter().enumerate().map(|(i, (a, b))| {
+            let mut e = Element::new(i as u32 + 1, Kind::Rect, *a);
+            e.b = *b;
+            e
+        }).collect();
+        items[0].b[1] = 180.;
+        let canvas = diagram_canvas::Canvas::new(Diagram(items), "간격".into(), NSRange::new(0, 0), None);
+        canvas.layout(frame, divider(frame));
+        window.setContentView(Some(&canvas.root));
+        let scroll = canvas.root.subviews().objectAtIndex(0).downcast::<NSScrollView>().unwrap();
+        let surface = scroll.documentView().unwrap();
+        canvas.focus();
+        let at = |x: f64, y: f64| surface.convertPoint_toView(NSPoint::new(x, y), None);
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(340., 330.));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(363., 112.));
+        shot(&canvas.root, "7-equal-gaps");
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(363., 112.));
+        assert_eq!(canvas.document().0[2].a[0], 320.);
+        // An arrow drawn level from the lower part of the first shape meets the second one level.
+        key(&window, "a", 0);
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(100., 88.));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(230., 91.));
+        shot(&canvas.root, "8-level-arrow");
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(230., 91.));
+        let drawn = canvas.document();
+        assert_eq!(drawn.0[3].ends(&drawn.0), ([140., 88.], [190., 88.]));
+        key(&window, "a", 0);
+        mouse(&surface, &window, NSEventType::LeftMouseDown, at(142., 260.));
+        mouse(&surface, &window, NSEventType::LeftMouseDragged, at(193., 300.));
+        shot(&canvas.root, "9-arrow-to-arrow");
+        mouse(&surface, &window, NSEventType::LeftMouseUp, at(193., 300.));
+        let drawn = canvas.document();
+        assert_eq!((drawn.0[4].a, drawn.0[4].b), ([140., 260.], [190., 300.]));
         println!("diagram-smoke passed");
     }
 }

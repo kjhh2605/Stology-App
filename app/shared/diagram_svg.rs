@@ -117,6 +117,12 @@ pub struct Element {
     pub from_side: Option<Side>,
     #[serde(default)]
     pub to_side: Option<Side>,
+    // Version 4: how far along the pinned side the end sits, from 0 at its left
+    // or top to 1. Absent means the middle, as in version 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_at: Option<f64>,
     #[serde(default)]
     pub start_head: Head,
     #[serde(default = "Head::open")]
@@ -143,6 +149,8 @@ impl Element {
             text_color: Some(INKS[0].into()),
             from_side: None,
             to_side: None,
+            from_at: None,
+            to_at: None,
             start_head: Head::None,
             end_head: Head::Open,
             dashed: false,
@@ -193,6 +201,27 @@ impl Element {
         let [nx, ny] = side.normal();
         [x + nx * (self.b[0] - x).abs(), y + ny * (self.b[1] - y).abs()]
     }
+    /// The point of the outline `at` of the way along one side of the box.
+    pub fn anchor_at(&self, side: Side, at: Option<f64>) -> Point {
+        let Some(at) = at else {
+            return self.anchor(side);
+        };
+        let [nx, ny] = side.normal();
+        // `u` runs along the side from -1 to 1, `v` is how far out the outline is there.
+        let u = at * 2. - 1.;
+        let v = match self.kind {
+            Kind::Ellipse => (1. - u * u).max(0.).sqrt(),
+            Kind::Diamond => 1. - u.abs(),
+            _ => 1.,
+        };
+        let [x, y] = self.center();
+        let (rx, ry) = ((self.b[0] - x).abs(), (self.b[1] - y).abs());
+        if nx != 0. {
+            [x + nx * rx * v, y + ry * u]
+        } else {
+            [x + rx * u, y + ny * ry * v]
+        }
+    }
     fn facing(&self, toward: Point) -> Side {
         let [x, y] = self.center();
         let (dx, dy) = (toward[0] - x, toward[1] - y);
@@ -211,13 +240,13 @@ impl Element {
     pub fn route(&self, items: &[Self]) -> Vec<Point> {
         let find = |id| items.iter().find(|v| Some(v.id) == id && v.kind.shape());
         let (from, to) = (find(self.from), find(self.to));
-        let aim = |shape: Option<&Self>, side: Option<Side>, free: Point| match (shape, side) {
-            (Some(s), Some(side)) => s.anchor(side),
+        let aim = |shape: Option<&Self>, side: Option<Side>, at: Option<f64>, free: Point| match (shape, side) {
+            (Some(s), Some(side)) => s.anchor_at(side, at),
             (Some(s), None) => s.center(),
             _ => free,
         };
-        let aim_a = aim(from, self.from_side, self.a);
-        let aim_b = aim(to, self.to_side, self.b);
+        let aim_a = aim(from, self.from_side, self.from_at, self.a);
+        let aim_b = aim(to, self.to_side, self.to_at, self.b);
         if !self.elbow {
             let end = |shape: Option<&Self>, side: Option<Side>, own: Point, other: Point| {
                 match (shape, side) {
@@ -231,10 +260,13 @@ impl Element {
             ];
         }
         let port = |shape: Option<&Self>, side: Option<Side>, own: Point, other: Point| match shape {
-            Some(s) => {
-                let side = side.unwrap_or_else(|| s.facing(other));
-                (s.anchor(side), Some(side.normal()))
-            }
+            Some(s) => match side {
+                Some(side) => (own, Some(side.normal())),
+                None => {
+                    let side = s.facing(other);
+                    (s.anchor(side), Some(side.normal()))
+                }
+            },
             None => (own, None),
         };
         let (a, leave) = port(from, self.from_side, aim_a, aim_b);
@@ -494,6 +526,9 @@ impl Diagram {
             ensure!(
                 (e.from_side.is_none() || e.from.is_some())
                     && (e.to_side.is_none() || e.to.is_some())
+                    && (e.from_at.is_none() || e.from_side.is_some())
+                    && (e.to_at.is_none() || e.to_side.is_some())
+                    && [e.from_at, e.to_at].into_iter().flatten().all(|at| (0. ..=1.).contains(&at))
                     && (e.kind == Kind::Arrow || !(e.dashed || e.elbow)),
                 "잘못된 화살표 설정입니다"
             );
@@ -540,8 +575,10 @@ impl Diagram {
         let ([x, y], [right, bottom]) = self.bounds();
         let (w, h) = (right - x, bottom - y);
         let json = quick_xml::escape::escape(serde_json::to_string(self)?).into_owned();
+        // Files without a version 4 option stay readable by earlier releases.
+        let version = if self.0.iter().any(|e| e.from_at.is_some() || e.to_at.is_some()) { 4 } else { 3 };
         let mut out = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}"><title>{title}</title><metadata><stology-diagram version="3">{json}</stology-diagram></metadata>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}"><title>{title}</title><metadata><stology-diagram version="{version}">{json}</stology-diagram></metadata>"#
         );
         for e in &self.0 {
             let ([x, y], [r, b]) = e.corners(&self.0);
@@ -655,7 +692,7 @@ impl Diagram {
                             model.is_none()
                                 && tag
                                     .try_get_attribute("version")?
-                                    .is_some_and(|a| matches!(a.value.as_ref(), b"1" | b"2" | b"3")),
+                                    .is_some_and(|a| matches!(a.value.as_ref(), b"1" | b"2" | b"3" | b"4")),
                             "지원하지 않는 편집 데이터입니다"
                         );
                         let inner = reader.read_text(tag.name())?;
@@ -696,7 +733,7 @@ mod tests {
         assert_eq!(Diagram::read(&svg).unwrap(), (d.clone(), "용어 <A&B>".into()));
         let legacy = svg.replace("<title>용어 &lt;A&amp;B&gt;</title>", "");
         assert_eq!(Diagram::read(&legacy).unwrap(), (d, "제목 없음".into()));
-        assert!(Diagram::read(&svg.replace("version=\"3\"", "version=\"4\"")).is_err());
+        assert!(Diagram::read(&svg.replace("version=\"3\"", "version=\"5\"")).is_err());
         assert!(Diagram::read(svg.trim_end_matches("</svg>")).is_err());
         assert!(Diagram::read("<svg/>").is_err());
     }
@@ -756,6 +793,35 @@ mod tests {
         let mut loose = Element::new(9, Kind::Arrow, [0., 0.]);
         loose.to_side = Some(Side::Left);
         assert!(Diagram(vec![loose]).validate().is_err());
+    }
+    #[test]
+    fn an_end_can_sit_anywhere_along_a_side() {
+        let mut shapes = [boxed(1, [0., 0.], [100., 60.]), boxed(2, [200., 20.], [300., 120.])];
+        let mut arrow = linked(1, 2);
+        (arrow.to_side, arrow.to_at) = (Some(Side::Left), Some(0.1));
+        let items = |shapes: &[Element; 2], arrow: &Element| {
+            vec![shapes[0].clone(), shapes[1].clone(), arrow.clone()]
+        };
+        let diagram = Diagram(items(&shapes, &arrow));
+        assert_eq!(diagram.0[2].ends(&diagram.0), ([100., 30.], [200., 30.]));
+        let svg = diagram.svg("").unwrap();
+        assert!(svg.contains("version=\"4\""));
+        assert_eq!(Diagram::read(&svg).unwrap().0, diagram);
+        // Without the option nothing in the file changes for earlier releases.
+        let plain = Diagram(items(&shapes, &linked(1, 2))).svg("").unwrap();
+        assert!(plain.contains("version=\"3\"") && !plain.contains("to_at"));
+        // The end stays on the outline of round and pointed shapes.
+        shapes[1].kind = Kind::Diamond;
+        assert_eq!(shapes[1].anchor_at(Side::Left, Some(0.25)), [225., 45.]);
+        shapes[1].kind = Kind::Ellipse;
+        let [x, y] = shapes[1].anchor_at(Side::Top, Some(0.8));
+        assert!((x - 280.).abs() < 1e-9 && (y - 30.).abs() < 1e-9);
+        arrow.elbow = true;
+        assert_eq!(arrow.route(&items(&shapes, &arrow)).last(), Some(&shapes[1].anchor_at(Side::Left, Some(0.1))));
+        for (side, at) in [(None, Some(0.5)), (Some(Side::Left), Some(1.5)), (Some(Side::Left), Some(f64::NAN))] {
+            (arrow.to_side, arrow.to_at) = (side, at);
+            assert!(Diagram(items(&shapes, &arrow)).validate().is_err());
+        }
     }
     #[test]
     fn elbow_routes_leave_and_enter_shapes_head_on() {

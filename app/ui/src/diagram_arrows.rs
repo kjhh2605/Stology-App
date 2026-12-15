@@ -101,20 +101,24 @@ impl Model {
             .iter()
             .any(|shape| shape.id == id && within(shape, free, REACH))
     }
-    /// `p` moved onto the nearest 45° line through the arrow's other end.
-    pub(super) fn constrained(&self, i: usize, start: bool, p: Point) -> Point {
+    /// The point the arrow's other end starts from, or aims through its shape.
+    pub(super) fn origin(&self, i: usize, start: bool) -> Point {
         let e = &self.document.0[i];
-        let (id, side, free) = if start {
-            (e.to, e.to_side, e.b)
+        let (id, side, at, free) = if start {
+            (e.to, e.to_side, e.to_at, e.b)
         } else {
-            (e.from, e.from_side, e.a)
+            (e.from, e.from_side, e.from_at, e.a)
         };
         let shape = self.document.0.iter().find(|shape| Some(shape.id) == id);
-        let origin = match (shape, side) {
-            (Some(shape), Some(side)) => shape.anchor(side),
+        match (shape, side) {
+            (Some(shape), Some(side)) => shape.anchor_at(side, at),
             (Some(shape), None) => shape.center(),
             _ => free,
-        };
+        }
+    }
+    /// `p` moved onto the nearest 45° line through the arrow's other end.
+    pub(super) fn constrained(&self, i: usize, start: bool, p: Point) -> Point {
+        let origin = self.origin(i, start);
         let (dx, dy) = (p[0] - origin[0], p[1] - origin[1]);
         let step = std::f64::consts::FRAC_PI_4;
         let (sin, cos) = ((dy.atan2(dx) / step).round() * step).sin_cos();
@@ -291,6 +295,7 @@ mod tests {
             selected: vec![],
             marquee: None,
             drag: None,
+            guides: vec![],
             undo: vec![],
             redo: vec![],
             direction: Direction::One,
