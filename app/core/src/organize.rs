@@ -20,6 +20,15 @@ use std::{
 };
 
 const STOPPED: &str = "정리를 멈췄습니다";
+const CHUNK_CONCURRENCY: usize = 4;
+
+fn chunk_concurrency(routing: &Value) -> usize {
+    (routing["extract"]["chunk_concurrency"]
+        .as_u64()
+        .or_else(|| routing["chunk"]["concurrency"].as_u64())
+        .unwrap_or(CHUNK_CONCURRENCY as u64) as usize)
+        .clamp(1, CHUNK_CONCURRENCY)
+}
 
 fn now() -> String {
     chrono::Local::now().to_rfc3339()
@@ -458,14 +467,18 @@ fn ends_run(job: &Path, message: &str) -> bool {
 pub(crate) fn yield_request(root: &Path) -> PathBuf {
     root.join("ai/yield-request")
 }
+fn yield_requested(root: &Path) -> bool {
+    fs::metadata(yield_request(root))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|at| at.elapsed().map(|d| d < Duration::from_secs(600)).unwrap_or(false))
+}
 /// Take the execution lock for one step. A chat turn that asked to go first is
 /// let through before the next step starts.
 fn wait_turn(ctx: &Ctx) -> Result<crate::chat::ExecutionLock> {
     loop {
         anyhow::ensure!(!stopped(ctx.job), STOPPED);
-        let asked = fs::metadata(yield_request(ctx.root)).ok().and_then(|m| m.modified().ok())
-            .is_some_and(|at| at.elapsed().map(|d| d < Duration::from_secs(600)).unwrap_or(false));
-        if !asked {
+        if !yield_requested(ctx.root) {
             if let Ok(lock) = crate::chat::ExecutionLock::acquire(ctx.root) {
                 return Ok(lock);
             }
@@ -511,43 +524,54 @@ fn top(run: &Value, current: &Choice) -> Option<Choice> {
         effort: m["effort"].as_str().unwrap_or("").to_owned(),
     })
 }
-/// One skill call, or its kept result. Returns the outcome and the step record.
-#[allow(clippy::too_many_arguments)]
-fn call(ctx: &Ctx, skill: &Skill, stage: &str, c: &Choice, input: &Value, images: &[(PathBuf, String)], attempt: usize, why: &str) -> (Result<Value>, Value) {
+fn cache_key(skill: &Skill, provider: &str, c: &Choice, text: &str, attempt: usize) -> String {
+    skills::digest(
+        format!(
+            "{}|{}|{}|{}|{}|{attempt}",
+            skill.fingerprint,
+            provider,
+            c.model,
+            c.effort,
+            skills::digest(text.as_bytes())
+        )
+        .as_bytes(),
+    )
+}
+fn cached_call(ctx: &Ctx, skill: &Skill, stage: &str, c: &Choice, text: &str, attempt: usize, why: &str) -> Option<(Result<Value>, Value)> {
     let provider = if c.provider.is_empty() { ctx.provider.as_str() } else { c.provider.as_str() };
-    let text = input.to_string();
-    let key = skills::digest(format!("{}|{}|{}|{}|{}|{attempt}", skill.fingerprint, provider, c.model, c.effort, skills::digest(text.as_bytes())).as_bytes());
+    let key = cache_key(skill, provider, c, text, attempt);
+    let kept = ctx.root.join("ai/cache").join(format!("{key}.json"));
+    let saved = fs::read(&kept).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)).ok()?;
+    let mut record = json!({"provider":provider,"stage":stage,"skill":skill.name,"requested":c.requested,"tier":c.tier,"model":c.model,"effort":c.effort,"why":why,"key":key});
+    // A result this run asked for before it stopped is still this run's call, not a reuse.
+    if saved["run"] == ctx.run_id.as_str() {
+        record["seconds"] = saved["seconds"].clone();
+    } else {
+        record["cache"] = json!(true);
+    }
+    record["model"] = saved["model"].clone();
+    record["usage"] = saved["usage"].clone();
+    Some((Ok(saved["result"].clone()), record))
+}
+#[allow(clippy::too_many_arguments)]
+fn invoke_unlocked(ctx: &Ctx, skill: &Skill, stage: &str, c: &Choice, text: &str, images: &[(PathBuf, String)], attempt: usize, why: &str) -> (Result<Value>, Value) {
+    let provider = if c.provider.is_empty() { ctx.provider.as_str() } else { c.provider.as_str() };
+    let key = cache_key(skill, provider, c, text, attempt);
     let kept = ctx.root.join("ai/cache").join(format!("{key}.json"));
     let mut record = json!({"provider":provider,"stage":stage,"skill":skill.name,"requested":c.requested,"tier":c.tier,"model":c.model,"effort":c.effort,"why":why,"key":key});
-    if let Ok(saved) = fs::read(&kept).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)) {
-        // A result this run asked for before it stopped is still this run's call, not a reuse.
-        if saved["run"] == ctx.run_id.as_str() {
-            record["seconds"] = saved["seconds"].clone();
-        } else {
-            record["cache"] = json!(true);
-        }
-        record["model"] = saved["model"].clone();
-        record["usage"] = saved["usage"].clone();
-        return (Ok(saved["result"].clone()), record);
-    }
     let started = Instant::now();
-    let outcome = (|| {
-        let _turn = wait_turn(ctx)?;
-        let prompt = format!("{}\n\n## INPUT\n\n```json\n{text}\n```\n", skill.text);
-        let timeout = Duration::from_secs(ctx.routing["timeouts_sec"][stage].as_u64().unwrap_or(600));
-        let out = ctx.dir.join("calls").join(&key);
-        // Every attempt uses the subscription, also one that is stopped or fails halfway.
-        let _ = skills::log_usage(ctx.root, "organize", &skill.name, provider, &c.model, &ctx.run_id);
-        providers::invoke(ctx.root, ctx.job, &out, &Call {
-            provider: provider,
-            model: (!c.model.is_empty()).then_some(c.model.as_str()),
-            effort: &c.effort,
-            prompt: &prompt,
-            schema: &skill.schema,
-            images,
-            timeout,
-        })
-    })();
+    let prompt = format!("{}\n\n## INPUT\n\n```json\n{text}\n```\n", skill.text);
+    let timeout = Duration::from_secs(ctx.routing["timeouts_sec"][stage].as_u64().unwrap_or(600));
+    let out = ctx.dir.join("calls").join(&key);
+    let outcome = providers::invoke(ctx.root, ctx.job, &out, &Call {
+        provider,
+        model: (!c.model.is_empty()).then_some(c.model.as_str()),
+        effort: &c.effort,
+        prompt: &prompt,
+        schema: &skill.schema,
+        images,
+        timeout,
+    });
     record["seconds"] = json!(started.elapsed().as_secs());
     match outcome {
         Ok(reply) => {
@@ -563,6 +587,29 @@ fn call(ctx: &Ctx, skill: &Skill, stage: &str, c: &Choice, input: &Value, images
             (Err(e), record)
         }
     }
+}
+/// One skill call, or its kept result. Returns the outcome and the step record.
+#[allow(clippy::too_many_arguments)]
+fn call(ctx: &Ctx, skill: &Skill, stage: &str, c: &Choice, input: &Value, images: &[(PathBuf, String)], attempt: usize, why: &str) -> (Result<Value>, Value) {
+    let provider = if c.provider.is_empty() { ctx.provider.as_str() } else { c.provider.as_str() };
+    let text = input.to_string();
+    if let Some(hit) = cached_call(ctx, skill, stage, c, &text, attempt, why) {
+        return hit;
+    }
+    let key = cache_key(skill, provider, c, &text, attempt);
+    let mut record = json!({"provider":provider,"stage":stage,"skill":skill.name,"requested":c.requested,"tier":c.tier,"model":c.model,"effort":c.effort,"why":why,"key":key});
+    let started = Instant::now();
+    let _turn = match wait_turn(ctx) {
+        Ok(turn) => turn,
+        Err(e) => {
+            record["seconds"] = json!(started.elapsed().as_secs());
+            record["error"] = json!(format!("{e:#}"));
+            return (Err(e), record);
+        }
+    };
+    // Every attempt uses the subscription, also one that is stopped or fails halfway.
+    let _ = skills::log_usage(ctx.root, "organize", &skill.name, provider, &c.model, &ctx.run_id);
+    invoke_unlocked(ctx, skill, stage, c, &text, images, attempt, why)
 }
 fn set_progress(root: &Path, run: &mut Value, label: String) -> Result<()> {
     let done = attempts(run).len();
@@ -649,83 +696,114 @@ struct Read {
 fn drop_rate(checked: &Checked) -> f64 {
     if checked.total == 0 { 0.0 } else { checked.dropped as f64 / checked.total as f64 }
 }
-/// Read one chunk: check the evidence, and read once more a tier up when too
-/// much of it fails, the format is wrong, or nothing comes back.
-fn read_chunk(ctx: &Ctx, run: &mut Value, skill: &Skill, mi: usize, ki: usize, extraction: &Extraction, range: std::ops::Range<usize>) -> Result<(Checked, bool)> {
-    let units = &extraction.units[range];
-    let limit = ctx.routing["extract"]["max_concepts_per_chunk"].as_u64().unwrap_or(24);
-    let input = json!({
-        "material":run["materials"][mi]["title"],
-        "units":units.iter().map(|u| json!({"locator":u.locator,"text":u.text,"images":u.images.iter().map(|i| &i.path).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "limits":{"max_concepts":limit},
-    });
-    let images: Vec<(PathBuf, String)> = units.iter().flat_map(|u| &u.images).map(|i| (PathBuf::from(&i.path), i.mime.clone())).collect();
-    let part = Extraction { input_hash: extraction.input_hash.clone(), kind: extraction.kind.clone(), units: units.to_vec(), warnings: Vec::new() };
-    let threshold = ctx.routing["checks"]["evidence_drop_rate"].as_f64().unwrap_or(0.3);
-    let mut current = choice(&run["stages"]["extract"]);
-    let mut best: Option<Checked> = None;
-    let mut why = String::new();
-    for attempt in 0..2 {
-        let (outcome, record) = call(ctx, skill, "extract", &current, &input, &images, attempt, &why);
-        run["materials"][mi]["chunks"][ki]["attempts"].as_array_mut().context("묶음 기록 없음")?.push(record);
-        save(ctx.root, run)?;
-        let mut retry_same = false;
-        let problem = match outcome {
-            Err(e) => {
-                let message = format!("{e:#}");
-                if ends_run(ctx.job, &message) {
-                    return Err(e);
+struct ChunkState {
+    text: String,
+    images: Vec<(PathBuf, String)>,
+    part: Extraction,
+    current: Choice,
+    attempt: usize,
+    why: String,
+    best: Option<Checked>,
+    done: bool,
+    low: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_chunk_outcome(
+    ctx: &Ctx,
+    run: &mut Value,
+    mi: usize,
+    ki: usize,
+    chunk_count: usize,
+    st: &mut ChunkState,
+    outcome: Result<Value>,
+    record: Value,
+    threshold: f64,
+    pending: &mut std::collections::VecDeque<usize>,
+    fatal: &mut Option<anyhow::Error>,
+) {
+    if let Some(arr) = run["materials"][mi]["chunks"][ki]["attempts"].as_array_mut() {
+        arr.push(record);
+    } else if fatal.is_none() {
+        *fatal = Some(anyhow!("묶음 기록 없음"));
+        return;
+    }
+    let mut retry_same = false;
+    let problem = match outcome {
+        Err(e) => {
+            let message = format!("{e:#}");
+            if ends_run(ctx.job, &message) {
+                if fatal.is_none() {
+                    *fatal = Some(e);
                 }
-                retry_same = true;
-                format!("호출 실패: {}", message.chars().take(200).collect::<String>())
+                return;
             }
-            Ok(result) => match serde_json::from_value::<Analysis>(result).map_err(anyhow::Error::from).and_then(|a| knowledge::check(a, &part)) {
-                Err(_) => {
-                    retry_same = true;
-                    "형식이 맞지 않는 답".to_owned()
-                }
-                Ok(checked) => {
-                    let (rate, total) = (drop_rate(&checked), checked.total);
-                    let last = run["materials"][mi]["chunks"][ki]["attempts"].as_array_mut().and_then(|a| a.last_mut()).context("묶음 기록 없음")?;
+            retry_same = true;
+            format!("호출 실패: {}", message.chars().take(200).collect::<String>())
+        }
+        Ok(result) => match serde_json::from_value::<Analysis>(result)
+            .map_err(anyhow::Error::from)
+            .and_then(|a| knowledge::check(a, &st.part))
+        {
+            Err(_) => {
+                retry_same = true;
+                "형식이 맞지 않는 답".to_owned()
+            }
+            Ok(checked) => {
+                let (rate, total) = (drop_rate(&checked), checked.total);
+                if let Some(last) = run["materials"][mi]["chunks"][ki]["attempts"]
+                    .as_array_mut()
+                    .and_then(|a| a.last_mut())
+                {
                     last["claims"] = json!(total);
                     last["dropped"] = json!(checked.dropped);
                     if checked.repaired > 0 {
                         last["repaired"] = json!(checked.repaired);
                     }
-                    if best.as_ref().is_none_or(|b| (b.total == 0 && total > 0) || (total > 0 && rate < drop_rate(b))) {
-                        best = Some(checked);
-                    }
-                    if total > 0 && rate <= threshold {
-                        return Ok((best.unwrap(), false));
-                    }
-                    if total == 0 { "빈 결과".to_owned() } else { format!("근거가 맞지 않아 버린 주장 {:.0}%", rate * 100.0) }
                 }
-            },
-        };
-        if attempt == 1 {
-            break;
-        }
-        match step_up(run, &current) {
-            Some(next) => {
-                why = format!("{problem} → {} 등급으로 다시 읽음", skills::tier_label(&next.tier));
-                current = next;
+                if st.best.as_ref().is_none_or(|b| (b.total == 0 && total > 0) || (total > 0 && rate < drop_rate(b))) {
+                    st.best = Some(checked);
+                }
+                if total > 0 && rate <= threshold {
+                    st.done = true;
+                    st.low = false;
+                    return;
+                }
+                if total == 0 {
+                    "빈 결과".to_owned()
+                } else {
+                    format!("근거가 맞지 않아 버린 주장 {:.0}%", rate * 100.0)
+                }
             }
-            // Already the highest tier: a failed call is tried once more, a weak result is marked as it is.
-            None if retry_same => why = format!("{problem} → 같은 모델로 다시 읽음"),
-            None => break,
+        },
+    };
+    if st.attempt < 1 {
+        match step_up(run, &st.current) {
+            Some(next) => {
+                st.why = format!("{problem} → {} 등급으로 다시 읽음", skills::tier_label(&next.tier));
+                st.current = next;
+                st.attempt = 1;
+                pending.push_back(ki);
+                return;
+            }
+            None if retry_same => {
+                st.why = format!("{problem} → 같은 모델로 다시 읽음");
+                st.attempt = 1;
+                pending.push_back(ki);
+                return;
+            }
+            None => {}
         }
     }
-    match best {
-        Some(checked) => {
-            let low = checked.total > 0 && drop_rate(&checked) > threshold;
-            Ok((checked, low))
-        }
-        None => bail!("{}묶음 중 {}번째 묶음을 다시 읽어도 읽지 못했어요", run["materials"][mi]["chunks"].as_array().map(Vec::len).unwrap_or(0), ki + 1),
+    if let Some(best) = &st.best {
+        st.low = best.total > 0 && drop_rate(best) > threshold;
+        st.done = true;
+    } else if fatal.is_none() {
+        *fatal = Some(anyhow!("{}묶음 중 {}번째 묶음을 다시 읽어도 읽지 못했어요", chunk_count, ki + 1));
     }
 }
-fn read_material(ctx: &Ctx, run: &mut Value, skill: &Skill, mi: usize, of: usize) -> Result<Read> {
-    let path = run["materials"][mi]["immutable_path"].as_str().context("고정한 원본이 없습니다")?.to_owned();
-    let extraction = knowledge::extract(ctx.root, Path::new(&path))?;
+
+fn read_material(ctx: &Ctx, run: &mut Value, skill: &Skill, mi: usize, of: usize, extraction: Extraction) -> Result<Read> {
     let (max_pages, max_chars) = chunk_limits(&ctx.routing);
     let weights: Vec<(bool, usize)> = extraction.units.iter().map(|u| (!u.images.is_empty(), u.text.chars().count())).collect();
     let ranges = split(&weights, max_pages, max_chars);
@@ -734,13 +812,161 @@ fn read_material(ctx: &Ctx, run: &mut Value, skill: &Skill, mi: usize, of: usize
     run["materials"][mi]["pages"] = json!(extraction.units.len());
     run["materials"][mi]["chunks"] = json!(planned);
     let title = run["materials"][mi]["title"].as_str().unwrap_or("자료").to_owned();
-    let mut parts = Vec::new();
+    let limit = ctx.routing["extract"]["max_concepts_per_chunk"].as_u64().unwrap_or(24);
+    let threshold = ctx.routing["checks"]["evidence_drop_rate"].as_f64().unwrap_or(0.3);
+    let initial_choice = choice(&run["stages"]["extract"]);
+    let chunk_count = ranges.len();
+    let concurrency = chunk_concurrency(&ctx.routing);
+
+    let mut states: Vec<ChunkState> = ranges
+        .into_iter()
+        .map(|range| {
+            let units = &extraction.units[range];
+            let input = json!({
+                "material": run["materials"][mi]["title"],
+                "units": units.iter().map(|u| json!({"locator":u.locator,"text":u.text,"images":u.images.iter().map(|i| &i.path).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+                "limits": {"max_concepts": limit},
+            });
+            let images: Vec<(PathBuf, String)> = units.iter().flat_map(|u| &u.images).map(|i| (PathBuf::from(&i.path), i.mime.clone())).collect();
+            let part = Extraction { input_hash: extraction.input_hash.clone(), kind: extraction.kind.clone(), units: units.to_vec(), warnings: Vec::new() };
+            ChunkState {
+                text: input.to_string(),
+                images,
+                part,
+                current: initial_choice.clone(),
+                attempt: 0,
+                why: String::new(),
+                best: None,
+                done: false,
+                low: false,
+            }
+        })
+        .collect();
+
+    let mut pending: std::collections::VecDeque<usize> = (0..chunk_count).collect();
+    let mut fatal: Option<anyhow::Error> = None;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Value>, Value)>();
+    let mut active = 0usize;
+    let mut lock: Option<crate::chat::ExecutionLock> = None;
+
+    thread::scope(|scope| {
+        loop {
+            while !pending.is_empty() && fatal.is_none() {
+                if stopped(ctx.job) {
+                    fatal = Some(anyhow!(STOPPED));
+                    break;
+                }
+                let ki = pending[0];
+                let st = &states[ki];
+                if let Some((outcome, record)) = cached_call(ctx, skill, "extract", &st.current, &st.text, st.attempt, &st.why) {
+                    pending.pop_front();
+                    process_chunk_outcome(ctx, run, mi, ki, chunk_count, &mut states[ki], outcome, record, threshold, &mut pending, &mut fatal);
+                    if let Err(e) = save(ctx.root, run) {
+                        if fatal.is_none() { fatal = Some(e); }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let yielding = yield_requested(ctx.root);
+            if fatal.is_some() || stopped(ctx.job) || (yielding && active > 0) {
+                if active == 0 {
+                    drop(lock.take());
+                    if fatal.is_some() { break; }
+                    if stopped(ctx.job) {
+                        fatal = Some(anyhow!(STOPPED));
+                        break;
+                    }
+                }
+            } else if yielding {
+                drop(lock.take());
+                if pending.is_empty() && active == 0 { break; }
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            if pending.is_empty() && active == 0 {
+                break;
+            }
+
+            if fatal.is_none() && !yielding && !stopped(ctx.job) && active < concurrency && !pending.is_empty() {
+                if lock.is_none() {
+                    match wait_turn(ctx) {
+                        Ok(l) => lock = Some(l),
+                        Err(e) => {
+                            fatal = Some(e);
+                            continue;
+                        }
+                    }
+                    let done_chunks = states.iter().filter(|s| s.done).count();
+                    let label = if chunk_count > 1 {
+                        format!("자료 읽는 중 {}/{of} ({chunk_count}묶음 중 {}) · {title}", mi + 1, (done_chunks + 1).min(chunk_count))
+                    } else {
+                        format!("자료 읽는 중 {}/{of} · {title}", mi + 1)
+                    };
+                    if let Err(e) = set_progress(ctx.root, run, label) {
+                        fatal = Some(e);
+                        continue;
+                    }
+                }
+                while active < concurrency && !pending.is_empty() && !yield_requested(ctx.root) && !stopped(ctx.job) {
+                    let ki = pending.pop_front().unwrap();
+                    let st = &states[ki];
+                    if let Some((outcome, record)) = cached_call(ctx, skill, "extract", &st.current, &st.text, st.attempt, &st.why) {
+                        process_chunk_outcome(ctx, run, mi, ki, chunk_count, &mut states[ki], outcome, record, threshold, &mut pending, &mut fatal);
+                        if let Err(e) = save(ctx.root, run) {
+                            if fatal.is_none() { fatal = Some(e); }
+                        }
+                        if fatal.is_some() { break; }
+                        continue;
+                    }
+                    let provider = if st.current.provider.is_empty() { ctx.provider.as_str() } else { st.current.provider.as_str() };
+                    let _ = skills::log_usage(ctx.root, "organize", &skill.name, provider, &st.current.model, &ctx.run_id);
+                    let choice = st.current.clone();
+                    let text = st.text.clone();
+                    let images = st.images.clone();
+                    let attempt = st.attempt;
+                    let why = st.why.clone();
+                    let tx = tx.clone();
+                    active += 1;
+                    scope.spawn(move || {
+                        let (outcome, record) = invoke_unlocked(ctx, skill, "extract", &choice, &text, &images, attempt, &why);
+                        let _ = tx.send((ki, outcome, record));
+                    });
+                }
+            }
+
+            if active > 0 {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok((ki, outcome, record)) => {
+                        active -= 1;
+                        process_chunk_outcome(ctx, run, mi, ki, chunk_count, &mut states[ki], outcome, record, threshold, &mut pending, &mut fatal);
+                        if let Err(e) = save(ctx.root, run) {
+                            if fatal.is_none() { fatal = Some(e); }
+                        }
+                        let done_chunks = states.iter().filter(|s| s.done).count();
+                        if chunk_count > 1 && done_chunks < chunk_count && fatal.is_none() {
+                            let label = format!("자료 읽는 중 {}/{of} ({chunk_count}묶음 중 {}) · {title}", mi + 1, done_chunks + 1);
+                            let _ = set_progress(ctx.root, run, label);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        drop(lock);
+    });
+
+    if let Some(err) = fatal {
+        return Err(err);
+    }
+    let mut parts = Vec::with_capacity(chunk_count);
     let (mut low, mut total, mut dropped) = (false, 0, 0);
-    for (ki, range) in ranges.iter().enumerate() {
-        let label = if ranges.len() > 1 { format!("자료 읽는 중 {}/{of} ({}묶음 중 {}) · {title}", mi + 1, ranges.len(), ki + 1) } else { format!("자료 읽는 중 {}/{of} · {title}", mi + 1) };
-        set_progress(ctx.root, run, label)?;
-        let (checked, weak) = read_chunk(ctx, run, skill, mi, ki, &extraction, range.clone())?;
-        low |= weak;
+    for st in states {
+        let checked = st.best.context("묶음 결과를 확인할 수 없습니다")?;
+        low |= st.low;
         total += checked.total;
         dropped += checked.dropped;
         parts.push(checked.analysis);
@@ -985,42 +1211,90 @@ fn pipeline(ctx: &Ctx, run: &mut Value) -> Result<Value> {
     let rules = format!("bundle {} · extract-material {} · {}", run["bundle_version"].as_str().unwrap_or(""), extract.version, &extract.fingerprint[..12]);
     let of = run["materials"].as_array().map(Vec::len).unwrap_or(0);
     let mut read = Vec::new();
-    for mi in 0..of {
-        anyhow::ensure!(!stopped(ctx.job), STOPPED);
-        // The copy fixed at the request is read even when the source was edited since.
-        let (id, hash) = (run["materials"][mi]["id"].as_str().unwrap_or("").to_owned(), run["materials"][mi]["hash"].as_str().unwrap_or("").to_owned());
-        run["materials"][mi]["state"] = json!("reading");
-        match read_material(ctx, run, &extract, mi, of) {
-            Ok(result) => {
-                let quality = if result.low { "low" } else { "ok" };
-                let model = run["materials"][mi]["chunks"].as_array().into_iter().flatten()
-                    .filter_map(|c| c["attempts"].as_array().and_then(|a| a.last())).filter_map(|a| a["model"].as_str()).next_back().unwrap_or("").to_owned();
-                let provider = run["stages"]["extract"]["provider"].as_str().unwrap_or(&ctx.provider);
-                knowledge::apply_checked(&scratch, &knowledge::Material {
-                    workspace: &w, id: &id, hash: &hash,
-                    immutable_path: run["materials"][mi]["immutable_path"].as_str().unwrap_or(""),
-                    title: run["materials"][mi]["title"].as_str().unwrap_or(""),
-                    provider, model: &model, rules: &rules,
-                }, &result.analysis)?;
-                scratch.execute("INSERT OR REPLACE INTO ont_material_state VALUES(?1,?2,?3,?4,?5,?6,?7)", params![w, id, hash, quality, provider, model, ctx.run_id])?;
-                let m = &mut run["materials"][mi];
-                m["state"] = json!("done");
-                m["quality"] = json!(quality);
-                m["claims"] = json!(result.total);
-                m["dropped"] = json!(result.dropped);
-                m["kept"] = json!(result.analysis.assertions.len());
-                read.push(id);
-            }
-            Err(e) => {
-                let message = format!("{e:#}");
-                if ends_run(ctx.job, &message) {
-                    return Err(e);
+    if of > 0 {
+        let material_paths: Vec<String> = (0..of)
+            .map(|mi| run["materials"][mi]["immutable_path"].as_str().unwrap_or("").to_owned())
+            .collect();
+        let (ex_tx, ex_rx) = std::sync::mpsc::sync_channel::<(usize, Result<Extraction>)>(1);
+        let job = ctx.job;
+        let mut loop_err: Option<anyhow::Error> = None;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for (mi, path) in material_paths.iter().enumerate() {
+                    if stopped(job) {
+                        break;
+                    }
+                    let extracted = if path.is_empty() {
+                        Err(anyhow!("고정한 원본이 없습니다"))
+                    } else {
+                        knowledge::extract(root, Path::new(path))
+                    };
+                    if ex_tx.send((mi, extracted)).is_err() {
+                        break;
+                    }
                 }
-                run["materials"][mi]["state"] = json!("failed");
-                run["materials"][mi]["reason"] = json!(message);
+            });
+            for mi in 0..of {
+                if stopped(ctx.job) {
+                    loop_err = Some(anyhow!(STOPPED));
+                    break;
+                }
+                let extraction = match ex_rx.recv() {
+                    Ok((_, res)) => res,
+                    Err(_) => {
+                        loop_err = Some(anyhow!(STOPPED));
+                        break;
+                    }
+                };
+                // The copy fixed at the request is read even when the source was edited since.
+                let (id, hash) = (run["materials"][mi]["id"].as_str().unwrap_or("").to_owned(), run["materials"][mi]["hash"].as_str().unwrap_or("").to_owned());
+                run["materials"][mi]["state"] = json!("reading");
+                let outcome = extraction.and_then(|ex| read_material(ctx, run, &extract, mi, of, ex));
+                match outcome {
+                    Ok(result) => {
+                        let quality = if result.low { "low" } else { "ok" };
+                        let model = run["materials"][mi]["chunks"].as_array().into_iter().flatten()
+                            .filter_map(|c| c["attempts"].as_array().and_then(|a| a.last())).filter_map(|a| a["model"].as_str()).next_back().unwrap_or("").to_owned();
+                        let provider = run["stages"]["extract"]["provider"].as_str().unwrap_or(&ctx.provider);
+                        if let Err(e) = knowledge::apply_checked(&scratch, &knowledge::Material {
+                            workspace: &w, id: &id, hash: &hash,
+                            immutable_path: run["materials"][mi]["immutable_path"].as_str().unwrap_or(""),
+                            title: run["materials"][mi]["title"].as_str().unwrap_or(""),
+                            provider, model: &model, rules: &rules,
+                        }, &result.analysis).and_then(|_| {
+                            scratch.execute("INSERT OR REPLACE INTO ont_material_state VALUES(?1,?2,?3,?4,?5,?6,?7)", params![w, id, hash, quality, provider, model, ctx.run_id]).map_err(anyhow::Error::from)
+                        }) {
+                            loop_err = Some(e);
+                            break;
+                        }
+                        let m = &mut run["materials"][mi];
+                        m["state"] = json!("done");
+                        m["quality"] = json!(quality);
+                        m["claims"] = json!(result.total);
+                        m["dropped"] = json!(result.dropped);
+                        m["kept"] = json!(result.analysis.assertions.len());
+                        read.push(id);
+                    }
+                    Err(e) => {
+                        let message = format!("{e:#}");
+                        if ends_run(ctx.job, &message) {
+                            loop_err = Some(e);
+                            break;
+                        }
+                        run["materials"][mi]["state"] = json!("failed");
+                        run["materials"][mi]["reason"] = json!(message);
+                    }
+                }
+                if let Err(e) = save(root, run) {
+                    loop_err = Some(e);
+                    break;
+                }
             }
+            drop(ex_rx);
+        });
+        if let Some(e) = loop_err {
+            return Err(e);
         }
-        save(root, run)?;
     }
     let failed: Vec<Value> = run["materials"].as_array().into_iter().flatten().filter(|m| m["state"] == "failed")
         .map(|m| json!({"title":m["title"],"reason":m["reason"]})).collect();

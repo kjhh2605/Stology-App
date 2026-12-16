@@ -1,16 +1,18 @@
 //! Official subscription CLI adapters. Only job-private files and provider preferences are written here.
 use super::skills::write_json;
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{io::AsRawFd, process::CommandExt},
+    os::unix::{fs::MetadataExt, io::AsRawFd, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
@@ -114,22 +116,228 @@ fn output_timeout(mut command: Command, timeout: Duration) -> Result<std::proces
         stderr: b.join().unwrap_or_default(),
     })
 }
-fn version_of(path: &Path) -> Option<String> {
+const PROBE_TTL_SECS: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BinStat {
+    path: String,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedStatus {
+    logged_in: bool,
+    auth_kind: String,
+    checked_at: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedModels {
+    models: Vec<Value>,
+    checked_at: u64,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ProbeCacheFile {
+    binary: Option<BinStat>,
+    version: Option<String>,
+    status: Option<CachedStatus>,
+    models_chat: Option<CachedModels>,
+}
+struct MemProbeEntry {
+    disk_stat: Option<(u64, i64, i64, u64)>,
+    data: ProbeCacheFile,
+}
+static PROBE_MEM_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), MemProbeEntry>>> = OnceLock::new();
+static PROBE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CHILD_REG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn probe_mem_cache() -> &'static Mutex<HashMap<(PathBuf, String), MemProbeEntry>> {
+    PROBE_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn probe_io_lock() -> &'static Mutex<()> {
+    PROBE_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+fn child_reg_lock() -> &'static Mutex<()> {
+    CHILD_REG_LOCK.get_or_init(|| Mutex::new(()))
+}
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+fn bin_stat(path: &Path) -> Option<BinStat> {
+    let meta = fs::metadata(path).ok()?;
+    Some(BinStat {
+        path: path.to_string_lossy().into_owned(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        size: meta.size(),
+    })
+}
+fn disk_stat(path: &Path) -> Option<(u64, i64, i64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size()))
+}
+fn probe_cache_path(root: &Path, p: &str) -> PathBuf {
+    root.join("cache").join(format!("provider-probe-{p}.json"))
+}
+fn load_probe_cache_locked(root: &Path, p: &str, current_bin: &BinStat) -> ProbeCacheFile {
+    let cache_path = probe_cache_path(root, p);
+    let dstat = disk_stat(&cache_path);
+    let key = (root.to_path_buf(), p.to_owned());
+    {
+        let mut mem = probe_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = mem.get(&key) {
+            if entry.disk_stat == dstat && entry.data.binary.as_ref() == Some(current_bin) {
+                return entry.data.clone();
+            }
+            if dstat.is_none() {
+                mem.remove(&key);
+                return ProbeCacheFile {
+                    binary: Some(current_bin.clone()),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+    let parsed = fs::read(&cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<ProbeCacheFile>(&b).ok())
+        .filter(|c| c.binary.as_ref() == Some(current_bin))
+        .unwrap_or_else(|| ProbeCacheFile {
+            binary: Some(current_bin.clone()),
+            ..Default::default()
+        });
+    let mut mem = probe_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    mem.insert(
+        key,
+        MemProbeEntry {
+            disk_stat: dstat,
+            data: parsed.clone(),
+        },
+    );
+    parsed
+}
+fn update_probe_cache(
+    root: &Path,
+    p: &str,
+    current_bin: &BinStat,
+    f: impl FnOnce(&mut ProbeCacheFile),
+) {
+    let _guard = probe_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = load_probe_cache_locked(root, p, current_bin);
+    data.binary = Some(current_bin.clone());
+    f(&mut data);
+    let cache_path = probe_cache_path(root, p);
+    if let Ok(v) = serde_json::to_value(&data) {
+        let _ = write_json(&cache_path, &v);
+    }
+    let dstat = disk_stat(&cache_path);
+    let mut mem = probe_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    mem.insert(
+        (root.to_path_buf(), p.to_owned()),
+        MemProbeEntry {
+            disk_stat: dstat,
+            data,
+        },
+    );
+}
+pub(crate) fn invalidate_probe_cache(root: &Path, p: &str) {
+    let _guard = probe_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_file(probe_cache_path(root, p));
+    let mut mem = probe_mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    mem.remove(&(root.to_path_buf(), p.to_owned()));
+}
+pub(crate) fn cached_models(root: &Path, p: &str) -> Option<Vec<Value>> {
+    let path = bin(root, p)?;
+    let stat = bin_stat(&path)?;
+    let _guard = probe_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let cache = load_probe_cache_locked(root, p, &stat);
+    let entry = cache.models_chat?;
+    if unix_now().saturating_sub(entry.checked_at) < PROBE_TTL_SECS {
+        Some(entry.models)
+    } else {
+        None
+    }
+}
+pub(crate) fn store_cached_models(root: &Path, p: &str, models: &[Value]) {
+    let Some(path) = bin(root, p) else { return };
+    let Some(stat) = bin_stat(&path) else { return };
+    update_probe_cache(root, p, &stat, |cache| {
+        cache.models_chat = Some(CachedModels {
+            models: models.to_vec(),
+            checked_at: unix_now(),
+        });
+    });
+}
+pub(crate) fn clear_cached_models(root: &Path, p: &str) {
+    let Some(path) = bin(root, p) else {
+        invalidate_probe_cache(root, p);
+        return;
+    };
+    let Some(stat) = bin_stat(&path) else {
+        invalidate_probe_cache(root, p);
+        return;
+    };
+    update_probe_cache(root, p, &stat, |cache| {
+        cache.models_chat = None;
+    });
+}
+fn version_for_bin(root: &Path, p: &str, path: &Path) -> Option<String> {
+    if let Some(stat) = bin_stat(path) {
+        let cached = {
+            let _guard = probe_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+            load_probe_cache_locked(root, p, &stat).version
+        };
+        if let Some(v) = cached.filter(|v| !v.is_empty()) {
+            return Some(v);
+        }
+    }
     let mut c = clean_command(path);
     c.arg("--version");
-    output_timeout(c, Duration::from_secs(5))
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    let out = output_timeout(c, Duration::from_secs(5)).ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && !text.is_empty() {
+        if let Some(stat) = bin_stat(path) {
+            update_probe_cache(root, p, &stat, |cache| {
+                cache.version = Some(text.clone());
+            });
+        }
+    }
+    Some(text)
 }
 /// The installed CLI's version number alone, for failure messages.
 pub(crate) fn version(root: &Path, p: &str) -> Option<String> {
-    let line = version_of(&bin(root, p)?)?;
+    let line = version_for_bin(root, p, &bin(root, p)?)?;
     line.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(str::to_owned)
 }
 pub(crate) fn status(root: &Path, p: &str) -> Value {
+    status_with_options(root, p, false)
+}
+pub(crate) fn status_with_options(root: &Path, p: &str, fresh: bool) -> Value {
     let Some(path) = bin(root, p) else {
+        invalidate_probe_cache(root, p);
         return json!({"provider":p,"installed":false,"logged_in":false,"analysis_succeeded":false});
     };
+    let verified = json_read(&root.join(format!("provider-{p}-success.json"))).ok();
+    let stat = bin_stat(&path);
+    if !fresh {
+        if let Some(stat) = &stat {
+            let cached = {
+                let _guard = probe_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+                load_probe_cache_locked(root, p, stat).status
+            };
+            if let Some(s) = cached.filter(|s| {
+                s.logged_in && unix_now().saturating_sub(s.checked_at) < PROBE_TTL_SECS
+            }) {
+                let version = version_for_bin(root, p, &path);
+                return json!({"provider":p,"installed":true,"path":path,"version":version,"logged_in":true,"auth_kind":s.auth_kind,"analysis_succeeded":verified.is_some(),"last_analysis":verified,"error":Value::Null});
+            }
+        }
+    }
     let mut c = clean_command(&path);
     if p == "codex" {
         c.args(["login", "status"]);
@@ -161,8 +369,23 @@ pub(crate) fn status(root: &Path, p: &str) -> Value {
         }
         Err(e) => (false, "unknown".into(), Some(e.to_string())),
     };
-    let version = version_of(&path);
-    let verified = json_read(&root.join(format!("provider-{p}-success.json"))).ok();
+    if let Some(stat) = &stat {
+        if logged && error.is_none() {
+            let kind_copy = kind.clone();
+            update_probe_cache(root, p, stat, |cache| {
+                cache.status = Some(CachedStatus {
+                    logged_in: true,
+                    auth_kind: kind_copy,
+                    checked_at: unix_now(),
+                });
+            });
+        } else {
+            update_probe_cache(root, p, stat, |cache| {
+                cache.status = None;
+            });
+        }
+    }
+    let version = version_for_bin(root, p, &path);
     json!({"provider":p,"installed":true,"path":path,"version":version,"logged_in":logged,"auth_kind":kind,"analysis_succeeded":verified.is_some(),"last_analysis":verified,"error":error})
 }
 fn job_dir(root: &Path, id: &str) -> Result<PathBuf> {
@@ -210,6 +433,35 @@ fn signal_identity(v: &Value, signal: i32) {
         }
     }
 }
+fn signal_job_children(d: &Path, signal: i32) {
+    if let Ok(identity) = json_read(&d.join("child.identity.json")) {
+        signal_identity(&identity, signal);
+    }
+    if let Ok(entries) = fs::read_dir(d.join("children")) {
+        for entry in entries.flatten() {
+            if let Ok(identity) = json_read(&entry.path()) {
+                signal_identity(&identity, signal);
+            }
+        }
+    }
+}
+fn any_job_child_alive(d: &Path) -> bool {
+    if let Ok(identity) = json_read(&d.join("child.identity.json")) {
+        if identity_matches(&identity) {
+            return true;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(d.join("children")) {
+        for entry in entries.flatten() {
+            if let Ok(identity) = json_read(&entry.path()) {
+                if identity_matches(&identity) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 fn job_state(root: &Path, id: &str) -> Result<Value> {
     let d = job_dir(root, id)?;
     let mut v = json_read(&d.join("state.json"))?;
@@ -218,9 +470,7 @@ fn job_state(root: &Path, id: &str) -> Result<Value> {
         Some("running" | "queued" | "waiting_login")
     ) {
         if v["pid"].is_number() && !identity_matches(&v["worker_identity"]) {
-            if let Ok(identity) = json_read(&d.join("child.identity.json")) {
-                signal_identity(&identity, libc::SIGKILL);
-            }
+            signal_job_children(&d, libc::SIGKILL);
             v["state"] = json!("failed");
             v["error"]=json!("작업 프로세스가 종료되었거나 실행 식별자가 바뀌었습니다. 원본과 기존 지도는 보존됩니다.");
             write_json(&d.join("state.json"), &v)?;
@@ -329,16 +579,13 @@ fn stop_job(root: &Path, id: &str, reason: StopReason) -> Result<Value> {
     if matches!(s["state"].as_str(), Some("running" | "queued" | "waiting_login")) {
         fs::write(d.join("cancelled"), b"cancelled")?;
         thread::sleep(Duration::from_millis(100));
-        if let Ok(identity) = json_read(&d.join("child.identity.json")) {
-            signal_identity(&identity, libc::SIGKILL);
-        }
+        signal_job_children(&d, libc::SIGKILL);
         signal_identity(&s["worker_identity"], libc::SIGTERM);
         thread::sleep(Duration::from_millis(150));
         signal_identity(&s["worker_identity"], libc::SIGKILL);
         // Do not purge source/output files while either process can recreate them.
-        let child = json_read(&d.join("child.identity.json")).unwrap_or(Value::Null);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while identity_matches(&s["worker_identity"]) || identity_matches(&child) {
+        while identity_matches(&s["worker_identity"]) || any_job_child_alive(&d) {
             anyhow::ensure!(Instant::now() < deadline, "취소한 작업 프로세스의 종료를 기다리는 중입니다. 다시 중지해 주세요.");
             thread::sleep(Duration::from_millis(10));
         }
@@ -359,12 +606,13 @@ fn stop_job(root: &Path, id: &str, reason: StopReason) -> Result<Value> {
 pub fn handle(root: &Path, req: &Value) -> Result<Value> {
     match string(req, "op")? {
         "provider.status" => {
+            let fresh = req["fresh"] == true || req["refresh"] == true;
             let selected = json_read(&root.join("provider.json"))
                 .ok()
                 .and_then(|v| v["provider"].as_str().map(str::to_owned))
                 .filter(|p| ["codex", "claude"].contains(&p.as_str()));
             Ok(
-                json!({"selected":selected,"providers":[status(root,"codex"),status(root,"claude")],"disclosure":"자료의 텍스트와 이미지가 선택한 구독 공급자에게 분석용으로 전송됩니다. API 과금으로 전환하지 않습니다."}),
+                json!({"selected":selected,"providers":[status_with_options(root,"codex",fresh),status_with_options(root,"claude",fresh)],"disclosure":"자료의 텍스트와 이미지가 선택한 구독 공급자에게 분석용으로 전송됩니다. API 과금으로 전환하지 않습니다."}),
             )
         }
         "provider.set" => {
@@ -373,11 +621,13 @@ pub fn handle(root: &Path, req: &Value) -> Result<Value> {
             Ok(json!({"provider":p}))
         }
         "provider.login" => {
-            provider(req)?;
+            let p = provider(req)?;
+            invalidate_probe_cache(root, p);
             start(root, req, "login")
         }
         "provider.install" => {
-            provider(req)?;
+            let p = provider(req)?;
+            invalidate_probe_cache(root, p);
             start(root, req, "install")
         }
         "analysis.active" | "analysis.cancel_active" => {
@@ -503,18 +753,29 @@ impl Drop for ChildGroup {
         let _ = self.0.wait();
     }
 }
-fn register_child(d: &Path, child: &std::process::Child) -> Result<()> {
-    fs::write(d.join("child.pid"), child.id().to_string())?;
+struct RemoveChildMarker(PathBuf);
+impl Drop for RemoveChildMarker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn register_child(d: &Path, child: &std::process::Child) -> Result<RemoveChildMarker> {
     let identity =
         process_identity(child.id() as i32).context("공식 도구 프로세스 식별 정보 없음")?;
-    write_json(&d.join("child.identity.json"), &identity)?;
-    let mut s = json_read(&d.join("state.json"))?;
-    s["child_pid"] = json!(child.id());
-    write_json(&d.join("state.json"), &s)?;
+    let marker = d.join("children").join(format!("{}.json", child.id()));
+    {
+        let _guard = child_reg_lock().lock().unwrap_or_else(|e| e.into_inner());
+        write_json(&marker, &identity)?;
+        fs::write(d.join("child.pid"), child.id().to_string())?;
+        write_json(&d.join("child.identity.json"), &identity)?;
+        let mut s = json_read(&d.join("state.json"))?;
+        s["child_pid"] = json!(child.id());
+        write_json(&d.join("state.json"), &s)?;
+    }
     if d.join("cancelled").exists() {
         bail!("작업이 취소되었습니다")
     };
-    Ok(())
+    Ok(RemoveChildMarker(marker))
 }
 /// `job` owns the cancel flag and child identity; `out` receives this call's output files.
 fn run_capture(
@@ -532,7 +793,7 @@ fn run_capture(
         .stderr(Stdio::from(stderr))
         .process_group(0);
     let mut child = ChildGroup(c.spawn()?);
-    register_child(job, &child)?;
+    let _marker = register_child(job, &child)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(input) {
@@ -667,7 +928,8 @@ fn login(root: &Path, d: &Path, p: &str) -> Result<Value> {
         c.args(["auth", "login", "--claudeai"])
             .current_dir(d.join("work"));
         run_capture(c, d, d, &[], Duration::from_secs(600))?;
-        return Ok(json!({"logged_in":status(root,p)["logged_in"]}));
+        invalidate_probe_cache(root, p);
+        return Ok(json!({"logged_in":status_with_options(root,p,true)["logged_in"]}));
     }
     let mut c = clean_command(&path);
     c.args(CODEX_APP_SERVER)
@@ -677,7 +939,7 @@ fn login(root: &Path, d: &Path, p: &str) -> Result<Value> {
     .stderr(Stdio::from(fs::File::create(d.join("stderr.txt"))?))
     .process_group(0);
     let mut child = ChildGroup(c.spawn()?);
-    register_child(d, &child)?;
+    let _marker = register_child(d, &child)?;
     let mut stdin = child.stdin.take().unwrap();
     let rx = stdout_lines(child.stdout.take().unwrap());
     writeln!(
@@ -717,6 +979,7 @@ fn login(root: &Path, d: &Path, p: &str) -> Result<Value> {
             }
             if v["method"] == "account/login/completed" {
                 if v["params"]["success"] == true {
+                    invalidate_probe_cache(root, p);
                     return Ok(json!({"logged_in":true}));
                 }
                 bail!("공식 계정 로그인 실패")
@@ -765,6 +1028,7 @@ fn install(root: &Path, d: &Path, p: &str) -> Result<Value> {
         c.arg(installer).arg("stable").current_dir(d.join("work"));
         run_capture(c, d, d, &[], Duration::from_secs(600))?;
     }
+    invalidate_probe_cache(root, p);
     Ok(json!({"installed":bin(root,p).is_some()}))
 }
 pub fn base64(bytes: &[u8]) -> String {
@@ -821,7 +1085,7 @@ fn codex_default_model(path: &Path, d: &Path) -> Result<String> {
     .stderr(Stdio::null())
     .process_group(0);
     let mut child = ChildGroup(c.spawn()?);
-    register_child(d, &child)?;
+    let _marker = register_child(d, &child)?;
     let mut input = child.stdin.take().unwrap();
     let rx = stdout_lines(child.stdout.take().unwrap());
     let result = (|| -> Result<String> {
@@ -997,7 +1261,13 @@ pub(crate) fn invoke(root: &Path, job: &Path, out: &Path, call: &Call) -> Result
             c.arg("--image").arg(im);
         }
         c.arg("-");
-        run_capture(c, job, out, prompt.as_bytes(), call.timeout)?;
+        if let Err(e) = run_capture(c, job, out, prompt.as_bytes(), call.timeout) {
+            let msg = format!("{e:#}");
+            if msg.contains("구독 인증") || msg.contains("지원하지 않습니다") {
+                invalidate_probe_cache(root, p);
+            }
+            return Err(e);
+        }
         parse_result(
             &fs::read_to_string(final_path).context("Codex 최종 응답 파일 없음")?,
             p,
@@ -1046,7 +1316,16 @@ pub(crate) fn invoke(root: &Path, job: &Path, out: &Path, call: &Call) -> Result
             "{}\n",
             json!({"type":"user","message":{"role":"user","content":content}})
         );
-        let (log, _) = run_capture(c, job, out, input.as_bytes(), call.timeout)?;
+        let (log, _) = match run_capture(c, job, out, input.as_bytes(), call.timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("구독 인증") || msg.contains("지원하지 않습니다") {
+                    invalidate_probe_cache(root, p);
+                }
+                return Err(e);
+            }
+        };
         parse_result(&log, p)?
     };
     let log = fs::read_to_string(out.join("stdout.jsonl")).unwrap_or_default();

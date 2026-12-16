@@ -84,7 +84,7 @@ fn material_text(root: &Path, c: &Connection, d: &storage::Doc) -> Result<String
         let bytes = storage::read_bytes(&path)?;
         return Ok(String::from_utf8(bytes).context("Markdown이 UTF-8이 아닙니다")?);
     }
-    let extraction = knowledge::extract(root, &path)?;
+    let extraction = knowledge::extract_text_only(root, &path)?;
     Ok(extraction
         .units
         .iter()
@@ -238,10 +238,10 @@ fn call(root: &Path, s: &Session, which: &str, request: Value, input: Value) -> 
     let model = text(plan, "model")?;
     let skill = &plan[which];
     let prompt = format!(
-        "{}\n\n## REQUEST\n\n{}\n\n## INPUT\n\n```json\n{}\n```\n",
+        "{}\n\n## INPUT\n\n```json\n{}\n```\n\n## REQUEST\n\n{}\n",
         text(skill, "text")?,
-        request,
-        input
+        input,
+        request
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     let lock = loop {

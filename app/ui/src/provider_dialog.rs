@@ -8,6 +8,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
 
 const IDS: [&str; 2] = ["codex", "claude"];
 const NAMES: [&str; 2] = ["Codex", "Claude"];
@@ -129,6 +130,8 @@ struct Data {
     result: Cell<Option<(usize, Action)>>,
     group: Retained<NSView>,
     installing: RefCell<Option<(usize, String)>>,
+    recheck_rx: RefCell<Option<mpsc::Receiver<Result<Value, String>>>>,
+    install_poll_rx: RefCell<Option<mpsc::Receiver<(String, Result<Value, String>, Option<Value>)>>>,
     rows: Vec<Row>,
 }
 define_class!(
@@ -169,35 +172,98 @@ define_class!(
         #[unsafe(method(pollInstall:))]
         unsafe fn poll_install(&self, _sender: Option<&AnyObject>) {
             let job = self.ivars().installing.borrow().clone();
-            let Some((_, id)) = job else { return };
-            if let Ok(j) = crate::rpc(json!({"op":"provider.job.status", "id":id})) {
-                let state = j["state"].as_str().unwrap_or("");
-                if ["succeeded", "failed", "cancelled"].contains(&state) {
-                    *self.ivars().installing.borrow_mut() = None;
-                    if let Ok(v) = crate::rpc(json!({"op":"provider.status"})) { *self.ivars().state.borrow_mut() = v; }
-                    self.layout(false);
-                    if state == "failed" {
-                        let alert = NSAlert::new(mtm());
-                        alert.setMessageText(&NSString::from_str(j["error"].as_str().unwrap_or("CLI 설치에 실패했습니다.")));
-                        alert.runModal();
-                    }
+            let Some((_, id)) = job else {
+                *self.ivars().install_poll_rx.borrow_mut() = None;
+                return;
+            };
+            let existing = {
+                let guard = self.ivars().install_poll_rx.borrow();
+                guard.as_ref().map(|rx| rx.try_recv())
+            };
+            match existing {
+                Some(Err(mpsc::TryRecvError::Empty)) => {
+                    schedule(self, sel!(pollInstall:), 0.05);
                     return;
                 }
-                self.refresh();
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    *self.ivars().install_poll_rx.borrow_mut() = None;
+                    schedule(self, sel!(pollInstall:), 1.0);
+                    return;
+                }
+                Some(Ok((polled_id, job_res, status_opt))) => {
+                    *self.ivars().install_poll_rx.borrow_mut() = None;
+                    if polled_id != id {
+                        schedule(self, sel!(pollInstall:), 0.05);
+                        return;
+                    }
+                    if let Ok(j) = job_res {
+                        let state = j["state"].as_str().unwrap_or("");
+                        if ["succeeded", "failed", "cancelled"].contains(&state) {
+                            *self.ivars().installing.borrow_mut() = None;
+                            if let Some(v) = status_opt.filter(|v| v["providers"].is_array()) {
+                                *self.ivars().state.borrow_mut() = v;
+                            }
+                            self.layout(false);
+                            if state == "failed" {
+                                let alert = NSAlert::new(mtm());
+                                alert.setMessageText(&NSString::from_str(j["error"].as_str().unwrap_or("CLI 설치에 실패했습니다.")));
+                                alert.runModal();
+                            }
+                            return;
+                        }
+                        self.refresh();
+                    }
+                    schedule(self, sel!(pollInstall:), 1.0);
+                    return;
+                }
+                None => {}
             }
-            schedule(self, sel!(pollInstall:), 1.0);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let job_res = crate::rpc(json!({"op":"provider.job.status", "id":id}));
+                let terminal = job_res.as_ref().ok().is_some_and(|j| {
+                    ["succeeded", "failed", "cancelled"].contains(&j["state"].as_str().unwrap_or(""))
+                });
+                let status_opt = if terminal {
+                    crate::rpc(json!({"op":"provider.status","fresh":true})).ok()
+                } else {
+                    None
+                };
+                let _ = tx.send((id, job_res, status_opt));
+            });
+            *self.ivars().install_poll_rx.borrow_mut() = Some(rx);
+            schedule(self, sel!(pollInstall:), 0.05);
         }
         #[unsafe(method(recheck:))]
-        unsafe fn recheck(&self, sender: &NSButton) {
-            sender.setEnabled(false);
-            text_button_title(sender, "확인 중…");
-            if let Some(w) = sender.window() { w.displayIfNeeded(); }
-            // provider.status는 각 CLI를 실행하므로 잠시 걸릴 수 있다. 실패하면 기존 상태를 유지한다.
-            if let Ok(v) = crate::rpc(json!({"op":"provider.status"})) {
-                if v["providers"].is_array() { *self.ivars().state.borrow_mut() = v; }
+        unsafe fn recheck(&self, _sender: &NSButton) {
+            self.start_recheck(true);
+        }
+        #[unsafe(method(pollRecheck:))]
+        unsafe fn poll_recheck(&self, _sender: Option<&AnyObject>) {
+            let received = {
+                let guard = self.ivars().recheck_rx.borrow();
+                guard.as_ref().map(|rx| rx.try_recv())
+            };
+            match received {
+                None => return,
+                Some(Err(mpsc::TryRecvError::Empty)) => {
+                    schedule(self, sel!(pollRecheck:), 0.05);
+                    return;
+                }
+                Some(Ok(Ok(v))) => {
+                    *self.ivars().recheck_rx.borrow_mut() = None;
+                    if v["providers"].is_array() {
+                        *self.ivars().state.borrow_mut() = v;
+                    }
+                }
+                Some(Ok(Err(_))) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    *self.ivars().recheck_rx.borrow_mut() = None;
+                }
             }
-            sender.setEnabled(true);
-            text_button_title(sender, "새로고침");
+            for r in &self.ivars().rows {
+                r.recheck.setEnabled(true);
+                text_button_title(&r.recheck, "새로고침");
+            }
             self.layout(false);
         }
         #[unsafe(method(hideClosed:))]
@@ -213,6 +279,21 @@ define_class!(
 );
 
 impl Controller {
+    unsafe fn start_recheck(&self, fresh: bool) {
+        if self.ivars().recheck_rx.borrow().is_some() {
+            return;
+        }
+        for r in &self.ivars().rows {
+            r.recheck.setEnabled(false);
+            text_button_title(&r.recheck, "확인 중…");
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::rpc(json!({"op":"provider.status","fresh":fresh})));
+        });
+        *self.ivars().recheck_rx.borrow_mut() = Some(rx);
+        schedule(self, sel!(pollRecheck:), 0.05);
+    }
     unsafe fn refresh(&self) {
         let d = self.ivars(); let state = d.state.borrow();
         for (i, r) in d.rows.iter().enumerate() {
@@ -460,7 +541,7 @@ pub unsafe fn show(state: &Value) -> (Option<(String, Action)>, Value) {
     root.addSubview(&close);
 
     let target: Retained<Controller> = msg_send![super(Controller::alloc(mtm()).set_ivars(Data {
-        state: RefCell::new(state.clone()), open: Cell::new(None), result: Cell::new(None), group, rows, installing: RefCell::new(None),
+        state: RefCell::new(state.clone()), open: Cell::new(None), result: Cell::new(None), group, rows, installing: RefCell::new(None), recheck_rx: RefCell::new(None), install_poll_rx: RefCell::new(None),
     })), init];
     for r in &target.ivars().rows {
         r.header.setTarget(Some(&target)); r.header.setAction(Some(sel!(toggle:)));
@@ -469,6 +550,7 @@ pub unsafe fn show(state: &Value) -> (Option<(String, Action)>, Value) {
     }
     close.setTarget(Some(&target)); close.setAction(Some(sel!(close:)));
     target.layout(false);
+    target.start_recheck(false);
     window.center(); window.makeKeyAndOrderFront(None);
     app.runModalForWindow(&window);
     window.orderOut(None);

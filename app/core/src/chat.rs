@@ -167,7 +167,13 @@ fn recover(c: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn handle(root: &Path, r: &Value) -> Result<Value> {
-    if r["op"] == "chat.models" { return models(root, r["provider"].as_str().unwrap_or("codex")); }
+    if r["op"] == "chat.models" {
+        return models(
+            root,
+            r["provider"].as_str().unwrap_or("codex"),
+            r["fresh"] == true || r["refresh"] == true,
+        );
+    }
     let c = db(root)?;
     let op = r["op"].as_str().unwrap_or("");
     if op == "chat.source_preferences" {
@@ -453,22 +459,41 @@ fn selected_model(c: &Connection, provider: &str) -> Result<String> {
 /// Query metadata only; no thread or inference is created. The caller runs off the UI thread.
 /// The chat options are tried first so the reply also says whether a turn can start. An older
 /// CLI that refuses them may still list its models; chat then stays blocked with the reason.
-fn models(root: &Path, provider: &str) -> Result<Value> {
+fn models(root: &Path, provider: &str, fresh: bool) -> Result<Value> {
     anyhow::ensure!(["codex", "claude"].contains(&provider), "지원하지 않는 공급자");
+    if !fresh {
+        if let Some(list) = super::providers::cached_models(root, provider) {
+            return Ok(json!({"models":list}));
+        }
+    }
     match query(root, provider, Probe::Chat) {
-        Ok(list) => Ok(json!({"models":list})),
-        Err(chat) if chat.unsupported => match query(root, provider, Probe::List) {
-            Ok(list) => Ok(json!({"models":list,"blocked":chat.message})),
-            Err(_) => bail!("{}", chat.message),
-        },
-        Err(e) => bail!("{}", e.message),
+        Ok(list) => {
+            super::providers::store_cached_models(root, provider, &list);
+            Ok(json!({"models":list}))
+        }
+        Err(chat) if chat.unsupported => {
+            super::providers::clear_cached_models(root, provider);
+            match query(root, provider, Probe::List) {
+                Ok(list) => Ok(json!({"models":list,"blocked":chat.message})),
+                Err(_) => bail!("{}", chat.message),
+            }
+        }
+        Err(e) => {
+            super::providers::clear_cached_models(root, provider);
+            bail!("{}", e.message)
+        }
     }
 }
 /// Models for work that runs with the chat restrictions. A CLI that cannot apply
 /// them is refused here, before any user input reaches it.
 pub(crate) fn usable_models(root: &Path, provider: &str) -> Result<Vec<Value>> {
     anyhow::ensure!(["codex", "claude"].contains(&provider), "지원하지 않는 공급자");
-    query(root, provider, Probe::Chat).map_err(|e| anyhow::anyhow!(e.message))
+    if let Some(list) = super::providers::cached_models(root, provider) {
+        return Ok(list);
+    }
+    let list = query(root, provider, Probe::Chat).map_err(|e| anyhow::anyhow!(e.message))?;
+    super::providers::store_cached_models(root, provider, &list);
+    Ok(list)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -850,8 +875,45 @@ fn friendly_error(message: &str, diagnostic: &str) -> String {
     message.into()
 }
 
+const WARM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+struct WarmCli {
+    workspace: String,
+    provider: String,
+    conversation_id: String,
+    model: String,
+    effort: String,
+    session_id: String,
+    child: Process,
+    input: std::process::ChildStdin,
+    rx: mpsc::Receiver<String>,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
+    next_rpc_id: i64,
+    last_used: Instant,
+}
+impl WarmCli {
+    fn matches(
+        &mut self,
+        workspace: &str,
+        provider: &str,
+        conversation_id: &str,
+        model: &str,
+        effort: &str,
+        session_id: &str,
+    ) -> bool {
+        self.last_used.elapsed() < WARM_IDLE_TIMEOUT
+            && self.workspace == workspace
+            && self.provider == provider
+            && self.conversation_id == conversation_id
+            && self.model == model
+            && self.effort == effort
+            && self.session_id == session_id
+            && self.child.0.try_wait().ok().flatten().is_none()
+    }
+}
+
 pub fn stream(root: &Path) -> Result<()> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
@@ -861,27 +923,96 @@ pub fn stream(root: &Path) -> Result<()> {
         }
     });
     let first = rx.recv().context("대화 시작 요청 없음")?;
-    let request: Value = serde_json::from_str(&first)?;
     let mut out = std::io::stdout();
-    if let Err(e) = run(root, &request, &rx, &mut out) {
-        writeln!(
-            out,
-            "{}",
-            json!({"event":"failed","error":format!("{e:#}"),"accepted":false})
-        )?;
-        out.flush()?;
+    let mut warm: Option<WarmCli> = None;
+    let mut next_line = Some(first);
+    loop {
+        let line = match next_line.take() {
+            Some(l) => l,
+            None => {
+                let timeout = match &warm {
+                    Some(w) => WARM_IDLE_TIMEOUT.saturating_sub(w.last_used.elapsed()),
+                    None => break,
+                };
+                if timeout.is_zero() {
+                    warm = None;
+                    break;
+                }
+                match rx.recv_timeout(timeout) {
+                    Ok(l) => l,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        warm = None;
+                        break;
+                    }
+                }
+            }
+        };
+        let request: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                warm = None;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"event":"failed","error":format!("{e:#}"),"accepted":false})
+                )?;
+                out.flush()?;
+                break;
+            }
+        };
+        match request["op"].as_str() {
+            Some("close") => {
+                warm = None;
+                break;
+            }
+            Some("stop") => {
+                warm = None;
+                continue;
+            }
+            _ => {}
+        }
+        let mut close_after = false;
+        if let Err(e) = run_turn(root, &request, &rx, &mut out, &mut warm, &mut close_after) {
+            warm = None;
+            writeln!(
+                out,
+                "{}",
+                json!({"event":"failed","error":format!("{e:#}"),"accepted":false})
+            )?;
+            out.flush()?;
+            break;
+        }
+        if close_after || warm.is_none() {
+            warm = None;
+            break;
+        }
     }
+    drop(warm);
     Ok(())
 }
+#[allow(dead_code)]
 fn run(
     root: &Path,
     r: &Value,
     control: &mpsc::Receiver<String>,
     out: &mut impl Write,
 ) -> Result<()> {
-    let _turn = ExecutionLock::chat_turn(root)?;
-    let _lock = take_turn(root, control, out)?;
-    let (_, p) = key(r)?;
+    let mut warm = None;
+    let mut close_after = false;
+    run_turn(root, r, control, out, &mut warm, &mut close_after)
+}
+fn run_turn(
+    root: &Path,
+    r: &Value,
+    control: &mpsc::Receiver<String>,
+    out: &mut impl Write,
+    warm: &mut Option<WarmCli>,
+    close_after: &mut bool,
+) -> Result<()> {
+    let mut turn_lock = Some(ExecutionLock::chat_turn(root)?);
+    let mut exec_lock = Some(take_turn(root, control, out)?);
+    let (ws, p) = key(r)?;
     let images = attached_images(r)?;
     let prompt = r["text"]
         .as_str()
@@ -910,10 +1041,10 @@ fn run(
         [&id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    anyhow::ensure!(
-        !needs_new,
-        "이전 CLI 세션을 이어갈 수 없습니다. 새 대화를 시작하세요."
-    );
+    if needs_new {
+        *warm = None;
+        bail!("이전 CLI 세션을 이어갈 수 없습니다. 새 대화를 시작하세요.");
+    }
     let status = super::providers::status(root, p);
     anyhow::ensure!(
         status["installed"] == true,
@@ -923,7 +1054,19 @@ fn run(
         status["logged_in"] == true,
         "공식 CLI에 구독 계정으로 로그인하세요. 연결에서 상태를 확인할 수 있어요."
     );
+    let session_str = session.as_deref().unwrap_or("");
+    let reused = match warm.take() {
+        Some(mut w) => {
+            if w.matches(ws, p, &id, &model, &effort, session_str) {
+                Some(w)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     if images.is_empty() && context.is_none() && sources::lookup_only(prompt) {
+        *warm = reused;
         let turn=uuid::Uuid::new_v4().to_string();
         let run=uuid::Uuid::new_v4().to_string();
         let answer="현재 과목 자료에서 찾아볼게요.";
@@ -931,6 +1074,8 @@ fn run(
         tx.execute("INSERT INTO turns(id,conversation,run,user,answer,state,created,model,effort) VALUES(?1,?2,?3,?4,?5,'completed',?6,?7,?8)",params![turn,id,run,prompt,answer,chrono::Utc::now().to_rfc3339(),model,effort])?;
         tx.execute("UPDATE conversations SET draft='',updated=?1 WHERE id=?2",params![chrono::Utc::now().to_rfc3339(),id])?;
         tx.commit()?;
+        drop(exec_lock.take());
+        drop(turn_lock.take());
         for (seq,event) in [(1,"accepted"),(2,"completed")]{
             writeln!(out,"{}",json!({"event":event,"workspace_id":r["workspace_id"],"provider":p,"conversation_id":id,"turn_id":turn,"run_id":run,"sequence":seq,"answer":answer,"session_id":session,"model":model,"effort":effort}))?;
         }
@@ -939,35 +1084,68 @@ fn run(
     }
     let work = root.join("chat-work").join(&id);
     fs::create_dir_all(&work)?;
-    let mut child = Process(
-        command(root, p, &work, session.as_deref(), &model, &effort, Purpose::Turn)?
-            .spawn()
-            .context("CLI 실행 실패")?,
-    );
-    let mut input = child.0.stdin.take().unwrap();
-    let output = child.0.stdout.take().unwrap();
-    let err = child.0.stderr.take().unwrap();
-    let stderr = thread::spawn(move || {
-        use std::io::Read;
-        let mut s = String::new();
-        let _ = err.take(64 * 1024).read_to_string(&mut s);
-        s
-    });
-    let (tx, rx) = mpsc::sync_channel(256);
-    thread::spawn(move || {
-        let mut reader = BufReader::new(output);
-        loop {
-            let mut line = String::new();
-            use std::io::Read;
-            let n = reader.by_ref().take(1024 * 1024).read_line(&mut line);
-            if !matches!(n,Ok(n) if n>0) {
-                break;
-            }
-            if tx.send(line).is_err() {
-                break;
+    let is_fresh_spawn = reused.is_none();
+    let mut cli = match reused {
+        Some(w) => w,
+        None => {
+            let mut child = Process(
+                command(root, p, &work, session.as_deref(), &model, &effort, Purpose::Turn)?
+                    .spawn()
+                    .context("CLI 실행 실패")?,
+            );
+            let input = child.0.stdin.take().unwrap();
+            let output = child.0.stdout.take().unwrap();
+            let err = child.0.stderr.take().unwrap();
+            let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let stderr_dst = std::sync::Arc::clone(&stderr_buf);
+            thread::spawn(move || {
+                use std::io::Read;
+                let mut reader = BufReader::new(err);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let s = String::from_utf8_lossy(&chunk[..n]);
+                            let mut buf = stderr_dst.lock().unwrap_or_else(|e| e.into_inner());
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&s);
+                            }
+                        }
+                    }
+                }
+            });
+            let (tx, rx) = mpsc::sync_channel(256);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(output);
+                loop {
+                    let mut line = String::new();
+                    use std::io::Read;
+                    let n = reader.by_ref().take(1024 * 1024).read_line(&mut line);
+                    if !matches!(n, Ok(n) if n > 0) {
+                        break;
+                    }
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            WarmCli {
+                workspace: ws.to_owned(),
+                provider: p.to_owned(),
+                conversation_id: id.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                session_id: session.clone().unwrap_or_default(),
+                child,
+                input,
+                rx,
+                stderr_buf,
+                next_rpc_id: 10,
+                last_used: Instant::now(),
             }
         }
-    });
+    };
     let turn = uuid::Uuid::new_v4().to_string();
     let run = uuid::Uuid::new_v4().to_string();
     let tx = c.unchecked_transaction()?;
@@ -986,48 +1164,96 @@ fn run(
         Ok(())
     };
     let mut answer = String::new();
-    let mut thread_id = session.unwrap_or_default();
+    let mut thread_id = if !cli.session_id.is_empty() {
+        cli.session_id.clone()
+    } else {
+        session.unwrap_or_default()
+    };
     let mut provider_turn = String::new();
     let mut cancelled = None;
     let mut last_save = Instant::now();
     let mut session_missing = false;
+    let turn_rpc_id = if is_fresh_spawn {
+        3
+    } else {
+        let id = cli.next_rpc_id;
+        cli.next_rpc_id += 1;
+        id
+    };
+    let interrupt_rpc_id = if is_fresh_spawn {
+        9
+    } else {
+        let id = cli.next_rpc_id;
+        cli.next_rpc_id += 1;
+        id
+    };
     let result = (|| -> Result<&str> {
         emit("accepted", json!({"text":prompt,"images":images.len(),"context":context}))?;
         if p == "codex" {
-            write_request(
-                &mut input,
-                1,
-                "initialize",
-                json!({"clientInfo":{"name":"stology_local_chat","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
-            )?;
+            if is_fresh_spawn {
+                write_request(
+                    &mut cli.input,
+                    1,
+                    "initialize",
+                    json!({"clientInfo":{"name":"stology_local_chat","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
+                )?;
+            } else {
+                write_request(
+                    &mut cli.input,
+                    turn_rpc_id,
+                    "turn/start",
+                    json!({"effort":if effort.is_empty() {item["default_effort"].clone()}else{json!(effort)},"model":model,"threadId":thread_id,"input":codex_input(&sent, &images),"environments":[]}),
+                )?;
+            }
         } else {
             writeln!(
-                input,
+                cli.input,
                 "{}",
                 json!({"type":"user","message":{"role":"user","content":claude_content(&sent, &images)}})
             )?;
-            input.flush()?;
+            cli.input.flush()?;
         }
         let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             if cancelled.is_none() {
                 match control.try_recv() {
-                    Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(msg) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                            if v["op"] == "close" {
+                                *close_after = true;
+                            }
+                        }
                         cancelled = Some(Instant::now());
                         if p == "codex" && !provider_turn.is_empty() {
                             write_request(
-                                &mut input,
-                                9,
+                                &mut cli.input,
+                                interrupt_rpc_id,
                                 "turn/interrupt",
                                 json!({"threadId":thread_id,"turnId":provider_turn}),
                             )?;
                         } else {
                             unsafe {
-                                libc::kill(-(child.0.id() as i32), libc::SIGINT);
+                                libc::kill(-(cli.child.0.id() as i32), libc::SIGINT);
                             }
                         }
                     }
-                    _ => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *close_after = true;
+                        cancelled = Some(Instant::now());
+                        if p == "codex" && !provider_turn.is_empty() {
+                            write_request(
+                                &mut cli.input,
+                                interrupt_rpc_id,
+                                "turn/interrupt",
+                                json!({"threadId":thread_id,"turnId":provider_turn}),
+                            )?;
+                        } else {
+                            unsafe {
+                                libc::kill(-(cli.child.0.id() as i32), libc::SIGINT);
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
             if cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -1043,7 +1269,7 @@ fn run(
                 )?;
                 last_save = Instant::now();
             }
-            let line = match rx.recv_timeout(Duration::from_millis(50)) {
+            let line = match cli.rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(v) => v,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => {
@@ -1058,7 +1284,7 @@ fn run(
             if p == "codex" {
                 if !v["error"].is_null() {
                     let message = v["error"].to_string().to_lowercase();
-                    session_missing = v["id"] == 2
+                    session_missing = (v["id"] == 2 || v["id"] == turn_rpc_id)
                         && !thread_id.is_empty()
                         && [
                             "not found",
@@ -1070,10 +1296,10 @@ fn run(
                         .any(|s| message.contains(s));
                     bail!("CLI 요청 실패: {}", v["error"])
                 }
-                if v["id"] == 1 {
-                    write_request(&mut input, 4, "config/read", json!({"includeLayers":false}))?;
+                if is_fresh_spawn && v["id"] == 1 {
+                    write_request(&mut cli.input, 4, "config/read", json!({"includeLayers":false}))?;
                 }
-                if v["id"] == 4 {
+                if is_fresh_spawn && v["id"] == 4 {
                     codex_restrictions(&v["result"]["config"]).map_err(|what| anyhow::anyhow!(
                         "Codex CLI 업데이트 필요 · 채팅 제한({what})이 적용되지 않아 질문을 보내지 않았어요."))?;
                     if let Some(mode) = v["result"]["config"]["web_search"].as_str() {
@@ -1103,9 +1329,9 @@ fn run(
                         params["threadId"] = json!(thread_id);
                         "thread/resume"
                     };
-                    write_request(&mut input, 2, method, params)?;
+                    write_request(&mut cli.input, 2, method, params)?;
                 }
-                if v["id"] == 2 {
+                if is_fresh_spawn && v["id"] == 2 {
                     thread_id = v["result"]["thread"]["id"]
                         .as_str()
                         .context("CLI 세션 ID 없음")?
@@ -1118,13 +1344,13 @@ fn run(
                         return Ok("interrupted");
                     }
                     write_request(
-                        &mut input,
-                        3,
+                        &mut cli.input,
+                        turn_rpc_id,
                         "turn/start",
                         json!({"effort":if effort.is_empty() {item["default_effort"].clone()}else{json!(effort)},"model":model,"threadId":thread_id,"input":codex_input(&sent, &images),"environments":[]}),
                     )?;
                 }
-                if v["id"] == 3 {
+                if v["id"] == turn_rpc_id {
                     provider_turn = v["result"]["turn"]["id"].as_str().unwrap_or("").into();
                 }
                 if v["method"] == "turn/started" {
@@ -1150,11 +1376,11 @@ fn run(
                 // Never approve server-initiated tools, permissions, or user prompts.
                 if v["method"].is_string() && !v["id"].is_null() {
                     writeln!(
-                        input,
+                        cli.input,
                         "{}",
                         json!({"id":v["id"],"error":{"code":-32601,"message":"Tools disabled in Stology chat"}})
                     )?;
-                    input.flush()?;
+                    cli.input.flush()?;
                 }
             } else {
                 if v["type"] == "system" && v["subtype"] == "init" {
@@ -1197,16 +1423,40 @@ fn run(
             );
         }
     })();
-    drop(child);
-    let diagnostic = stderr.join().unwrap_or_default();
+    let keep_warm = matches!(result, Ok("completed"))
+        && cancelled.is_none()
+        && !*close_after
+        && !session_missing
+        && !thread_id.is_empty()
+        && !needs_new
+        && cli.child.0.try_wait().ok().flatten().is_none();
+    let diagnostic = if keep_warm {
+        cli.session_id = thread_id.clone();
+        cli.last_used = Instant::now();
+        *warm = Some(cli);
+        String::new()
+    } else {
+        let stderr_buf = std::sync::Arc::clone(&cli.stderr_buf);
+        drop(cli);
+        thread::sleep(Duration::from_millis(10));
+        let text = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        text
+    };
     let (state, error) = match result {
         Ok(s) => (s, String::new()),
         Err(e) => {
+            let raw_err = format!("{e:#}");
             let message = if cancelled.is_some() {
                 String::new()
             } else {
-                friendly_error(&format!("{e:#}"), &diagnostic)
+                friendly_error(&raw_err, &diagnostic)
             };
+            if message.contains("인증이 만료")
+                || message.contains("CLI 버전이 채팅 옵션을 지원하지")
+                || message.contains("업데이트 필요")
+            {
+                super::providers::invalidate_probe_cache(root, p);
+            }
             (
                 if cancelled.is_some() {
                     "interrupted"
@@ -1224,6 +1474,8 @@ fn run(
         "UPDATE turns SET answer=?1,state=?2,error=?3 WHERE id=?4",
         params![answer, state, error, turn],
     ) {
+        drop(exec_lock.take());
+        drop(turn_lock.take());
         emit(
             "failed",
             json!({"error":format!("저장 실패 · 복사 후 다시 저장하세요: {e}"),"answer":answer,"save_failed":true,"state":state}),
@@ -1234,9 +1486,11 @@ fn run(
         "UPDATE conversations SET updated=?1 WHERE id=?2",
         params![chrono::Utc::now().to_rfc3339(), id],
     )?;
+    drop(exec_lock.take());
+    drop(turn_lock.take());
     emit(
         state,
-        json!({"error":error,"answer":answer,"session_id":thread_id}),
+        json!({"error":error,"answer":answer,"session_id":thread_id,"needs_new":session_missing}),
     )?;
     Ok(())
 }

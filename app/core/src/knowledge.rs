@@ -112,7 +112,7 @@ fn cache_path(root: &Path, hash: &str) -> Result<PathBuf> {
 }
 // PDF rendering/text extraction now includes annotations. Keep earlier image
 // paths intact: existing graph evidence may still refer to the legacy cache.
-const PDF_EXTRACTION_VERSION: &str = "pdf-annotations-v2";
+const PDF_EXTRACTION_VERSION: &str = "pdf-annotations-v3";
 pub(crate) fn extraction_cache_path(root: &Path, hash: &str, kind: &str) -> Result<PathBuf> {
     let base = cache_path(root, hash)?;
     Ok(if kind == "pdf" { base.join(PDF_EXTRACTION_VERSION) } else { base })
@@ -241,9 +241,16 @@ fn dir_size(path: &Path) -> Result<u64> {
     Ok(n)
 }
 pub fn extract(root: &Path, path: &Path) -> Result<Extraction> {
-    extract_with_helper(root, path, None)
+    extract_with_helper_mode(root, path, None, false)
 }
+pub(crate) fn extract_text_only(root: &Path, path: &Path) -> Result<Extraction> {
+    extract_with_helper_mode(root, path, None, true)
+}
+#[allow(dead_code)]
 fn extract_with_helper(root: &Path, path: &Path, native_helper: Option<&Path>) -> Result<Extraction> {
+    extract_with_helper_mode(root, path, native_helper, false)
+}
+fn extract_with_helper_mode(root: &Path, path: &Path, native_helper: Option<&Path>, text_only: bool) -> Result<Extraction> {
     let meta = fs::metadata(path)
         .with_context(|| format!("원본을 읽을 수 없습니다: {}", path.display()))?;
     if !meta.is_file() || meta.len() == 0 {
@@ -277,18 +284,36 @@ fn extract_with_helper(root: &Path, path: &Path, native_helper: Option<&Path>) -
     } else if digest(&fs::read(&snapshot)?) != hash {
         bail!("고정된 추출 원본이 손상되었습니다. 분석을 중단했습니다.");
     }
-    let cached = cache.join("extraction.json");
-    if cached.exists() {
-        let e: Extraction = serde_json::from_slice(&fs::read(&cached)?)?;
+    let full_cached = cache.join("extraction.json");
+    if full_cached.exists() {
+        let mut e: Extraction = serde_json::from_slice(&fs::read(&full_cached)?)?;
         if e.input_hash == hash && e.kind == kind && e.units
             .iter()
             .flat_map(|u| &u.images)
             .all(|i| Path::new(&i.path).exists())
         {
+            if text_only {
+                for unit in &mut e.units {
+                    unit.images.clear();
+                }
+            }
             enforce_cache_limit(root, &cache_root)?;
             return Ok(e);
         }
     }
+    let cached = if text_only {
+        let text_cached = cache.join("extraction-text-only.json");
+        if text_cached.exists() {
+            let e: Extraction = serde_json::from_slice(&fs::read(&text_cached)?)?;
+            if e.input_hash == hash && e.kind == kind {
+                enforce_cache_limit(root, &cache_root)?;
+                return Ok(e);
+            }
+        }
+        text_cached
+    } else {
+        full_cached
+    };
     let mut result = match kind {
         "md" => {
             let text = String::from_utf8(bytes).context("Markdown은 UTF-8 형식이어야 합니다.")?;
@@ -313,13 +338,25 @@ fn extract_with_helper(root: &Path, path: &Path, native_helper: Option<&Path>) -
                 warnings: vec![],
             }
         }
-        "pptx" => extract_pptx(&snapshot, &cache, &hash)?,
+        "pptx" => {
+            let mut e = extract_pptx(&snapshot, &cache, &hash)?;
+            if text_only {
+                for unit in &mut e.units {
+                    unit.images.clear();
+                }
+            }
+            e
+        }
         _ => {
             let helper = match native_helper {
                 Some(path) => path.to_owned(),
                 None => helper_path()?,
             };
-            let output = Command::new(helper)
+            let mut cmd = Command::new(helper);
+            if text_only {
+                cmd.arg("--text-only");
+            }
+            let output = cmd
                 .arg(&snapshot)
                 .arg(&cache)
                 .output()
@@ -343,7 +380,11 @@ fn extract_with_helper(root: &Path, path: &Path, native_helper: Option<&Path>) -
         bail!("자료 단위가 1,000개를 초과했습니다. 자료를 나누어 주세요.");
     }
     result.input_hash = hash;
-    let tmp = cache.join("extraction.json.tmp");
+    let tmp = cache.join(if text_only {
+        "extraction-text-only.json.tmp"
+    } else {
+        "extraction.json.tmp"
+    });
     fs::write(&tmp, serde_json::to_vec(&result)?)?;
     fs::rename(tmp, cached)?;
     enforce_cache_limit(root, &cache_root)?;

@@ -7,14 +7,12 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 const MAX_TITLE_BYTES: usize = 256;
 const MAX_URL_BYTES: usize = 512;
-const LOCK_WAIT_SECS: u64 = 15;
 
 const ABBREVIATIONS: [&str; 37] = [
     "e.g", "i.e", "eg", "ie", "al", "etc", "vs", "cf", "fig", "figs", "eq", "eqs",
@@ -283,19 +281,9 @@ fn translate_text(root: &Path, req: &Value) -> Result<Value> {
     });
     let prompt = format!("{}\n\n## INPUT\n\n```json\n{}\n```\n", skill.text, input);
 
-    let deadline = Instant::now() + Duration::from_secs(LOCK_WAIT_SECS);
-    let lock = loop {
-        if job.join("cancelled").exists() {
-            bail!("번역이 취소되었습니다");
-        }
-        match chat::ExecutionLock::acquire(root) {
-            Ok(lock) => break lock,
-            Err(_) if Instant::now() >= deadline => {
-                bail!("다른 AI 작업이 진행 중이에요. 잠시 후 다시 시도해 주세요.");
-            }
-            Err(_) => thread::sleep(Duration::from_millis(150)),
-        }
-    };
+    if job.join("cancelled").exists() {
+        bail!("번역이 취소되었습니다");
+    }
 
     skills::log_usage(root, "manual", "browser-translate", &provider, &model, &job_id)?;
     skills::write_json(
@@ -315,9 +303,7 @@ fn translate_text(root: &Path, req: &Value) -> Result<Value> {
             images: &[],
             timeout: Duration::from_secs(timeout),
         },
-    );
-    drop(lock);
-    let reply = reply?;
+    )?;
     anyhow::ensure!(
         reply.model == model,
         "공급자가 동의한 모델과 다른 모델로 응답했습니다"

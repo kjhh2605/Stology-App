@@ -5,7 +5,7 @@ import PDFKit
 import Vision
 
 // An isolated system-framework worker. It never writes beside the source file.
-// Usage: stology-extract <source path> <dedicated cache directory>
+// Usage: stology-extract [--text-only] <source path> <dedicated cache directory>
 // stdout is one JSON object; all failures go to stderr with a nonzero exit code.
 struct ExtractionFailure: Error, CustomStringConvertible {
     let description: String
@@ -35,23 +35,145 @@ func recognize(_ image: CGImage) throws -> String {
         .joined(separator: "\n")
 }
 
-func encodePNG(_ image: CGImage, at url: URL, totalBytes: inout Int) throws {
+func encodeImage(
+    _ image: CGImage,
+    typeIdentifier: CFString,
+    properties: CFDictionary?,
+    formatName: String,
+    at url: URL,
+    reserveBytes: (Int) throws -> Void
+) throws {
     let data = NSMutableData()
-    guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
-        throw ExtractionFailure("시스템 PNG 인코더를 시작할 수 없습니다.")
+    guard let destination = CGImageDestinationCreateWithData(data, typeIdentifier, 1, nil) else {
+        throw ExtractionFailure("시스템 \(formatName) 인코더를 시작할 수 없습니다.")
     }
-    CGImageDestinationAddImage(destination, image, nil)
+    CGImageDestinationAddImage(destination, image, properties)
     guard CGImageDestinationFinalize(destination) else {
-        throw ExtractionFailure("미리보기 PNG를 만들 수 없습니다.")
+        throw ExtractionFailure("미리보기 \(formatName)를 만들 수 없습니다.")
     }
-    guard totalBytes <= maximumOutputBytes - data.length else {
-        throw ExtractionFailure("추출 이미지 캐시가 128 MiB 제한을 초과합니다. 자료를 나누어 추가하세요.")
-    }
+    try reserveBytes(data.length)
     // The caller owns this private, content-addressed cache. Atomic replacement
-    // permits a retry after a partial extraction without exposing partial PNGs.
+    // permits a retry after a partial extraction without exposing partial files.
     do { try (data as Data).write(to: url, options: [.atomic]) }
     catch { throw ExtractionFailure("추출 이미지 저장 실패: \(error.localizedDescription)") }
-    totalBytes += data.length
+}
+
+func encodePNG(_ image: CGImage, at url: URL, reserveBytes: (Int) throws -> Void) throws {
+    try encodeImage(
+        image,
+        typeIdentifier: "public.png" as CFString,
+        properties: nil,
+        formatName: "PNG",
+        at: url,
+        reserveBytes: reserveBytes
+    )
+}
+
+func encodeJPEG(_ image: CGImage, at url: URL, reserveBytes: (Int) throws -> Void) throws {
+    let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.85]
+    try encodeImage(
+        image,
+        typeIdentifier: "public.jpeg" as CFString,
+        properties: options as CFDictionary,
+        formatName: "JPEG",
+        at: url,
+        reserveBytes: reserveBytes
+    )
+}
+
+final class VisualScanState {
+    var isVisual = false
+    var streamStack: [CGPDFContentStreamRef] = []
+    let table: CGPDFOperatorTableRef
+    let fallbackResources: CGPDFDictionaryRef
+    init(table: CGPDFOperatorTableRef, fallbackResources: CGPDFDictionaryRef) {
+        self.table = table
+        self.fallbackResources = fallbackResources
+    }
+}
+
+private let visualMarkCallback: CGPDFOperatorCallback = { scanner, info in
+    guard let info = info else { return }
+    let state = Unmanaged<VisualScanState>.fromOpaque(info).takeUnretainedValue()
+    state.isVisual = true
+    CGPDFScannerStop(scanner)
+}
+
+private let doOperatorCallback: CGPDFOperatorCallback = { scanner, info in
+    guard let info = info else { return }
+    let state = Unmanaged<VisualScanState>.fromOpaque(info).takeUnretainedValue()
+    if state.isVisual {
+        CGPDFScannerStop(scanner)
+        return
+    }
+    var namePtr: UnsafePointer<CChar>? = nil
+    guard CGPDFScannerPopName(scanner, &namePtr),
+          let namePtr,
+          let currentStream = state.streamStack.last,
+          let obj = CGPDFContentStreamGetResource(currentStream, "XObject", namePtr) else {
+        state.isVisual = true
+        CGPDFScannerStop(scanner)
+        return
+    }
+    var xobjStream: CGPDFStreamRef? = nil
+    guard CGPDFObjectGetValue(obj, .stream, &xobjStream),
+          let xobjStream,
+          let dict = CGPDFStreamGetDictionary(xobjStream) else {
+        state.isVisual = true
+        CGPDFScannerStop(scanner)
+        return
+    }
+    var subtypePtr: UnsafePointer<CChar>? = nil
+    if CGPDFDictionaryGetName(dict, "Subtype", &subtypePtr),
+       let subtypePtr,
+       String(cString: subtypePtr) == "Form" {
+        if state.streamStack.count >= 8 {
+            state.isVisual = true
+            CGPDFScannerStop(scanner)
+            return
+        }
+        var resDict: CGPDFDictionaryRef? = nil
+        let resources = CGPDFDictionaryGetDictionary(dict, "Resources", &resDict) ? (resDict ?? state.fallbackResources) : state.fallbackResources
+        let childStream = CGPDFContentStreamCreateWithStream(xobjStream, resources, currentStream)
+        state.streamStack.append(childStream)
+        let childScanner = CGPDFScannerCreate(childStream, state.table, info)
+        CGPDFScannerScan(childScanner)
+        state.streamStack.removeLast()
+        if state.isVisual {
+            CGPDFScannerStop(scanner)
+        }
+    } else {
+        state.isVisual = true
+        CGPDFScannerStop(scanner)
+    }
+}
+
+func hasVisualContent(_ page: PDFPage) -> Bool {
+    for annotation in page.annotations {
+        let kind = annotation.type ?? ""
+        if !["Link", "FreeText", "Text"].contains(kind) {
+            return true
+        }
+    }
+    guard let pageRef = page.pageRef else { return true }
+    guard let table = CGPDFOperatorTableCreate() else { return true }
+    for op in ["BI", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh"] {
+        CGPDFOperatorTableSetCallback(table, op, visualMarkCallback)
+    }
+    CGPDFOperatorTableSetCallback(table, "Do", doOperatorCallback)
+
+    guard let pageDict = pageRef.dictionary else { return true }
+    var pageRes: CGPDFDictionaryRef? = nil
+    let fallbackResources = (CGPDFDictionaryGetDictionary(pageDict, "Resources", &pageRes) ? pageRes : nil) ?? pageDict
+    let state = VisualScanState(table: table, fallbackResources: fallbackResources)
+    let stream = CGPDFContentStreamCreateWithPage(pageRef)
+    state.streamStack.append(stream)
+    let info = Unmanaged.passUnretained(state).toOpaque()
+    let scanner = CGPDFScannerCreate(stream, table, info)
+    withExtendedLifetime(state) {
+        _ = CGPDFScannerScan(scanner)
+    }
+    return state.isVisual
 }
 
 func raster(_ page: PDFPage) throws -> CGImage {
@@ -109,7 +231,53 @@ func decodeImage(_ url: URL) throws -> CGImage {
     return image
 }
 
-func extract(source: URL, output: URL) throws -> [String: Any] {
+func extractPDFPage(
+    _ page: PDFPage,
+    index: Int,
+    output: URL,
+    textOnly: Bool,
+    reserveBytes: (Int) throws -> Void
+) throws -> [String: Any] {
+    var text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let nonWhitespaceCount = text.filter { !$0.isWhitespace }.count
+    let needsOCR = nonWhitespaceCount < 32
+    let needsImage = !textOnly && (needsOCR || hasVisualContent(page))
+    var rasterized: CGImage? = nil
+    if needsOCR || needsImage {
+        let image = try raster(page)
+        if needsOCR {
+            let ocr = try recognize(image)
+            if text.isEmpty { text = ocr }
+            else {
+                let additional = ocr.components(separatedBy: .newlines).filter { !text.contains($0) && !$0.isEmpty }
+                if !additional.isEmpty { text += "\n" + additional.joined(separator: "\n") }
+            }
+        }
+        if needsImage {
+            rasterized = image
+        }
+    }
+    // PDFPage.string covers page text, not editable note contents.
+    // Retain visible text notes even on pages where body text is
+    // plentiful and OCR is intentionally skipped. Ink/highlight
+    // appearance is represented in the accompanying page image.
+    let notes = page.annotations.filter {
+        $0.shouldDisplay && ["FreeText", "Text"].contains($0.type ?? "")
+    }.compactMap { $0.contents?.trimmingCharacters(in: .whitespacesAndNewlines) }
+     .filter { !$0.isEmpty }
+    if !notes.isEmpty {
+        text += (text.isEmpty ? "" : "\n\n") + "[PDF 메모]\n" + notes.joined(separator: "\n")
+    }
+    var images: [[String: Any]] = []
+    if let image = rasterized {
+        let imageURL = output.appendingPathComponent(String(format: "page-%04d.jpg", index + 1))
+        try encodeJPEG(image, at: imageURL, reserveBytes: reserveBytes)
+        images.append(["path": imageURL.path, "mime": "image/jpeg"])
+    }
+    return ["locator": ["kind": "page", "index": index + 1], "text": text, "images": images]
+}
+
+func extract(source: URL, output: URL, textOnly: Bool) throws -> [String: Any] {
     let manager = FileManager.default
     let info = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard info.isRegularFile == true else { throw ExtractionFailure("입력은 일반 파일이어야 합니다.") }
@@ -121,49 +289,93 @@ func extract(source: URL, output: URL) throws -> [String: Any] {
     guard outputInfo.isDirectory == true, outputInfo.isSymbolicLink != true else {
         throw ExtractionFailure("캐시는 심볼릭 링크가 아닌 전용 폴더여야 합니다.")
     }
+    let stateLock = NSLock()
     var totalBytes = 0
-    var units: [[String: Any]] = []
+    let reserveBytes: (Int) throws -> Void = { count in
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard totalBytes <= maximumOutputBytes - count else {
+            throw ExtractionFailure("추출 이미지 캐시가 128 MiB 제한을 초과합니다. 자료를 나누어 추가하세요.")
+        }
+        totalBytes += count
+    }
     let ext = source.pathExtension.lowercased()
     if ext == "pdf" {
-        guard let document = PDFDocument(url: source) else { throw ExtractionFailure("손상되었거나 읽을 수 없는 PDF입니다.") }
-        guard !document.isEncrypted, !document.isLocked else {
-            throw ExtractionFailure("암호화된 PDF는 지원하지 않습니다. 암호화하지 않은 사본을 추가하세요.")
+        let pageCount: Int
+        do {
+            guard let probe = PDFDocument(url: source) else { throw ExtractionFailure("손상되었거나 읽을 수 없는 PDF입니다.") }
+            guard !probe.isEncrypted, !probe.isLocked else {
+                throw ExtractionFailure("암호화된 PDF는 지원하지 않습니다. 암호화하지 않은 사본을 추가하세요.")
+            }
+            guard probe.pageCount > 0, probe.pageCount <= 100 else {
+                throw ExtractionFailure("PDF 페이지 수는 1~100이어야 합니다. 자료를 나누어 추가하세요.")
+            }
+            pageCount = probe.pageCount
         }
-        guard document.pageCount > 0, document.pageCount <= 100 else {
-            throw ExtractionFailure("PDF 페이지 수는 1~100이어야 합니다. 자료를 나누어 추가하세요.")
-        }
-        for index in 0..<document.pageCount {
-            let unit: [String: Any] = try autoreleasepool {
-                guard let page = document.page(at: index) else {
-                    throw ExtractionFailure("PDF \(index + 1)페이지를 읽을 수 없습니다.")
+        var results = [Result<[String: Any], Error>?](repeating: nil, count: pageCount)
+        let workerCount = min(pageCount, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        var nextIndex = 0
+        var earlyFailure = false
+        var workerOpenFailure: Error? = nil
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            guard let workerDoc = PDFDocument(url: source) else {
+                stateLock.lock()
+                earlyFailure = true
+                if workerOpenFailure == nil {
+                    workerOpenFailure = ExtractionFailure("손상되었거나 읽을 수 없는 PDF입니다.")
                 }
-                let image = try raster(page)
-                var text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.filter({ !$0.isWhitespace }).count < 32 {
-                    let ocr = try recognize(image)
-                    if text.isEmpty { text = ocr }
-                    else {
-                        let additional = ocr.components(separatedBy: .newlines).filter { !text.contains($0) && !$0.isEmpty }
-                        if !additional.isEmpty { text += "\n" + additional.joined(separator: "\n") }
+                stateLock.unlock()
+                return
+            }
+            while true {
+                stateLock.lock()
+                if earlyFailure || nextIndex >= pageCount {
+                    stateLock.unlock()
+                    return
+                }
+                let index = nextIndex
+                nextIndex += 1
+                stateLock.unlock()
+
+                let outcome: Result<[String: Any], Error> = autoreleasepool {
+                    do {
+                        guard let page = workerDoc.page(at: index) else {
+                            throw ExtractionFailure("PDF \(index + 1)페이지를 읽을 수 없습니다.")
+                        }
+                        let unit = try extractPDFPage(
+                            page,
+                            index: index,
+                            output: output,
+                            textOnly: textOnly,
+                            reserveBytes: reserveBytes
+                        )
+                        return .success(unit)
+                    } catch {
+                        return .failure(error)
                     }
                 }
-                // PDFPage.string covers page text, not editable note contents.
-                // Retain visible text notes even on pages where body text is
-                // plentiful and OCR is intentionally skipped. Ink/highlight
-                // appearance is represented in the accompanying page image.
-                let notes = page.annotations.filter {
-                    $0.shouldDisplay && ["FreeText", "Text"].contains($0.type ?? "")
-                }.compactMap { $0.contents?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                 .filter { !$0.isEmpty }
-                if !notes.isEmpty {
-                    text += (text.isEmpty ? "" : "\n\n") + "[PDF 메모]\n" + notes.joined(separator: "\n")
+                stateLock.lock()
+                results[index] = outcome
+                if case .failure = outcome {
+                    earlyFailure = true
                 }
-                let imageURL = output.appendingPathComponent(String(format: "page-%04d.png", index + 1))
-                try encodePNG(image, at: imageURL, totalBytes: &totalBytes)
-                return ["locator": ["kind": "page", "index": index + 1], "text": text,
-                        "images": [["path": imageURL.path, "mime": "image/png"]]]
+                stateLock.unlock()
             }
-            units.append(unit)
+        }
+        var units: [[String: Any]] = []
+        units.reserveCapacity(pageCount)
+        for index in 0..<pageCount {
+            switch results[index] {
+            case .success(let unit):
+                units.append(unit)
+            case .failure(let error):
+                throw error
+            case nil:
+                if let workerOpenFailure {
+                    throw workerOpenFailure
+                }
+                throw ExtractionFailure("PDF \(index + 1)페이지를 읽을 수 없습니다.")
+            }
         }
         return ["kind": "pdf", "units": units]
     }
@@ -172,28 +384,43 @@ func extract(source: URL, output: URL) throws -> [String: Any] {
     }
     let image = try decodeImage(source)
     let text = try recognize(image)
-    let imageURL = output.appendingPathComponent("image-0001.png")
-    try encodePNG(image, at: imageURL, totalBytes: &totalBytes)
-    units.append(["locator": ["kind": "image", "index": 1], "text": text,
-                  "images": [["path": imageURL.path, "mime": "image/png"]]])
+    var images: [[String: Any]] = []
+    if !textOnly {
+        let imageURL = output.appendingPathComponent("image-0001.png")
+        try encodePNG(image, at: imageURL, reserveBytes: reserveBytes)
+        images.append(["path": imageURL.path, "mime": "image/png"])
+    }
+    let units: [[String: Any]] = [["locator": ["kind": "image", "index": 1], "text": text, "images": images]]
     return ["kind": "image", "units": units]
 }
 
 do {
+    let args = CommandLine.arguments
     // `--pages <PDF>` only counts pages, so a run can be planned before extraction.
-    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--pages" {
-        guard let document = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[2])), !document.isLocked else {
+    if args.count == 3, args[1] == "--pages" {
+        guard let document = PDFDocument(url: URL(fileURLWithPath: args[2])), !document.isLocked else {
             throw ExtractionFailure("PDF를 열 수 없습니다.")
         }
         print(document.pageCount)
         exit(0)
     }
-    guard CommandLine.arguments.count == 3 else {
-        throw ExtractionFailure("사용법: stology-extract <입력 파일> <전용 캐시 폴더>")
+    let textOnly: Bool
+    let sourceArg: String
+    let outputArg: String
+    if args.count == 4, args[1] == "--text-only" {
+        textOnly = true
+        sourceArg = args[2]
+        outputArg = args[3]
+    } else if args.count == 3 {
+        textOnly = false
+        sourceArg = args[1]
+        outputArg = args[2]
+    } else {
+        throw ExtractionFailure("사용법: stology-extract [--text-only] <입력 파일> <전용 캐시 폴더>")
     }
-    let source = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
-    let output = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true).standardizedFileURL
-    let result = try extract(source: source, output: output)
+    let source = URL(fileURLWithPath: sourceArg).standardizedFileURL
+    let output = URL(fileURLWithPath: outputArg, isDirectory: true).standardizedFileURL
+    let result = try extract(source: source, output: output, textOnly: textOnly)
     let json = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
     FileHandle.standardOutput.write(json)
     FileHandle.standardOutput.write(Data([10]))

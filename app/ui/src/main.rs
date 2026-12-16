@@ -587,7 +587,7 @@ struct State {
     provider_info: Option<Value>,
     connection_installing: bool,
     provider_probe: Option<mpsc::Receiver<Value>>,
-    provider_probe_again: bool,
+    provider_probe_again: Option<bool>,
     connect_button: Option<Retained<NSButton>>,
     connect_help: Option<Retained<NSTextField>>,
     pending: Option<Pending>,
@@ -4013,8 +4013,11 @@ impl State {
         }
     }
     unsafe fn connect(&mut self) {
-        let state = rpc(json!({"op":"provider.status"})).unwrap_or(json!({}));
-        let (action, state) = provider_dialog::show(&state);
+        let initial = self.provider_info.clone().unwrap_or_else(|| json!({}));
+        let (action, state) = provider_dialog::show(&initial);
+        if state["providers"].is_array() {
+            self.provider_info = Some(state.clone());
+        }
         // 연결한 공급자는 모두 채팅에서 쓴다. 자료 분석 공급자가 아직 없을 때만
         // 방금 연결을 시작한 공급자나 이미 연결된 첫 공급자로 정한다.
         if self.provider.is_empty() {
@@ -4036,17 +4039,21 @@ impl State {
             }
         }
         self.update_provider_row();
-        self.probe_provider();
+        self.probe_provider_with(true);
     }
     /// `provider.status`를 백그라운드에서 다시 읽는다. 이미 읽는 중이면 끝난 뒤 한 번 더 읽는다.
     fn probe_provider(&mut self) {
+        self.probe_provider_with(false);
+    }
+    fn probe_provider_with(&mut self, fresh: bool) {
         if self.provider_probe.is_some() {
-            self.provider_probe_again = true;
+            let prev = self.provider_probe_again.unwrap_or(false);
+            self.provider_probe_again = Some(prev || fresh);
             return;
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(rpc(json!({"op":"provider.status"})).unwrap_or(Value::Null));
+            let _ = tx.send(rpc(json!({"op":"provider.status","fresh":fresh})).unwrap_or(Value::Null));
         });
         self.provider_probe = Some(rx);
     }
@@ -4063,8 +4070,8 @@ impl State {
         if let Some(v) = result.filter(|v| v["providers"].is_array()) {
             self.provider_info = Some(v);
         }
-        if std::mem::take(&mut self.provider_probe_again) {
-            self.probe_provider();
+        if let Some(fresh) = self.provider_probe_again.take() {
+            self.probe_provider_with(fresh);
         }
         unsafe { self.update_provider_row() };
     }
@@ -6079,7 +6086,7 @@ impl State {
                     if ["succeeded", "failed", "cancelled"].contains(&state) {
                         self.connection_job = None;
                         self.update_provider_row();
-                        self.probe_provider();
+                        self.probe_provider_with(true);
                         if state == "failed" {
                             self.fail(j["error"].as_str().unwrap_or("연결에 실패했습니다."));
                         }
@@ -6860,7 +6867,7 @@ fn main() {
             provider_info: None,
             connection_installing: false,
             provider_probe: None,
-            provider_probe_again: false,
+            provider_probe_again: None,
             connect_button: None,
             connect_help: None,
             pending: None,
