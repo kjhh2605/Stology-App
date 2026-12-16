@@ -925,8 +925,8 @@ impl Metal {
         }
         let buf = &slot.as_ref().unwrap().buffer;
         if bytes_len > 0 {
-            let contents: *mut u8 = msg_send![&**buf, contents];
-            std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), contents, bytes_len);
+            let contents: *mut std::ffi::c_void = msg_send![&**buf, contents];
+            std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), contents.cast::<u8>(), bytes_len);
         }
         Ok(buf.clone())
     }
