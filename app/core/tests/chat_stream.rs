@@ -339,3 +339,56 @@ fn codex_reports_when_live_web_access_is_blocked() {
     assert_eq!(last["event"], "failed", "{events:?}");
     assert!(last["error"].as_str().unwrap().contains("웹 검색 설정"));
 }
+
+#[test]
+fn warm_chat_releases_execution_and_turn_locks_before_emitting_completed() {
+    let (dir, ws) = fixture();
+    let root = dir.path();
+    let mut p = Command::new(env!("CARGO_BIN_EXE_stology-core"))
+        .args(["--root", root.to_str().unwrap(), "--chat-stream"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = p.stdin.take().unwrap();
+    let mut reader = BufReader::new(p.stdout.take().unwrap());
+    for turn_idx in 0..10 {
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "workspace_id": ws,
+                "provider": "codex",
+                "model": "gpt-6.1-terra",
+                "effort": "medium",
+                "text": format!("https://example.org/notes turn {turn_idx}")
+            })
+        )
+        .unwrap();
+        input.flush().unwrap();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF on turn {turn_idx}");
+            let ev: Value = serde_json::from_str(&line).unwrap();
+            if ev["event"] == "completed" {
+                stology_core::chat::ExecutionLock::acquire(root).unwrap_or_else(|e| {
+                    panic!("ai-execution.lock still held on completed (turn {turn_idx}): {e:#}")
+                });
+                stology_core::dispatch(
+                    root,
+                    &json!({"op":"chat.new","workspace_id":ws,"provider":"codex"}),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("chat-turn.lock still held on completed (turn {turn_idx}): {e:#}")
+                });
+                break;
+            }
+            assert_ne!(ev["event"], "failed", "{ev}");
+        }
+    }
+    writeln!(input, r#"{{"op":"close"}}"#).unwrap();
+    input.flush().unwrap();
+    drop(input);
+    assert!(p.wait().unwrap().success());
+}

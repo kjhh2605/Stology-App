@@ -217,9 +217,23 @@ fn enqueue(event: i64) {
         super::wake_main_deferred();
     }
 }
+struct WarmStream {
+    cmd_tx: mpsc::Sender<String>,
+    events_rx: mpsc::Receiver<Value>,
+    workspace: String,
+    provider: String,
+    conversation_id: String,
+    model: String,
+    effort: String,
+    last_used: Instant,
+}
+impl Drop for WarmStream {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(r#"{"op":"close"}"#.to_owned());
+    }
+}
 struct Running {
-    rx: mpsc::Receiver<Value>,
-    stop: mpsc::Sender<()>,
+    stop: mpsc::Sender<String>,
     pending: Value,
     workspace: String,
     provider: String,
@@ -380,6 +394,7 @@ pub struct Panel {
     draft_inflight: Option<(String, String, String)>,
     positions: HashMap<String, NSPoint>,
     source_jobs: Vec<mpsc::Receiver<(String, Value)>>,
+    warm_stream: Option<WarmStream>,
     running: Option<Running>,
     stream_timer: Option<Retained<NSTimer>>,
     error: String,
@@ -844,6 +859,7 @@ impl Panel {
             draft_inflight: None,
             positions: HashMap::new(),
             source_jobs: Vec::new(),
+            warm_stream: None,
             running: None,
             stream_timer: None,
             error: String::new(),
@@ -868,7 +884,7 @@ impl Panel {
                 control, NSWindowOrderingMode::Below, Some(&panel.composer),
             );
         }
-        panel.refresh_models();
+        panel.refresh_provider_models(&["claude", "codex"], false);
         chat_rich_text::set_relayout_hook(notify_messages_relayout);
         panel
     }
@@ -999,9 +1015,9 @@ impl Panel {
         self.layout_controls();
     }
     unsafe fn refresh_models(&mut self) {
-        self.refresh_provider_models(&["claude", "codex"]);
+        self.refresh_provider_models(&["claude", "codex"], true);
     }
-    unsafe fn refresh_provider_models(&mut self, providers: &[&'static str]) {
+    unsafe fn refresh_provider_models(&mut self, providers: &[&'static str], fresh: bool) {
         let (tx, rx) = mpsc::channel();
         self.models_rx = Some(rx);
         self.catalogs_pending = providers.len();
@@ -1009,7 +1025,7 @@ impl Panel {
             self.catalog_errors.insert(provider.into(), "목록 확인 중".into());
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((provider.into(), rpc(json!({"op":"chat.models","provider":provider}))));
+                let _ = tx.send((provider.into(), rpc(json!({"op":"chat.models","provider":provider,"fresh":fresh}))));
                 super::wake_from_background();
             });
         }
@@ -1207,6 +1223,7 @@ impl Panel {
         self.draft_inflight = None;
         self.draft_pending.clear();
         self.quiet_since = None;
+        self.close_warm_stream();
         self.workspace = None;
         self.load();
     }
@@ -1214,6 +1231,7 @@ impl Panel {
         if self.workspace.as_deref() == ws {
             return;
         }
+        self.close_warm_stream();
         if let Err(e) = self.save_draft() {
             self.error = format!("초안 저장 실패 · {e}");
             return;
@@ -1459,6 +1477,65 @@ impl Panel {
             self.layout(w, h);
         }
     }
+    fn close_warm_stream(&mut self) {
+        self.warm_stream = None;
+    }
+    fn spawn_warm_stream(
+        workspace: String,
+        provider: String,
+        conversation_id: String,
+        model: String,
+        effort: String,
+    ) -> Result<WarmStream, String> {
+        let mut child = Command::new(core_exe())
+            .arg("--chat-stream")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (events_tx, events_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let errors = events_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(line) = cmd_rx.recv() {
+                if writeln!(input, "{line}").and_then(|_| input.flush()).is_err() {
+                    let _ = errors.send(json!({"event":"failed","error":"대화 요청을 접수하지 못했습니다"}));
+                    super::wake_from_background();
+                    return;
+                }
+                if line == r#"{"op":"close"}"# {
+                    return;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if events_tx.send(v).is_err() {
+                        break;
+                    }
+                    super::wake_from_background();
+                }
+            }
+            let _ = child.wait();
+            let _ = events_tx.send(json!({"event":"process_exit"}));
+            super::wake_from_background();
+        });
+        Ok(WarmStream {
+            cmd_tx,
+            events_rx,
+            workspace,
+            provider,
+            conversation_id,
+            model,
+            effort,
+            last_used: Instant::now(),
+        })
+    }
     unsafe fn send(&mut self) {
         let marked: bool = msg_send![&self.input, hasMarkedText];
         if marked || self.busy() || self.workspace.is_none() || self.unsaved.is_some()
@@ -1473,58 +1550,70 @@ impl Panel {
             self.error = e;
             return;
         }
-        let child = Command::new(core_exe())
-            .arg("--chat-stream")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                self.error = e.to_string();
-                return;
-            }
-        };
-        let mut input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let context = self.attached.clone().unwrap_or(Value::Null);
-        let request = json!({"workspace_id":self.workspace,"provider":self.selected,"model":self.selected_model(),"effort":self.selected_effort(),"text":prompt,
-            "images":self.attachments.iter().map(|a|json!({"mime":a.mime,"data":a.data})).collect::<Vec<_>>(),
-            "context":context});
-        let (tx, rx) = mpsc::channel();
-        let (stop, stop_requests) = mpsc::channel();
-        let errors = tx.clone();
-        std::thread::spawn(move || {
-            if writeln!(input, "{request}").and_then(|_| input.flush()).is_err() {
-                let _ = errors.send(json!({"event":"failed","error":"대화 요청을 접수하지 못했습니다"}));
-                super::wake_from_background();
-                return;
-            }
-            if stop_requests.recv().is_ok() {
-                let _ = writeln!(input, "{{\"op\":\"stop\"}}").and_then(|_| input.flush());
-            }
+        let ws_id = self.workspace.clone().unwrap();
+        let conv_id = self.data["id"].as_str().unwrap_or("").to_owned();
+        let model = self.selected_model().to_owned();
+        let effort = self.selected_effort().to_owned();
+        let reusable = self.warm_stream.as_ref().is_some_and(|ws| {
+            ws.workspace == ws_id
+                && ws.provider == self.selected
+                && ws.conversation_id == conv_id
+                && ws.model == model
+                && ws.effort == effort
+                && ws.last_used.elapsed() < Duration::from_secs(85)
         });
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
-                    super::wake_from_background();
+        if !reusable {
+            self.close_warm_stream();
+        } else if let Some(ws) = &self.warm_stream {
+            let mut exited = false;
+            while let Ok(ev) = ws.events_rx.try_recv() {
+                if ev["event"] == "process_exit" {
+                    exited = true;
+                    break;
                 }
             }
-            let _ = child.wait();
-            let _ = tx.send(json!({"event":"process_exit"}));
-            super::wake_from_background();
-        });
+            if exited {
+                self.close_warm_stream();
+            }
+        }
+        let context = self.attached.clone().unwrap_or(Value::Null);
+        let request = json!({"workspace_id":ws_id,"provider":self.selected,"model":model,"effort":effort,"text":prompt,
+            "images":self.attachments.iter().map(|a|json!({"mime":a.mime,"data":a.data})).collect::<Vec<_>>(),
+            "context":context});
+        let req_line = request.to_string();
+        if let Some(ws) = &mut self.warm_stream {
+            if ws.cmd_tx.send(req_line.clone()).is_err() {
+                self.close_warm_stream();
+            } else {
+                ws.last_used = Instant::now();
+            }
+        }
+        if self.warm_stream.is_none() {
+            let ws = match Self::spawn_warm_stream(
+                ws_id.clone(),
+                self.selected.clone(),
+                conv_id,
+                model,
+                effort,
+            ) {
+                Ok(ws) => ws,
+                Err(e) => {
+                    self.error = e;
+                    return;
+                }
+            };
+            if ws.cmd_tx.send(req_line).is_err() {
+                self.error = "대화 요청을 접수하지 못했습니다".into();
+                return;
+            }
+            self.warm_stream = Some(ws);
+        }
+        let stop = self.warm_stream.as_ref().unwrap().cmd_tx.clone();
         self.error.clear();
         self.running = Some(Running {
-            rx,
             stop,
             pending: json!({"id":"pending","user":prompt,"images":self.attachments.len(),"context":context,"answer":"","state":"running"}),
-            workspace: self.workspace.clone().unwrap(),
+            workspace: ws_id,
             provider: self.selected.clone(),
             conversation: String::new(),
             turn: String::new(),
@@ -1765,6 +1854,7 @@ impl Panel {
     unsafe fn switch_conversation(&mut self, index: Option<usize>) -> Result<(),String> {
         if self.busy() || self.unsaved.is_some() || self.workspace.is_none() { return Ok(()); }
         self.save_draft()?;
+        self.close_warm_stream();
         if !self.attachments.is_empty() {
             return Err("대화를 전환하기 전에 첨부 이미지를 보내거나 제거하세요.".into());
         }
@@ -1847,7 +1937,7 @@ impl Panel {
             self.fill_models();
         }
         let providers = self.model_refresh_queue.take_if_idle(self.models_rx.is_some());
-        if !providers.is_empty() { self.refresh_provider_models(&providers); }
+        if !providers.is_empty() { self.refresh_provider_models(&providers, false); }
         for event in EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut())) {
             match event{
    1=>self.send(),
@@ -1859,13 +1949,14 @@ impl Panel {
        let i=(n-chat_attachments::CLOSE_TAG as i64) as usize;
        if i<self.attachments.len(){self.attachments.remove(i);self.attachments_changed();}
    },
-   11=>{if self.busy(){if let Some(r)=&mut self.running {let _=r.stop.send(());}}else{self.send();}},
+   11=>{if self.busy(){if let Some(r)=&mut self.running {let _=r.stop.send(r#"{"op":"stop"}"#.to_owned());}}else{self.send();}},
    9=>{
        let index = self.model.indexOfSelectedItem() as usize;
        if !self.busy() {
            if self.model_items.get(index).is_some_and(|m| m["helper"] == true) {
                self.restore_model_selection();
            } else if let Some(item) = self.model_items.get(index).cloned() {
+               self.close_warm_stream();
                let provider = strv(&item,"provider");
                let model = strv(&item,"id");
                let result = self.save_draft().and_then(|_|rpc(json!({"op":"chat.preferences","provider":provider,"model":model})).map(|_|()));
@@ -1901,6 +1992,7 @@ impl Panel {
    },
    10=>{
        if !self.busy() {
+           self.close_warm_stream();
            if let Some(effort) = self.effort_items.get(self.effort.indexOfSelectedItem() as usize).cloned() {
                match rpc(json!({"op":"chat.preferences","provider":self.selected,"model":self.selected_model(),"effort":effort})) {
                    Ok(_)=>{self.selected_efforts.insert(self.effort_key(),effort);self.error.clear();},
@@ -2025,8 +2117,8 @@ impl Panel {
         let mut clear_attachments = false;
         let mut finished = None;
         let mut events = Vec::new();
-        if let Some(r) = &self.running {
-            events.extend(r.rx.try_iter());
+        if let Some(ws) = &self.warm_stream {
+            events.extend(ws.events_rx.try_iter());
         }
         let had_events = !events.is_empty();
         for e in events {
@@ -2043,6 +2135,7 @@ impl Panel {
                 self.layout(w, h);
             }
             if kind == "process_exit" {
+                self.warm_stream = None;
                 if let Some(r) = self.running.take() {
                     if r.pending_in(self.workspace.as_deref(), &self.selected) {
                         set_input(&self.input, &r.prompt);
@@ -2068,6 +2161,9 @@ impl Panel {
                 r.conversation = strv(&e, "conversation_id");
                 r.turn = strv(&e, "turn_id");
                 r.run = strv(&e, "run_id");
+                if let Some(ws) = &mut self.warm_stream {
+                    ws.conversation_id = r.conversation.clone();
+                }
             }
             if r.terminal {
                 continue;
@@ -2124,6 +2220,23 @@ impl Panel {
                             t["error"] = e["error"].clone();
                         }
                     }
+                }
+            }
+            if matches!(kind, "completed" | "interrupted" | "failed") {
+                if e["needs_new"] == true {
+                    self.data["needs_new"] = json!(true);
+                }
+                if let Some(r) = self.running.take() {
+                    if r.pending_in(self.workspace.as_deref(), &self.selected) {
+                        set_input(&self.input, &r.prompt);
+                    }
+                }
+                if kind == "completed" && e["needs_new"] != true {
+                    if let Some(ws) = &mut self.warm_stream {
+                        ws.last_used = Instant::now();
+                    }
+                } else {
+                    self.close_warm_stream();
                 }
             }
         }
@@ -2259,10 +2372,11 @@ impl Panel {
     pub unsafe fn prepare_quit(&mut self) -> Result<bool, String> {
         self.save_draft()?;
         if let Some(r) = &mut self.running {
-            let _ = r.stop.send(());
+            let _ = r.stop.send(r#"{"op":"stop"}"#.to_owned());
             return Ok(false);
         }
         self.stop_stream_timer();
+        self.close_warm_stream();
         if self.unsaved.is_some() || self.error.contains("저장 실패") {
             return Err(self.error.clone());
         }

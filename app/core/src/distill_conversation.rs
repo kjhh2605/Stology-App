@@ -162,7 +162,7 @@ pub(super) fn draft(root: &Path, job: &Path, c: &Connection, id: &str, w: &str, 
     let call = |index: usize, input: Value, stage: &str| -> Result<Value> {
         fence(c,id,job)?;
         c.execute("UPDATE distill_batches SET progress=?2,updated=?3 WHERE id=?1 AND state='running'",params![id,format!("학습 노트 정리 {}/{} · {}",index+1,total,stage),now()])?;
-        let prompt=format!("{}\n\n## REQUEST\n\n{}\n\n## INPUT\n\n```json\n{}\n```\n",text(plan,"skill")?,json!({"format":plan["format"],"supplement":stage=="final" && plan["supplement"]==true,"guidance":plan["guidance"],"stage":stage,"part":index+1,"call_count":total,"warnings":snapshot["source"]["warnings"]}),input);
+        let prompt=format!("{}\n\n## INPUT\n\n```json\n{}\n```\n\n## REQUEST\n\n{}\n",text(plan,"skill")?,input,json!({"format":plan["format"],"supplement":stage=="final" && plan["supplement"]==true,"guidance":plan["guidance"],"stage":stage,"part":index+1,"call_count":total,"warnings":snapshot["source"]["warnings"]}));
         let deadline=Instant::now()+Duration::from_secs(60);
         let lock=loop { fence(c,id,job)?; match chat::ExecutionLock::acquire(root) {Ok(lock)=>break lock,Err(e) if Instant::now()>=deadline=>return Err(e),Err(_)=>thread::sleep(Duration::from_millis(100))} };
         skills::log_usage(root,"manual","learning-note",provider,model,id)?;
