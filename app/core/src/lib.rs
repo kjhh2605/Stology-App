@@ -2,6 +2,7 @@
 pub mod diagram_svg;
 pub mod chat;
 pub mod distill;
+mod engine;
 pub mod interview;
 pub mod knowledge;
 pub mod merge;
@@ -32,6 +33,28 @@ pub fn data_root() -> Result<PathBuf> {
     }
     let home = std::env::var_os("HOME").context("HOME을 찾을 수 없습니다")?;
     Ok(PathBuf::from(home).join("Library/Application Support/Stology Local"))
+}
+
+pub fn dispatch_inprocess(root: &Path, request: &Value) -> Result<Value> {
+    std::fs::create_dir_all(root)?;
+    let res = dispatch(root, request);
+    if let Err(err) = &res {
+        if let Some(sqlite_err) = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        {
+            let clear_init = matches!(
+                sqlite_err.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::DatabaseCorrupt
+                        | rusqlite::ErrorCode::NotADatabase
+                        | rusqlite::ErrorCode::SchemaChanged
+                )
+            );
+            engine::purge_root(root, clear_init);
+        }
+    }
+    res
 }
 
 pub fn dispatch(root: &Path, request: &Value) -> Result<Value> {

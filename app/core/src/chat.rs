@@ -100,18 +100,47 @@ fn take_turn(root: &Path, control: &mpsc::Receiver<String>, out: &mut impl Write
 }
 #[path = "chat_sources.rs"]
 mod sources;
-pub(crate) fn db(root: &Path) -> Result<Connection> {
-    fs::create_dir_all(root)?;
-    let mut c = Connection::open(root.join("chat.sqlite3"))?;
+fn configure_chat(c: &Connection) -> Result<()> {
     c.busy_timeout(Duration::from_secs(2))?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    c.execute_batch("PRAGMA synchronous=FULL;")?;
+    Ok(())
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn init_chat(c: &Connection) -> Result<()> {
+    c.execute_batch("PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,provider TEXT NOT NULL,session TEXT,draft TEXT NOT NULL DEFAULT '',needs_new INTEGER NOT NULL DEFAULT 0,created TEXT NOT NULL,updated TEXT NOT NULL,UNIQUE(workspace,provider));
 CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,conversation TEXT NOT NULL,run TEXT NOT NULL,user TEXT NOT NULL,answer TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
     if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
-            tx.execute_batch("CREATE TABLE conversations_multi(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,
+        let tx = ImmediateTx::begin(c)?;
+        if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+            c.execute_batch("CREATE TABLE conversations_multi(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,
                 provider TEXT NOT NULL,session TEXT,draft TEXT NOT NULL DEFAULT '',needs_new INTEGER NOT NULL DEFAULT 0,
                 created TEXT NOT NULL,updated TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1);
                 INSERT INTO conversations_multi SELECT *,1 FROM conversations;
@@ -140,8 +169,30 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL)
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?.iter().any(|n| n == "context");
     if !has_context { c.execute("ALTER TABLE turns ADD COLUMN context TEXT NOT NULL DEFAULT ''", [])?; }
-    crate::distill::schema(&c)?;
-    Ok(c)
+    crate::distill::schema(c)?;
+    Ok(())
+}
+
+pub(crate) fn db_pooled(root: &Path) -> Result<crate::engine::PooledConn> {
+    fs::create_dir_all(root)?;
+    crate::engine::checkout(
+        root,
+        crate::engine::DbKind::Chat,
+        &root.join("chat.sqlite3"),
+        configure_chat,
+        init_chat,
+    )
+}
+
+pub(crate) fn db(root: &Path) -> Result<Connection> {
+    fs::create_dir_all(root)?;
+    crate::engine::open_cached(
+        root,
+        crate::engine::DbKind::Chat,
+        &root.join("chat.sqlite3"),
+        configure_chat,
+        init_chat,
+    )
 }
 fn key(r: &Value) -> Result<(&str, &str)> {
     let ws = r["workspace_id"]
@@ -166,9 +217,67 @@ fn recover(c: &Connection) -> Result<()> {
     c.execute("UPDATE turns SET state='interrupted',error='앱 종료로 중단되었습니다. 자동 재전송하지 않았습니다.' WHERE state='running'",[])?;
     Ok(())
 }
+fn read_conversation_state(root: &Path, c: &Connection, r: &Value, id: &str) -> Result<Value> {
+    let mut result = c.query_row(
+        "SELECT session,draft,needs_new FROM conversations WHERE id=?1",
+        [id],
+        |r| {
+            Ok(json!({
+                "id": id,
+                "session_id": r.get::<_, Option<String>>(0)?,
+                "draft": r.get::<_, String>(1)?,
+                "needs_new": r.get::<_, bool>(2)?
+            }))
+        },
+    )?;
+    result["workspace_id"] = r["workspace_id"].clone();
+    result["source_excerpts"] = json!(sources::allow_excerpts(c, r["workspace_id"].as_str().unwrap_or(""))?);
+    result["provider"] = r["provider"].clone();
+    let mut q = c.prepare(
+        "SELECT id,run,user,answer,state,error,model,effort,images,mark,distill,context,(SELECT payload FROM turn_followups WHERE turn_id=turns.id) FROM turns WHERE conversation=?1 ORDER BY rowid",
+    )?;
+    let rows = q.query_map([id], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "run_id": r.get::<_, String>(1)?,
+            "user": r.get::<_, String>(2)?,
+            "answer": r.get::<_, String>(3)?,
+            "state": r.get::<_, String>(4)?,
+            "error": r.get::<_, String>(5)?,
+            "model": r.get::<_, String>(6)?,
+            "effort": r.get::<_, String>(7)?,
+            "images": r.get::<_, i64>(8)?,
+            "mark": r.get::<_, String>(9)?,
+            "distill": r.get::<_, String>(10)?,
+            "followup": r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+            "context": serde_json::from_str::<Value>(&r.get::<_, String>(11)?).unwrap_or(Value::Null)
+        }))
+    })?;
+    let mut turns = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    if turns.iter().any(|t| t["followup"]["sources"].as_array().is_some_and(|a| !a.is_empty())) {
+        let mut store = crate::storage::connect_pooled(root)?;
+        let stx = store.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let mut live = stx.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE id=?1 AND workspace_id=?2 AND deleted=0)")?;
+        for turn in &mut turns {
+            if let Some(links) = turn["followup"].get_mut("sources").and_then(Value::as_array_mut) {
+                for link in links {
+                    let exists: bool = live.query_row(params![link["doc"]["id"].as_str(), r["workspace_id"].as_str()], |row| row.get(0))?;
+                    if !exists {
+                        link["deleted"] = json!(true);
+                    }
+                }
+            }
+        }
+        drop(live);
+        stx.commit()?;
+    }
+    result["turns"] = json!(turns);
+    Ok(result)
+}
+
 pub fn handle(root: &Path, r: &Value) -> Result<Value> {
     if r["op"] == "chat.models" { return models(root, r["provider"].as_str().unwrap_or("codex")); }
-    let c = db(root)?;
+    let mut c = db_pooled(root)?;
     let op = r["op"].as_str().unwrap_or("");
     if op == "chat.source_preferences" {
         let (ws,_)=key(r)?;
@@ -177,14 +286,41 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
         return Ok(json!(enabled));
     }
     if op == "chat.source_document" {
-        let storage=crate::storage::connect(root)?;
-        let doc=crate::storage::document(&storage,r["id"].as_str().context("자료 ID 없음")?)?;
-        anyhow::ensure!(Some(doc.workspace_id.as_str())==r["workspace_id"].as_str(),"다른 과목의 자료입니다");
-        crate::storage::file_path(root,&storage,&doc)?;
+        let mut storage = crate::storage::connect_pooled(root)?;
+        let stx = storage.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let doc = crate::storage::document(&stx, r["id"].as_str().context("자료 ID 없음")?)?;
+        anyhow::ensure!(Some(doc.workspace_id.as_str()) == r["workspace_id"].as_str(), "다른 과목의 자료입니다");
+        crate::storage::file_path(root, &stx, &doc)?;
+        stx.commit()?;
         return Ok(json!({"id":doc.id,"kind":doc.kind}));
     }
     if op == "chat.sources" { return sources::handle(root, &c, r); }
     if op == "chat.preferences" {
+        let is_read = r["mode"].is_null() && r["provider"].is_null() && r["model"].is_null() && r["effort"].is_null();
+        if is_read {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let mode: String = tx
+                .query_row("SELECT value FROM preferences WHERE key='mode'", [], |r| r.get(0))
+                .unwrap_or_else(|_| "materials".into());
+            let provider: String = tx
+                .query_row("SELECT value FROM preferences WHERE key='provider'", [], |r| r.get::<_, String>(0))
+                .ok()
+                .filter(|p| ["codex", "claude"].contains(&p.as_str()))
+                .unwrap_or_else(|| "codex".into());
+            let mut efforts = json!({});
+            let mut query = tx.prepare("SELECT substr(key,8),value FROM preferences WHERE key LIKE 'effort.%'")?;
+            for row in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (key, value) = row?;
+                efforts[key] = json!(value);
+            }
+            drop(query);
+            let mut models = json!({});
+            for p in ["codex", "claude"] {
+                models[p] = json!(selected_model(&tx, p)?);
+            }
+            tx.commit()?;
+            return Ok(json!({"mode":mode,"provider":provider,"models":models,"efforts":efforts}));
+        }
         if let Some(effort) = r["effort"].as_str() { validate_effort(effort)?; }
         if let Some(model) = r["model"].as_str() {
             let provider: String = c.query_row("SELECT value FROM preferences WHERE key='provider'", [], |r| r.get::<_, String>(0))
@@ -244,7 +380,8 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
     if op == "chat.search" {
         let (ws, _) = key(r)?;
         let term = r["query"].as_str().unwrap_or("").trim();
-        let mut query = c.prepare("SELECT c.id,c.provider,c.updated,
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let mut query = tx.prepare("SELECT c.id,c.provider,c.updated,
             coalesce((SELECT nullif(user,'') FROM turns WHERE conversation=c.id ORDER BY rowid LIMIT 1),nullif(c.draft,''),'이미지 질문'),
             (SELECT substr(CASE WHEN instr(lower(user),lower(?2))>0 THEN user ELSE answer END,1,100)
              FROM turns WHERE conversation=c.id AND (instr(lower(user),lower(?2)) OR instr(lower(answer),lower(?2))) ORDER BY rowid LIMIT 1)
@@ -254,7 +391,32 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
         let rows = query.query_map(params![ws,term], |r| Ok(json!({"id":r.get::<_,String>(0)?,
             "provider":r.get::<_,String>(1)?,"updated":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,
             "snippet":r.get::<_,Option<String>>(4)?})))?;
-        return Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?));
+        let res = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        tx.commit()?;
+        return Ok(json!(res));
+    }
+    if op == "chat.get" {
+        let (ws, p) = key(r)?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let existing: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT id FROM conversations WHERE workspace=?1 AND provider=?2 AND active=1",
+            params![ws, p],
+            |r| r.get(0),
+        ))?;
+        if let Some(id) = existing {
+            let has_running: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation=?1 AND state='running')",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if !has_running {
+                let res = read_conversation_state(root, &tx, r, &id)?;
+                tx.commit()?;
+                return Ok(res);
+            }
+        }
+        tx.commit()?;
     }
     let _switch_lock = if matches!(op,"chat.new"|"chat.open") { Some(ExecutionLock::chat_turn(root)?) } else { None };
     if op == "chat.open" {
@@ -289,6 +451,7 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
                 "UPDATE conversations SET draft=?1 WHERE id=?2",
                 params![draft, id],
             )?;
+            return Ok(json!({"saved": true}));
         }
         "chat.new" => {
             recover(&c)?;
@@ -309,12 +472,9 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
                 tx.execute("DELETE FROM turns WHERE conversation=?1", [target])?;
                 tx.execute("DELETE FROM conversations WHERE id=?1", [target])?;
             }
-            conversation(&tx,r)?;
+            let next_id = conversation(&tx, r)?;
             tx.commit()?;
-            return handle(
-                root,
-                &json!({"op":"chat.get","workspace_id":r["workspace_id"],"provider":r["provider"]}),
-            );
+            return read_conversation_state(root, &c, r, &next_id);
         }
         "chat.get" | "chat.open" => {
             if let Ok(_lock) = ExecutionLock::chat_turn(root) {
@@ -323,30 +483,7 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
         }
         _ => bail!("지원하지 않는 채팅 요청"),
     }
-    let mut result=c.query_row("SELECT session,draft,needs_new FROM conversations WHERE id=?1",[&id],|r|Ok(json!({"id":id,"session_id":r.get::<_,Option<String>>(0)?,"draft":r.get::<_,String>(1)?,"needs_new":r.get::<_,bool>(2)?})))?;
-    result["workspace_id"] = r["workspace_id"].clone();
-    result["source_excerpts"]=json!(sources::allow_excerpts(&c,r["workspace_id"].as_str().unwrap_or(""))?);
-    result["provider"] = r["provider"].clone();
-    let mut q = c.prepare(
-        "SELECT id,run,user,answer,state,error,model,effort,images,mark,distill,context,(SELECT payload FROM turn_followups WHERE turn_id=turns.id) FROM turns WHERE conversation=?1 ORDER BY rowid",
-    )?;
-    let rows=q.query_map([&id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"user":r.get::<_,String>(2)?,"answer":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"error":r.get::<_,String>(5)?,"model":r.get::<_,String>(6)?,"effort":r.get::<_,String>(7)?,"images":r.get::<_,i64>(8)?,"mark":r.get::<_,String>(9)?,"distill":r.get::<_,String>(10)?,
-        "followup":r.get::<_,Option<String>>(12)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()), "context":serde_json::from_str::<Value>(&r.get::<_,String>(11)?).unwrap_or(Value::Null)})))?;
-    let mut turns=rows.collect::<std::result::Result<Vec<_>, _>>()?;
-    if turns.iter().any(|t|t["followup"]["sources"].as_array().is_some_and(|a|!a.is_empty())){
-        let store=crate::storage::connect(root)?;
-        let mut live=store.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE id=?1 AND workspace_id=?2 AND deleted=0)")?;
-        for turn in &mut turns {
-            if let Some(links)=turn["followup"].get_mut("sources").and_then(Value::as_array_mut){
-                for link in links{
-                    let exists:bool=live.query_row(params![link["doc"]["id"].as_str(),r["workspace_id"].as_str()],|row|row.get(0))?;
-                    if !exists {link["deleted"]=json!(true);}
-                }
-            }
-        }
-    }
-    result["turns"]=json!(turns);
-    Ok(result)
+    read_conversation_state(root, &c, r, &id)
 }
 
 pub const MAX_IMAGES: usize = 10;

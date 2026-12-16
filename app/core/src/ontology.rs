@@ -86,9 +86,9 @@ fn name_key(s: &str) -> String {
 }
 /// Every way a concept may be written: its name, aliases, and both halves of
 /// "약어(풀어 쓴 이름)".
-fn name_keys(name: &str, aliases: &Value) -> HashSet<String> {
+fn name_keys(name: &str, aliases: &[String]) -> HashSet<String> {
     let mut keys = HashSet::new();
-    for text in std::iter::once(name).chain(aliases.as_array().into_iter().flatten().filter_map(Value::as_str)) {
+    for text in std::iter::once(name).chain(aliases.iter().map(String::as_str)) {
         let mut parts = vec![text.to_owned()];
         if let (Some(open), Some(close)) = (text.find(['(', '（']), text.rfind([')', '）'])) {
             if open < close {
@@ -106,6 +106,107 @@ fn name_keys(name: &str, aliases: &Value) -> HashSet<String> {
     keys
 }
 
+#[derive(serde::Serialize)]
+struct MaterialGraph {
+    layer: &'static str,
+    concepts: Vec<knowledge::LowerConcept>,
+    relations: Vec<knowledge::LowerRelation>,
+    assertions: Vec<knowledge::LowerAssertion>,
+    sources: Vec<knowledge::LowerSource>,
+    units: Vec<()>,
+    hidden: Vec<()>,
+}
+
+#[derive(serde::Serialize)]
+struct ViewMerged<'a> {
+    id: &'a str,
+    name: &'a str,
+    definition: &'a str,
+    materials: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ViewConcept<'a> {
+    id: &'a str,
+    name: String,
+    aliases: Vec<String>,
+    definition: String,
+    original_definition: String,
+    edited: bool,
+    kind: &'a str,
+    kind_label: &'static str,
+    unit: Option<String>,
+    merged: Vec<ViewMerged<'a>>,
+    low_quality: bool,
+    materials: Vec<String>,
+    learned: Vec<knowledge::LowerEvidence>,
+}
+
+#[derive(serde::Serialize)]
+struct ViewRelation {
+    id: &'static str,
+    label: &'static str,
+    definition: &'static str,
+    directed: bool,
+    aliases: Vec<()>,
+}
+
+#[derive(serde::Serialize)]
+struct ViewLink {
+    id: String,
+    subject: String,
+    relation: String,
+    object: String,
+    condition: String,
+    negated: bool,
+    evidence: Vec<knowledge::LowerEvidence>,
+    basis: &'static str,
+    reason: String,
+    labels: Vec<String>,
+    sentence: String,
+}
+
+#[derive(serde::Serialize)]
+struct ViewUnit {
+    id: String,
+    name: String,
+    description: String,
+    position: i64,
+    concepts: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ViewSource {
+    material_id: String,
+    input_hash: String,
+    path: String,
+    immutable_path: String,
+    title: String,
+    stale: bool,
+    current: bool,
+    quality: Option<String>,
+    from_chat: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ViewRevision {
+    n: i64,
+    created_at: String,
+    summary: Value,
+}
+
+#[derive(serde::Serialize)]
+struct ViewGraph<'a> {
+    layer: &'static str,
+    concepts: Vec<ViewConcept<'a>>,
+    relations: Vec<ViewRelation>,
+    assertions: Vec<ViewLink>,
+    hidden: Vec<ViewLink>,
+    units: Vec<ViewUnit>,
+    sources: Vec<ViewSource>,
+    revision: Option<ViewRevision>,
+}
+
 pub(crate) fn latest_revision(c: &Connection, w: &str) -> Result<Option<i64>> {
     Ok(c.query_row("SELECT MAX(revision) FROM ont_revisions WHERE workspace=?1", [w], |r| r.get(0))?)
 }
@@ -118,29 +219,23 @@ fn members(c: &Connection, w: &str) -> Result<HashMap<String, String>> {
 /// organised, then the subject layer.
 pub(crate) fn graph(c: &Connection, root: &Path, w: &str) -> Result<Value> {
     if latest_revision(c, w)?.is_none() {
-        let mut lower = knowledge::lower_graph(c, root, w)?;
-        lower["layer"] = json!("material");
-        lower["units"] = json!([]);
-        lower["hidden"] = json!([]);
-        mark_origins(root, w, &mut lower["sources"])?;
-        return Ok(lower);
+        let lower = knowledge::lower_graph_data(c, root, w)?;
+        return Ok(serde_json::to_value(MaterialGraph {
+            layer: "material",
+            concepts: lower.concepts,
+            relations: lower.relations,
+            assertions: lower.assertions,
+            sources: lower.sources,
+            units: Vec::new(),
+            hidden: Vec::new(),
+        })?);
     }
     view(c, root, w)
-}
-/// Notes registered from study-assistant conversations are shown as the user's own questions.
-fn mark_origins(root: &Path, w: &str, sources: &mut Value) -> Result<()> {
-    let storage = crate::storage::connect(root)?;
-    let mut q = storage.prepare("SELECT id FROM documents WHERE workspace_id=?1 AND origin_kind IS NOT NULL AND deleted=0")?;
-    let from_chat: HashSet<String> = q.query_map([w], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for source in sources.as_array_mut().into_iter().flatten() {
-        source["from_chat"] = json!(source["material_id"].as_str().is_some_and(|id| from_chat.contains(id)));
-    }
-    Ok(())
 }
 /// Subject layer in the shape the map draws: concepts are groups of lower
 /// concepts, relations are the eight link kinds, assertions are links.
 pub(crate) fn view(c: &Connection, root: &Path, w: &str) -> Result<Value> {
-    let lower = knowledge::lower_graph(c, root, w)?;
+    let lower = knowledge::lower_graph_data(c, root, w)?;
     let members = members(c, w)?;
     let upper = |id: &str| members.get(id).cloned().unwrap_or_else(|| id.to_owned());
     let mut overrides = HashMap::new();
@@ -169,60 +264,71 @@ pub(crate) fn view(c: &Connection, root: &Path, w: &str) -> Result<Value> {
     }
     // Group lower concepts under their subject concept, representative first.
     let mut order = Vec::new();
-    let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
-    for concept in lower["concepts"].as_array().into_iter().flatten() {
-        let id = upper(concept["id"].as_str().unwrap_or(""));
+    let mut groups: HashMap<String, Vec<&knowledge::LowerConcept>> = HashMap::new();
+    for concept in &lower.concepts {
+        let id = upper(&concept.id);
         let group = groups.entry(id.clone()).or_insert_with(|| {
             order.push(id.clone());
             Vec::new()
         });
-        if concept["id"] == id.as_str() {
+        if concept.id == id {
             group.insert(0, concept);
         } else {
             group.push(concept);
         }
     }
-    let relation_kind: HashMap<&str, (&str, &str)> = lower["relations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| (r["id"].as_str().unwrap_or(""), (r["kind"].as_str().unwrap_or("related"), r["label"].as_str().unwrap_or(""))))
+    let relation_kind: HashMap<&str, (&str, &str)> = lower
+        .relations
+        .iter()
+        .map(|r| (r.id.as_str(), (r.kind.as_str(), r.label.as_str())))
         .collect();
     // Written links: the materials' claims, between subject concepts, by kind.
-    let mut written: BTreeMap<(String, String, String, String, bool), Value> = BTreeMap::new();
-    let mut learned: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut written: BTreeMap<(String, String, String, String, bool), ViewLink> = BTreeMap::new();
+    let mut learned: HashMap<String, Vec<knowledge::LowerEvidence>> = HashMap::new();
     // Materials each lower concept came from, so merged members can be told apart by source.
     let mut member_materials: HashMap<String, Vec<String>> = HashMap::new();
-    for a in lower["assertions"].as_array().into_iter().flatten() {
-        for raw in [&a["subject"], &a["object"]] {
-            let seen = member_materials.entry(raw.as_str().unwrap_or("").to_owned()).or_default();
-            for m in a["evidence"].as_array().into_iter().flatten().filter_map(|e| e["material_id"].as_str()) {
-                if !seen.iter().any(|x| x == m) {
-                    seen.push(m.to_owned());
+    for a in &lower.assertions {
+        for raw in [&a.subject, &a.object] {
+            let seen = member_materials.entry(raw.clone()).or_default();
+            for ev in &a.evidence {
+                if !seen.iter().any(|x| x == &ev.material_id) {
+                    seen.push(ev.material_id.clone());
                 }
             }
         }
-        let (s, o) = (upper(a["subject"].as_str().unwrap_or("")), upper(a["object"].as_str().unwrap_or("")));
+        let (s, o) = (upper(&a.subject), upper(&a.object));
         for id in [&s, &o] {
-            learned.entry(id.clone()).or_default().extend(a["evidence"].as_array().cloned().unwrap_or_default());
+            learned.entry(id.clone()).or_default().extend(a.evidence.iter().cloned());
         }
         if s == o {
             continue;
         }
-        let (kind, label) = relation_kind.get(a["relation"].as_str().unwrap_or("")).copied().unwrap_or(("related", ""));
+        let (kind, label) = relation_kind.get(a.relation.as_str()).copied().unwrap_or(("related", ""));
         let (s, o) = if !directed(kind) && s > o { (o, s) } else { (s, o) };
-        let key = (s.clone(), o.clone(), kind.to_owned(), a["condition"].as_str().unwrap_or("").to_owned(), a["negated"] == true);
-        let entry = written.entry(key).or_insert_with(|| json!({"id":a["id"],"subject":s,"relation":kind,"object":o,"condition":a["condition"],"negated":a["negated"],"evidence":[],"basis":"written","reason":"","labels":[]}));
-        entry["evidence"].as_array_mut().unwrap().extend(a["evidence"].as_array().cloned().unwrap_or_default());
-        if !label.is_empty() && !entry["labels"].as_array().unwrap().iter().any(|l| l == label) {
-            entry["labels"].as_array_mut().unwrap().push(json!(label));
+        let key = (s.clone(), o.clone(), kind.to_owned(), a.condition.clone(), a.negated);
+        let entry = written.entry(key).or_insert_with(|| ViewLink {
+            id: a.id.clone(),
+            subject: s,
+            relation: kind.to_owned(),
+            object: o,
+            condition: a.condition.clone(),
+            negated: a.negated,
+            evidence: Vec::new(),
+            basis: "written",
+            reason: String::new(),
+            labels: Vec::new(),
+            sentence: String::new(),
+        });
+        entry.evidence.extend(a.evidence.iter().cloned());
+        if !label.is_empty() && !entry.labels.iter().any(|l| l == label) {
+            entry.labels.push(label.to_owned());
         }
     }
     let mut links = Vec::new();
     let mut hidden_links = Vec::new();
     let mut taken = HashSet::new();
     for link in written.into_values() {
-        let key = (link["subject"].as_str().unwrap().to_owned(), link["object"].as_str().unwrap().to_owned(), link["relation"].as_str().unwrap().to_owned());
+        let key = (link.subject.clone(), link.object.clone(), link.relation.clone());
         taken.insert(key.clone());
         if hidden.contains(&key) { hidden_links.push(link) } else { links.push(link) }
     }
@@ -236,89 +342,150 @@ pub(crate) fn view(c: &Connection, root: &Path, w: &str) -> Result<Value> {
         if s == o || !groups.contains_key(&s) || !groups.contains_key(&o) || !taken.insert((s.clone(), o.clone(), kind.clone())) {
             continue;
         }
-        let link = json!({"id":id,"subject":s,"relation":kind,"object":o,"condition":condition,"negated":negated,"evidence":[],"basis":"inferred","reason":reason,"labels":[]});
+        let link = ViewLink {
+            id,
+            subject: s.clone(),
+            relation: kind.clone(),
+            object: o.clone(),
+            condition,
+            negated,
+            evidence: Vec::new(),
+            basis: "inferred",
+            reason,
+            labels: Vec::new(),
+            sentence: String::new(),
+        };
         if hidden.contains(&(s, o, kind)) { hidden_links.push(link) } else { links.push(link) }
     }
     let mut units = Vec::new();
     let mut q = c.prepare("SELECT id,name,description,position FROM ont_units WHERE workspace=?1 ORDER BY position")?;
     for row in q.query_map([w], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))? {
         let (id, name, description, position) = row?;
-        units.push(json!({"id":id,"name":name,"description":description,"position":position,"concepts":0}));
+        units.push(ViewUnit { id, name, description, position, concepts: 0 });
     }
     let mut concepts = Vec::new();
     for id in &order {
         let group = &groups[id];
         let first = group[0];
         let over = overrides.get(id);
-        let name = over.map(|o| o.0.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| first["name"].as_str().unwrap_or("").to_owned());
-        let original = over.map(|o| o.1.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| first["definition"].as_str().unwrap_or("").to_owned());
+        let name = over.map(|o| o.0.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| first.name.clone());
+        let original = over.map(|o| o.1.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| first.definition.clone());
         let edited = notes.get(id).filter(|d| !d.is_empty() && **d != original);
         let definition = edited.cloned().unwrap_or_else(|| original.clone());
         let mut aliases: Vec<String> = Vec::new();
         for member in group {
-            for text in std::iter::once(member["name"].as_str().unwrap_or("")).chain(member["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
+            for text in std::iter::once(member.name.as_str()).chain(member.aliases.iter().map(String::as_str)) {
                 if text != name && !text.is_empty() && !aliases.iter().any(|a| a == text) {
                     aliases.push(text.to_owned());
                 }
             }
         }
-        let unit = over.and_then(|o| o.2.clone()).filter(|u| units.iter().any(|x| x["id"] == u.as_str()));
-        if let Some(entry) = unit.as_ref().and_then(|u| units.iter_mut().find(|x| x["id"] == u.as_str())) {
-            entry["concepts"] = json!(entry["concepts"].as_u64().unwrap_or(0) + 1);
+        let unit = over.and_then(|o| o.2.clone()).filter(|u| units.iter().any(|x| x.id == *u));
+        if let Some(entry) = unit.as_ref().and_then(|u| units.iter_mut().find(|x| x.id == *u)) {
+            entry.concepts += 1;
         }
         // One place is listed once however many statements cite it.
         let mut evidence = learned.remove(id).unwrap_or_default();
         let mut places = HashSet::new();
-        evidence.retain(|e| places.insert((e["material_id"].to_string(), e["locator"].to_string(), e["quote"].to_string())));
-        let materials: Vec<&str> = {
-            let mut seen = Vec::new();
+        evidence.retain(|e| places.insert((e.material_id.clone(), e.locator.clone(), e.quote.clone())));
+        let materials: Vec<String> = {
+            let mut seen: Vec<String> = Vec::new();
             for e in &evidence {
-                if let Some(m) = e["material_id"].as_str() {
-                    if !seen.contains(&m) {
-                        seen.push(m);
-                    }
+                if !seen.contains(&e.material_id) {
+                    seen.push(e.material_id.clone());
                 }
             }
             seen
         };
-        let low = !materials.is_empty() && materials.iter().all(|m| quality.get(*m).is_some_and(|q| q == "low"));
-        let merged: Vec<Value> = group.iter().filter(|m| m["id"] != id.as_str()).map(|m| json!({"id":m["id"],"name":m["name"],"definition":m["definition"],"materials":member_materials.get(m["id"].as_str().unwrap_or("")).cloned().unwrap_or_default()})).collect();
-        concepts.push(json!({"id":id,"name":name,"aliases":aliases,"definition":definition,"original_definition":original,"edited":edited.is_some(),"kind":first["kind"],"kind_label":concept_kind_label(first["kind"].as_str().unwrap_or("")),"unit":unit,"merged":merged,"low_quality":low,"materials":materials,"learned":evidence}));
+        let low = !materials.is_empty() && materials.iter().all(|m| quality.get(m).is_some_and(|q| q == "low"));
+        let merged: Vec<ViewMerged> = group
+            .iter()
+            .filter(|m| m.id != *id)
+            .map(|m| ViewMerged {
+                id: &m.id,
+                name: &m.name,
+                definition: &m.definition,
+                materials: member_materials.get(&m.id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        concepts.push(ViewConcept {
+            id,
+            name,
+            aliases,
+            definition,
+            original_definition: original,
+            edited: edited.is_some(),
+            kind: &first.kind,
+            kind_label: concept_kind_label(&first.kind),
+            unit,
+            merged,
+            low_quality: low,
+            materials,
+            learned: evidence,
+        });
     }
-    concepts.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    concepts.sort_by(|a, b| a.name.cmp(&b.name));
     // Each link carries its sentence so the card and the export read it the same way.
-    let names: std::collections::HashMap<String, String> =
-        concepts.iter().map(|c| (c["id"].as_str().unwrap_or("").to_owned(), c["name"].as_str().unwrap_or("").to_owned())).collect();
+    let names: std::collections::HashMap<&str, &str> =
+        concepts.iter().map(|c| (c.id, c.name.as_str())).collect();
     for link in links.iter_mut().chain(hidden_links.iter_mut()) {
-        let name = |key: &str| names.get(link[key].as_str().unwrap_or("")).cloned().unwrap_or_default();
-        let sentence = link_sentence(link["relation"].as_str().unwrap_or(""), &name("subject"), &name("object"), link["negated"] == true);
-        link["sentence"] = json!(sentence);
+        let subj = names.get(link.subject.as_str()).copied().unwrap_or("");
+        let obj = names.get(link.object.as_str()).copied().unwrap_or("");
+        link.sentence = link_sentence(&link.relation, subj, obj, link.negated);
     }
-    let relations: Vec<Value> = LINK_KINDS
+    let relations: Vec<ViewRelation> = LINK_KINDS
         .iter()
-        .filter(|k| links.iter().any(|l| l["relation"] == **k))
-        .map(|k| json!({"id":k,"label":link_label(k),"definition":link_reading(k),"directed":directed(k),"aliases":[]}))
+        .filter(|k| links.iter().any(|l| l.relation == **k))
+        .map(|k| ViewRelation {
+            id: k,
+            label: link_label(k),
+            definition: link_reading(k),
+            directed: directed(k),
+            aliases: Vec::new(),
+        })
         .collect();
-    let mut sources = lower["sources"].clone();
-    for source in sources.as_array_mut().into_iter().flatten() {
-        let q = source["material_id"].as_str().and_then(|m| quality.get(m)).cloned();
-        source["quality"] = json!(q);
-    }
+    let sources: Vec<ViewSource> = lower
+        .sources
+        .into_iter()
+        .map(|s| {
+            let q = quality.get(&s.material_id).cloned();
+            ViewSource {
+                material_id: s.material_id,
+                input_hash: s.input_hash,
+                path: s.path,
+                immutable_path: s.immutable_path,
+                title: s.title,
+                stale: s.stale,
+                current: s.current,
+                quality: q,
+                from_chat: s.from_chat,
+            }
+        })
+        .collect();
     let revision = c.query_row("SELECT revision,created_at,summary FROM ont_revisions WHERE workspace=?1 ORDER BY revision DESC LIMIT 1", [w], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    }).optional()?;
-    mark_origins(root, w, &mut sources)?;
-    Ok(json!({
-        "layer":"subject","concepts":concepts,"relations":relations,"assertions":links,"hidden":hidden_links,"units":units,"sources":sources,
-        "revision":revision.map(|(n, at, summary)| json!({"n":n,"created_at":at,"summary":serde_json::from_str::<Value>(&summary).unwrap_or(Value::Null)})),
-    }))
+    }).optional()?.map(|(n, at, summary)| ViewRevision {
+        n,
+        created_at: at,
+        summary: serde_json::from_str::<Value>(&summary).unwrap_or(Value::Null),
+    });
+    Ok(serde_json::to_value(ViewGraph {
+        layer: "subject",
+        concepts,
+        relations,
+        assertions: links,
+        hidden: hidden_links,
+        units,
+        sources,
+        revision,
+    })?)
 }
 
 // ── Aligning concepts ────────────────────────────────────────────────────
 /// Pairs of lower concepts from different groups whose names overlap, each with
 /// one evidence sentence. The user's "keep these apart" corrections are skipped.
 pub(crate) fn align_candidates(c: &Connection, root: &Path, w: &str) -> Result<Vec<Value>> {
-    let lower = knowledge::lower_graph(c, root, w)?;
+    let lower = knowledge::lower_graph_data(c, root, w)?;
     let members = members(c, w)?;
     let upper = |id: &str| members.get(id).cloned().unwrap_or_else(|| id.to_owned());
     let mut apart = HashSet::new();
@@ -327,36 +494,35 @@ pub(crate) fn align_candidates(c: &Connection, root: &Path, w: &str) -> Result<V
         apart.insert(row?);
     }
     let mut quote: HashMap<&str, &str> = HashMap::new();
-    for a in lower["assertions"].as_array().into_iter().flatten() {
-        let text = a["evidence"].as_array().into_iter().flatten().filter_map(|e| e["quote"].as_str()).find(|q| !q.is_empty());
+    for a in &lower.assertions {
+        let text = a.evidence.iter().map(|e| e.quote.as_str()).find(|q| !q.is_empty());
         if let Some(text) = text {
-            for id in [a["subject"].as_str(), a["object"].as_str()].into_iter().flatten() {
+            for id in [a.subject.as_str(), a.object.as_str()] {
                 quote.entry(id).or_insert(text);
             }
         }
     }
-    let concepts: Vec<&Value> = lower["concepts"].as_array().into_iter().flatten().collect();
+    let concepts = &lower.concepts;
     let mut index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, concept) in concepts.iter().enumerate() {
-        for key in name_keys(concept["name"].as_str().unwrap_or(""), &concept["aliases"]) {
+        for key in name_keys(&concept.name, &concept.aliases) {
             index.entry(key).or_default().push(i);
         }
     }
-    let describe = |v: &Value| {
-        let id = v["id"].as_str().unwrap_or("");
-        json!({"id":id,"name":v["name"],"aliases":v["aliases"],"definition":v["definition"],"evidence":quote.get(id).map(|q| q.chars().take(300).collect::<String>()).unwrap_or_default()})
+    let describe = |v: &knowledge::LowerConcept| {
+        json!({"id":v.id,"name":v.name,"aliases":v.aliases,"definition":v.definition,"evidence":quote.get(v.id.as_str()).map(|q| q.chars().take(300).collect::<String>()).unwrap_or_default()})
     };
     let mut seen = HashSet::new();
     let mut pairs = Vec::new();
     for list in index.values() {
         for (n, &i) in list.iter().enumerate() {
             for &j in &list[n + 1..] {
-                let (a, b) = (concepts[i]["id"].as_str().unwrap_or(""), concepts[j]["id"].as_str().unwrap_or(""));
+                let (a, b) = (concepts[i].id.as_str(), concepts[j].id.as_str());
                 let (a, b, i, j) = if a <= b { (a, b, i, j) } else { (b, a, j, i) };
                 if upper(a) == upper(b) || apart.contains(&(a.to_owned(), b.to_owned())) || !seen.insert((a, b)) {
                     continue;
                 }
-                pairs.push(json!({"pair":format!("p{}", pairs.len() + 1),"a":describe(concepts[i]),"b":describe(concepts[j])}));
+                pairs.push(json!({"pair":format!("p{}", pairs.len() + 1),"a":describe(&concepts[i]),"b":describe(&concepts[j])}));
             }
         }
     }
@@ -655,17 +821,21 @@ pub(crate) fn remove_deleted_links(c: &Connection, w: &str) -> Result<()> {
 
 pub fn handle(root: &Path, req: &Value) -> Result<Value> {
     let w = req["workspace_id"].as_str().context("workspace_id가 필요합니다")?;
-    let c = knowledge::db(root)?;
+    let mut c = knowledge::db_pooled(root)?;
     match req["op"].as_str().unwrap_or("") {
         "ontology.cleanup.review" => cleanup::review(root,w,req),
         "ontology.cleanup.preview" => cleanup::change(root,&c,w,req,false),
         "ontology.cleanup.delete" => cleanup::change(root,&c,w,req,true),
         "ontology.status" => {
-            let materials = material_states(&c, root, w)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let materials = material_states(&tx, root, w)?;
+            let rev = latest_revision(&tx, w)?;
+            let guide = guidance(&tx, w)?;
+            tx.commit()?;
             Ok(json!({
-                "organised":latest_revision(&c, w)?.is_some(),"revision":latest_revision(&c, w)?,
+                "organised":rev.is_some(),"revision":rev,
                 "needs":materials.iter().filter(|m| m["state"] != "organised").count(),
-                "materials":materials,"guidance":guidance(&c, w)?,
+                "materials":materials,"guidance":guide,
             }))
         }
         "ontology.link.delete" => {

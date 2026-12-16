@@ -143,7 +143,20 @@ CREATE TABLE IF NOT EXISTS ont_material_state(workspace TEXT NOT NULL, material_
 CREATE TABLE IF NOT EXISTS ont_hidden(workspace TEXT NOT NULL, subject TEXT NOT NULL, object TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(workspace,subject,object,kind));
 CREATE TABLE IF NOT EXISTS ont_corrections(workspace TEXT NOT NULL, a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(workspace,a,b));
 CREATE TABLE IF NOT EXISTS ont_guidance(workspace TEXT PRIMARY KEY, text TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS ont_notes(workspace TEXT NOT NULL, concept_id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY(workspace,concept_id));";
+CREATE TABLE IF NOT EXISTS ont_notes(workspace TEXT NOT NULL, concept_id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY(workspace,concept_id));
+CREATE INDEX IF NOT EXISTS idx_concepts_workspace ON concepts(workspace);
+CREATE INDEX IF NOT EXISTS idx_relations_workspace ON relations(workspace);
+CREATE INDEX IF NOT EXISTS idx_assertions_workspace ON assertions(workspace);
+CREATE INDEX IF NOT EXISTS idx_assertions_subject ON assertions(subject);
+CREATE INDEX IF NOT EXISTS idx_assertions_object ON assertions(object);
+CREATE INDEX IF NOT EXISTS idx_assertions_relation ON assertions(relation);
+CREATE INDEX IF NOT EXISTS idx_supports_ws_mat ON supports(workspace, material_id);
+CREATE INDEX IF NOT EXISTS idx_supports_mat ON supports(material_id);
+CREATE INDEX IF NOT EXISTS idx_supports_assertion ON supports(assertion_id);
+CREATE INDEX IF NOT EXISTS idx_analyses_ws_mat ON analyses(workspace, material_id);
+CREATE INDEX IF NOT EXISTS idx_ont_members_ws_concept ON ont_members(workspace, concept_id);
+CREATE INDEX IF NOT EXISTS idx_ont_links_ws_subj ON ont_links(workspace, subject);
+CREATE INDEX IF NOT EXISTS idx_ont_links_ws_obj ON ont_links(workspace, object);";
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -154,20 +167,52 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
 fn has_table(c: &Connection, name: &str) -> Result<bool> {
     Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [name], |r| r.get(0))?)
 }
+fn configure_knowledge(c: &Connection) -> Result<()> {
+    c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.execute_batch("PRAGMA foreign_keys=ON;")?;
+    Ok(())
+}
+
+pub(crate) fn db_pooled(root: &Path) -> Result<crate::engine::PooledConn> {
+    fs::create_dir_all(root)?;
+    let path = root.join("knowledge.sqlite");
+    let backup = root.join("knowledge.before-subject-layer.sqlite");
+    crate::engine::checkout(
+        root,
+        crate::engine::DbKind::Knowledge,
+        &path,
+        configure_knowledge,
+        |c| {
+            // Keep one copy of a database from before the subject layer, made the first
+            // time the new tables are added to it.
+            if !backup.exists() && has_table(c, "concepts")? && !has_table(c, "ont_revisions")? {
+                c.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+            }
+            c.execute_batch("PRAGMA journal_mode=WAL;")?;
+            c.execute_batch(SCHEMA)?;
+            Ok(())
+        },
+    )
+}
+
 pub(crate) fn db(root: &Path) -> Result<Connection> {
     fs::create_dir_all(root)?;
     let path = root.join("knowledge.sqlite");
-    // Keep one copy of a database from before the subject layer, made the first
-    // time the new tables are added to it.
     let backup = root.join("knowledge.before-subject-layer.sqlite");
-    if path.is_file() && !backup.exists() {
-        let c = Connection::open(&path)?;
-        c.busy_timeout(std::time::Duration::from_secs(10))?;
-        if has_table(&c, "concepts")? && !has_table(&c, "ont_revisions")? {
-            c.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
-        }
-    }
-    open(&path)
+    crate::engine::open_cached(
+        root,
+        crate::engine::DbKind::Knowledge,
+        &path,
+        configure_knowledge,
+        |c| {
+            if !backup.exists() && has_table(c, "concepts")? && !has_table(c, "ont_revisions")? {
+                c.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+            }
+            c.execute_batch("PRAGMA journal_mode=WAL;")?;
+            c.execute_batch(SCHEMA)?;
+            Ok(())
+        },
+    )
 }
 pub fn handle(root: &Path, request: &Value) -> Result<Value> {
     match required(request, "op")? {
@@ -829,7 +874,7 @@ fn apply(root: &Path, v: &Value) -> Result<Value> {
     if checked.analysis.assertions.is_empty() {
         bail!("근거가 있는 관계를 추출하지 못했습니다. 빈 지도는 성공으로 반영하지 않습니다.");
     }
-    let mut c = db(root)?;
+    let mut c = db_pooled(root)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let previous:Option<i32>=tx.query_row("SELECT 1 FROM sources WHERE workspace=?1 AND material_id=?2 AND input_hash=?3 AND current=1",params![w,material,hash],|r|r.get(0)).optional()?;
     if previous.is_some() && v["force"] != true {
@@ -978,7 +1023,7 @@ fn prune(c: &Connection) -> Result<()> {
     Ok(())
 }
 fn remove_source(root: &Path, id: &str) -> Result<Value> {
-    let mut c = db(root)?;
+    let mut c = db_pooled(root)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let workspaces: Vec<String> = tx.prepare("SELECT DISTINCT workspace FROM sources WHERE material_id=?1")?
         .query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -992,54 +1037,197 @@ fn remove_source(root: &Path, id: &str) -> Result<Value> {
     tx.commit()?;
     Ok(json!({"removed_evidence":removed,"material_id":id}))
 }
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerSource {
+    pub(crate) material_id: String,
+    pub(crate) input_hash: String,
+    pub(crate) path: String,
+    pub(crate) immutable_path: String,
+    pub(crate) title: String,
+    pub(crate) stale: bool,
+    pub(crate) current: bool,
+    pub(crate) from_chat: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerConcept {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) definition: String,
+    pub(crate) kind: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerRelation {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) definition: String,
+    pub(crate) directed: bool,
+    pub(crate) kind: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerEvidence {
+    pub(crate) material_id: String,
+    pub(crate) input_hash: String,
+    pub(crate) locator: Locator,
+    pub(crate) quote: String,
+    pub(crate) immutable_path: Option<String>,
+    pub(crate) image_path: Option<String>,
+    pub(crate) region: Option<Vec<f64>>,
+    pub(crate) stale: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerAssertion {
+    pub(crate) id: String,
+    pub(crate) subject: String,
+    pub(crate) relation: String,
+    pub(crate) object: String,
+    pub(crate) condition: String,
+    pub(crate) negated: bool,
+    pub(crate) evidence: Vec<LowerEvidence>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LowerData {
+    pub(crate) concepts: Vec<LowerConcept>,
+    pub(crate) relations: Vec<LowerRelation>,
+    pub(crate) assertions: Vec<LowerAssertion>,
+    pub(crate) sources: Vec<LowerSource>,
+}
+
 fn get_graph(root: &Path, w: &str) -> Result<Value> {
     // Recover an interruption after storage tombstoned a document but before graph cleanup.
     // A missing/unreadable filesystem path is NOT a deletion and retains its evidence.
-    if root.join("storage.sqlite").exists() {
-        let storage = Connection::open_with_flags(
-            root.join("storage.sqlite"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let mut q =
-            storage.prepare("SELECT id FROM documents WHERE workspace_id=?1 AND deleted=1")?;
-        let deleted = q
-            .query_map([w], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for id in deleted {
-            remove_source(root, &id)?;
+    let mut c = db_pooled(root)?;
+    let to_remove = {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let known: HashSet<String> = {
+            let mut q = tx.prepare(
+                "SELECT material_id FROM sources WHERE workspace=?1
+                 UNION
+                 SELECT material_id FROM ont_material_state WHERE workspace=?1",
+            )?;
+            let rows = q.query_map([w], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<HashSet<_>, _>>()?
+        };
+        let mut stale_deleted = Vec::new();
+        if !known.is_empty() && root.join("storage.sqlite").exists() {
+            let mut storage = crate::storage::connect_pooled(root)?;
+            let stx = storage.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let mut q = stx.prepare("SELECT id FROM documents WHERE workspace_id=?1 AND deleted=1")?;
+            for row in q.query_map([w], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if known.contains(&id) {
+                    stale_deleted.push(id);
+                }
+            }
+            drop(q);
+            stx.commit()?;
         }
+        if stale_deleted.is_empty() {
+            let graph = crate::ontology::graph(&tx, root, w)?;
+            tx.commit()?;
+            return Ok(graph);
+        }
+        stale_deleted
+    };
+    drop(c);
+    for id in to_remove {
+        remove_source(root, &id)?;
     }
-    let c = db(root)?;
-    crate::ontology::graph(&c, root, w)
+    let mut c = db_pooled(root)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let graph = crate::ontology::graph(&tx, root, w)?;
+    tx.commit()?;
+    Ok(graph)
 }
+
 /// What the materials say, one concept per (name, definition): the map of a
 /// subject that has not been organised, and the input of the subject layer.
-pub(crate) fn lower_graph(c: &Connection, root: &Path, w: &str) -> Result<Value> {
-    let mut concepts = Vec::new();
-    let mut relations = Vec::new();
-    let mut assertions = Vec::new();
-    let mut sources = Vec::new();
+pub(crate) fn lower_graph_data(c: &Connection, root: &Path, w: &str) -> Result<LowerData> {
+    let source_rows: Vec<(String, String, String, String, bool)> = {
+        let mut q = c.prepare("SELECT material_id,input_hash,path,title,current FROM sources WHERE workspace=?1 ORDER BY title")?;
+        let rows = q.query_map([w], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let mut current_hashes: HashMap<String, Option<String>> = HashMap::new();
+    let mut from_chat_map: HashMap<String, bool> = HashMap::new();
+    if !source_rows.is_empty() {
+        let (ws_base, doc_map) = crate::storage::batch_workspace_sources(root, w)?;
+        let mut needs_refresh = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for (id, _, _, _, _) in &source_rows {
+            if !seen_ids.insert(id.as_str()) {
+                continue;
+            }
+            let Some(row) = doc_map.get(id) else {
+                current_hashes.insert(id.clone(), None);
+                from_chat_map.insert(id.clone(), false);
+                continue;
+            };
+            from_chat_map.insert(id.clone(), row.from_chat);
+            let Some(rel_path) = row.path.as_deref() else {
+                current_hashes.insert(id.clone(), Some(row.hash.clone()));
+                continue;
+            };
+            let stat_ok = ws_base.as_ref().is_some_and(|b| {
+                let Ok(rel) = crate::storage::relative(rel_path) else {
+                    return false;
+                };
+                let p = b.join(rel);
+                if crate::storage::ensure_no_symlink(b, &p).is_err() {
+                    return false;
+                }
+                fs::symlink_metadata(&p).is_ok_and(|m| {
+                    m.is_file() && row.stat.matches(&m) && !row.hash.is_empty()
+                })
+            });
+            if stat_ok {
+                current_hashes.insert(id.clone(), Some(row.hash.clone()));
+            } else {
+                needs_refresh.push(id.clone());
+            }
+        }
+        if !needs_refresh.is_empty() {
+            let refreshed = crate::storage::refresh_source_hashes(root, &needs_refresh)?;
+            for id in needs_refresh {
+                current_hashes.insert(id.clone(), refreshed.get(&id).cloned());
+            }
+        }
+    }
+
     let mut stale = HashMap::new();
     let mut immutable_paths = HashMap::new();
-    let mut q=c.prepare("SELECT material_id,input_hash,path,title,current FROM sources WHERE workspace=?1 ORDER BY title")?;
-    for row in q.query_map([w], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, bool>(4)?,
-        ))
-    })? {
-        let (id, hash, path, title, current) = row?;
-        let outdated = match crate::storage::handle(root, &json!({"op":"source.get","id":id})) {
-            Ok(src) => src["hash"].as_str() != Some(&hash),
-            Err(_) => true,
-        };
+    let mut sources = Vec::with_capacity(source_rows.len());
+    for (id, hash, path, title, current) in source_rows {
+        let outdated = current_hashes
+            .get(&id)
+            .and_then(|h| h.as_deref())
+            != Some(hash.as_str());
+        let from_chat = *from_chat_map.get(&id).unwrap_or(&false);
         stale.insert((id.clone(), hash.clone()), outdated);
         immutable_paths.insert((id.clone(), hash.clone()), path.clone());
-        sources.push(json!({"material_id":id,"input_hash":hash,"path":path,"immutable_path":path,"title":title,"stale":outdated,"current":current}));
+        sources.push(LowerSource {
+            material_id: id,
+            input_hash: hash,
+            path: path.clone(),
+            immutable_path: path,
+            title,
+            stale: outdated,
+            current,
+            from_chat,
+        });
     }
+
+    let mut concepts = Vec::new();
     let mut q = c.prepare(
         "SELECT id,name,aliases,definition,(SELECT kind FROM concept_kinds WHERE concept_id=concepts.id) FROM concepts WHERE workspace=?1 ORDER BY name",
     )?;
@@ -1053,9 +1241,19 @@ pub(crate) fn lower_graph(c: &Connection, root: &Path, w: &str) -> Result<Value>
         ))
     })? {
         let (id, name, aliases, definition, kind) = row?;
-        concepts.push(json!({"id":id,"name":name,"aliases":serde_json::from_str::<Value>(&aliases)?,"definition":definition,"kind":kind.unwrap_or_else(||"concept".into())}));
+        concepts.push(LowerConcept {
+            id,
+            name,
+            aliases: serde_json::from_str(&aliases)?,
+            definition,
+            kind: kind.unwrap_or_else(|| "concept".into()),
+        });
     }
-    let mut q=c.prepare("SELECT id,label,aliases,definition,directed,(SELECT kind FROM relation_kinds WHERE relation_id=relations.id) FROM relations WHERE workspace=?1 ORDER BY label")?;
+
+    let mut relations = Vec::new();
+    let mut q = c.prepare(
+        "SELECT id,label,aliases,definition,directed,(SELECT kind FROM relation_kinds WHERE relation_id=relations.id) FROM relations WHERE workspace=?1 ORDER BY label",
+    )?;
     for row in q.query_map([w], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1067,10 +1265,54 @@ pub(crate) fn lower_graph(c: &Connection, root: &Path, w: &str) -> Result<Value>
         ))
     })? {
         let (id, label, aliases, definition, directed, kind) = row?;
-        relations.push(json!({"id":id,"label":label,"aliases":serde_json::from_str::<Value>(&aliases)?,"definition":definition,"directed":directed,"kind":kind.unwrap_or_else(||"related".into())}));
+        relations.push(LowerRelation {
+            id,
+            label,
+            aliases: serde_json::from_str(&aliases)?,
+            definition,
+            directed,
+            kind: kind.unwrap_or_else(|| "related".into()),
+        });
     }
-    let mut q=c.prepare("SELECT id,subject,relation,object,condition,negated FROM assertions WHERE workspace=?1 ORDER BY id")?;
-    let mut eq=c.prepare("SELECT material_id,input_hash,locator,quote,image_path,region FROM supports WHERE assertion_id=?1 ORDER BY material_id")?;
+
+    let mut evidence_by_assertion: HashMap<String, Vec<LowerEvidence>> = HashMap::new();
+    let mut eq = c.prepare(
+        "SELECT assertion_id,material_id,input_hash,locator,quote,image_path,region FROM supports WHERE workspace=?1 ORDER BY assertion_id,material_id",
+    )?;
+    for ev in eq.query_map([w], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })? {
+        let (assertion_id, material, hash, locator, quote, image_path, region) = ev?;
+        let key = (material.clone(), hash.clone());
+        let outdated = *stale.get(&key).unwrap_or(&true);
+        let immutable_path = immutable_paths.get(&key).cloned();
+        evidence_by_assertion
+            .entry(assertion_id)
+            .or_default()
+            .push(LowerEvidence {
+                material_id: material,
+                input_hash: hash,
+                locator: serde_json::from_str(&locator)?,
+                quote,
+                immutable_path,
+                image_path,
+                region: region.map(|x| serde_json::from_str(&x)).transpose()?,
+                stale: outdated,
+            });
+    }
+
+    let mut assertions = Vec::new();
+    let mut q = c.prepare(
+        "SELECT id,subject,relation,object,condition,negated FROM assertions WHERE workspace=?1 ORDER BY id",
+    )?;
     for row in q.query_map([w], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1082,27 +1324,29 @@ pub(crate) fn lower_graph(c: &Connection, root: &Path, w: &str) -> Result<Value>
         ))
     })? {
         let (id, subject, relation, object, condition, negated) = row?;
-        let mut evidence = Vec::new();
-        for ev in eq.query_map([&id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })? {
-            let (material, hash, locator, quote, image_path, region) = ev?;
-            let outdated = *stale
-                .get(&(material.clone(), hash.clone()))
-                .unwrap_or(&true);
-            let immutable_path = immutable_paths.get(&(material.clone(), hash.clone()));
-            evidence.push(json!({"material_id":material,"input_hash":hash,"locator":serde_json::from_str::<Value>(&locator)?,"quote":quote,"immutable_path":immutable_path,"image_path":image_path,"region":region.map(|x|serde_json::from_str::<Value>(&x)).transpose()?,"stale":outdated}));
-        }
-        assertions.push(json!({"id":id,"subject":subject,"relation":relation,"object":object,"condition":condition,"negated":negated,"evidence":evidence}));
+        let evidence = evidence_by_assertion.remove(&id).unwrap_or_default();
+        assertions.push(LowerAssertion {
+            id,
+            subject,
+            relation,
+            object,
+            condition,
+            negated,
+            evidence,
+        });
     }
-    Ok(json!({"concepts":concepts,"relations":relations,"assertions":assertions,"sources":sources}))
+
+    Ok(LowerData {
+        concepts,
+        relations,
+        assertions,
+        sources,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn lower_graph(c: &Connection, root: &Path, w: &str) -> Result<Value> {
+    Ok(serde_json::to_value(lower_graph_data(c, root, w)?)?)
 }
 
 #[cfg(test)]

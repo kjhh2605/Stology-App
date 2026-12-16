@@ -510,8 +510,14 @@ fn save_note(root: &Path, w: &str, title: &str, body: &str, suggestion: &str, ki
     }
     bail!("같은 이름의 노트가 있어 저장하지 못했어요. 제목을 바꿔 다시 등록해 주세요.")
 }
-fn status(root: &Path, c: &Connection, w: &str) -> Result<Value> {
-    let notice = kick(root, c)?;
+pub(crate) fn has_pending_batches(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM distill_batches WHERE state IN ('queued','running','yielding') OR (automatic=1 AND state IN ('failed','limit')))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+fn status_read(root: &Path, c: &Connection, w: &str, notice: Option<String>) -> Result<Value> {
     let mode = mode(root);
     let mut q = c.prepare("SELECT id,state,title,body,kind,concepts,snapshot,repeats,signal,automatic,seen,provider,model,created,updated FROM suggestions WHERE workspace=?1 AND state IN ('candidate','draft') ORDER BY state='candidate',updated DESC")?;
     let suggestions: Vec<Value> = q
@@ -543,6 +549,20 @@ fn status(root: &Path, c: &Connection, w: &str) -> Result<Value> {
         "unseen":suggestions.iter().any(|s| s["seen"] == false),"notice":notice,"error":failed,"intro_seen":intro_seen,
     }))
 }
+fn status(root: &Path, c: &mut Connection, w: &str) -> Result<Value> {
+    let pending = {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        if !has_pending_batches(&tx)? {
+            let res = status_read(root, &tx, w, None)?;
+            tx.commit()?;
+            return Ok(res);
+        }
+        tx.commit()?;
+        true
+    };
+    let notice = if pending { kick(root, c)? } else { None };
+    status_read(root, c, w, notice)
+}
 fn suggestion(c: &Connection, id: &str) -> Result<(String, String, String, String, String, Option<String>, String)> {
     c.query_row("SELECT workspace,provider,state,title,body,question_group,snapshot FROM suggestions WHERE id=?1", [id], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
@@ -559,23 +579,23 @@ fn turn(c: &Connection, id: &str) -> Result<(String, String, Turn)> {
     Ok((w, provider, found))
 }
 pub fn handle(root: &Path, req: &Value) -> Result<Value> {
-    let c = chat::db(root)?;
+    let mut c = chat::db_pooled(root)?;
     if req["op"].as_str().is_some_and(|op| op.starts_with("distill.conversation.")) {
         return conversation::handle(root, &c, req);
     }
     let text = |name: &str| req[name].as_str().with_context(|| format!("{name}이 필요합니다"));
     match req["op"].as_str().unwrap_or("") {
-        "distill.status" => status(root, &c, text("workspace_id")?),
+        "distill.status" => status(root, &mut c, text("workspace_id")?),
         "distill.scan" => {
             scan(root, &c, text("workspace_id")?, text("provider")?)?;
-            status(root, &c, text("workspace_id")?)
+            status(root, &mut c, text("workspace_id")?)
         }
         // The conversation went quiet, the subject changed, or a new conversation begins.
         "distill.flush" => {
             let (w, provider) = (text("workspace_id")?, text("provider")?);
             scan(root, &c, w, provider)?;
             gather(&c, w, provider)?;
-            status(root, &c, w)
+            status(root, &mut c, w)
         }
         "distill.mark" => {
             let mark = req["mark"].as_str().unwrap_or("later");
@@ -639,7 +659,7 @@ pub fn handle(root: &Path, req: &Value) -> Result<Value> {
                     batch(&c, w, provider, true, &entries, &lines.into_iter().map(|(id, _)| id).collect::<Vec<_>>())?;
                 }
             }
-            status(root, &c, w)
+            status(root, &mut c, w)
         }
         // A line's `정리`: the draft is made now.
         "distill.draft" => {

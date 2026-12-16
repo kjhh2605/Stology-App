@@ -237,6 +237,18 @@ impl Drop for UnlockOnDrop {
     }
 }
 fn release_lock(_root: &Path, _id: &str) {} // Persistent lock inode; terminal job state permits next owner.
+fn core_binary() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("STOLOGY_CORE").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let exe = std::env::current_exe()?;
+    let sibling = exe.with_file_name("stology-core");
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    Ok(exe)
+}
+
 /// Worker jobs are exclusive. Login and install also refuse to start during a
 /// chat turn; a run waits for the execution lock itself, one step at a time.
 pub(crate) fn start(root: &Path, req: &Value, kind: &str) -> Result<Value> {
@@ -282,7 +294,7 @@ pub(crate) fn start(root: &Path, req: &Value, kind: &str) -> Result<Value> {
     f.write_all(id.as_bytes())?;
     f.sync_all()?;
     let log = fs::File::create(d.join("worker.log"))?;
-    let child = Command::new(std::env::current_exe()?)
+    let child = Command::new(core_binary()?)
         .args(["--root", &root.to_string_lossy(), "--worker", &id])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))

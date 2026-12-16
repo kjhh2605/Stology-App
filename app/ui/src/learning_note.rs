@@ -101,6 +101,7 @@ pub struct Controller {
     receiver: mpsc::Receiver<Reply>,
     pending: Option<&'static str>,
     last_poll: Option<Instant>,
+    polled_context: bool,
     preview: Option<Value>,
     batch: Value,
     error: String,
@@ -156,6 +157,7 @@ impl Controller {
             receiver,
             pending: None,
             last_poll: None,
+            polled_context: false,
             preview: None,
             batch: Value::Null,
             error: String::new(),
@@ -180,6 +182,7 @@ impl Controller {
         self.context = next;
         self.pending = None;
         self.last_poll = None;
+        self.polled_context = false;
         self.preview = None;
         self.batch = Value::Null;
         self.error.clear();
@@ -367,13 +370,15 @@ impl Controller {
                 }
             }
         }
+        let needs_initial = !self.polled_context;
         if self.context.is_some()
             && self.pending.is_none()
-            && (!self.visible || (self.preview.is_none() && active(&self.batch)))
+            && (needs_initial || (active(&self.batch) && (!self.visible || self.preview.is_none())))
             && self
                 .last_poll
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
         {
+            self.polled_context = true;
             let request = self
                 .context
                 .as_ref()

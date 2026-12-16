@@ -67,11 +67,32 @@ pub(crate) fn relative(value: &str) -> Result<PathBuf> {
     }
     Ok(p.to_path_buf())
 }
-pub(crate) fn connect(root: &Path) -> Result<Connection> {
-    fs::create_dir_all(root)?;
-    let c = Connection::open(root.join("storage.sqlite"))?;
+#[derive(Clone, Debug)]
+pub(crate) struct FileStat {
+    pub(crate) dev: Option<i64>,
+    pub(crate) ino: Option<i64>,
+    pub(crate) size: Option<i64>,
+    pub(crate) mtime_sec: Option<i64>,
+    pub(crate) mtime_nsec: Option<i64>,
+}
+impl FileStat {
+    pub(crate) fn matches(&self, m: &fs::Metadata) -> bool {
+        self.dev == Some(m.dev() as i64)
+            && self.ino == Some(m.ino() as i64)
+            && self.size == Some(m.size() as i64)
+            && self.mtime_sec == Some(m.mtime())
+            && self.mtime_nsec == Some(m.mtime_nsec())
+    }
+}
+
+fn configure_storage(c: &Connection) -> Result<()> {
     c.busy_timeout(std::time::Duration::from_secs(10))?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+    c.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+    Ok(())
+}
+
+fn init_storage(c: &Connection) -> Result<()> {
+    c.execute_batch("PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS workspace_cleanup(path TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workspace_order(workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, position INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -79,7 +100,10 @@ pub(crate) fn connect(root: &Path) -> Result<Connection> {
       CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL REFERENCES workspaces(id),title TEXT NOT NULL,path TEXT,kind TEXT NOT NULL,version INTEGER NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL DEFAULT '',deleted INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
       CREATE UNIQUE INDEX IF NOT EXISTS live_paths ON documents(workspace_id,path) WHERE deleted=0 AND path IS NOT NULL;
       CREATE TABLE IF NOT EXISTS source_versions(document_id TEXT NOT NULL,hash TEXT NOT NULL,path TEXT NOT NULL,version INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(document_id,hash));")?;
-    let columns = c.prepare("PRAGMA table_info(documents)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let columns = c
+        .prepare("PRAGMA table_info(documents)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     if !columns.iter().any(|n| n == "origin_kind") {
         // A note made from a study-assistant conversation remembers its suggestion.
         c.execute_batch("ALTER TABLE documents ADD COLUMN origin_suggestion TEXT; ALTER TABLE documents ADD COLUMN origin_kind TEXT;")?;
@@ -88,9 +112,34 @@ pub(crate) fn connect(root: &Path) -> Result<Connection> {
         // Filesystem identity of a note file, used to follow renames made outside the app.
         c.execute_batch("ALTER TABLE documents ADD COLUMN file_dev INTEGER; ALTER TABLE documents ADD COLUMN file_ino INTEGER;")?;
     }
-    crate::pdf_recovery::init_schema(&c)?;
-    crate::generated_pdf::init_schema(&c)?;
-    Ok(c)
+    if !columns.iter().any(|n| n == "file_size") {
+        c.execute_batch("ALTER TABLE documents ADD COLUMN file_size INTEGER; ALTER TABLE documents ADD COLUMN file_mtime_sec INTEGER; ALTER TABLE documents ADD COLUMN file_mtime_nsec INTEGER;")?;
+    }
+    crate::pdf_recovery::init_schema(c)?;
+    crate::generated_pdf::init_schema(c)?;
+    Ok(())
+}
+
+pub(crate) fn connect_pooled(root: &Path) -> Result<crate::engine::PooledConn> {
+    fs::create_dir_all(root)?;
+    crate::engine::checkout(
+        root,
+        crate::engine::DbKind::Storage,
+        &root.join("storage.sqlite"),
+        configure_storage,
+        init_storage,
+    )
+}
+
+pub(crate) fn connect(root: &Path) -> Result<Connection> {
+    fs::create_dir_all(root)?;
+    crate::engine::open_cached(
+        root,
+        crate::engine::DbKind::Storage,
+        &root.join("storage.sqlite"),
+        configure_storage,
+        init_storage,
+    )
 }
 fn workspace(c: &Connection, id: &str) -> Result<Value> {
     c.query_row("SELECT id,name FROM workspaces WHERE id=?1", [id], |r| {
@@ -204,6 +253,13 @@ fn snapshot(root: &Path, c: &Connection, d: &Doc, bytes: &[u8]) -> Result<PathBu
 fn analysis_hashes(root: &Path, workspace_id: &str) -> Result<std::collections::HashMap<String, String>> {
     let path = root.join("knowledge.sqlite");
     if !path.is_file() { return Ok(Default::default()); }
+    if crate::engine::is_initialized(root, crate::engine::DbKind::Knowledge, &path) {
+        let mut c = crate::knowledge::db_pooled(root)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut q = tx.prepare("SELECT material_id,input_hash FROM sources WHERE workspace=?1 AND current=1")?;
+        let rows = q.query_map([workspace_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    }
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(std::time::Duration::from_secs(2))?;
     let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')", [], |r| r.get(0))?;
@@ -219,8 +275,16 @@ fn set_analysis_state(v: &mut Value, hashes: &std::collections::HashMap<String, 
         Some(_) => "stale",
     });
 }
-fn metadata(root: &Path, c: &Connection, d: &Doc) -> Result<Value> {
-    let absolute = d.path.as_ref().map(|_| file_path(root, c, d)).transpose()?;
+fn metadata_with_base(b: &Path, d: &Doc) -> Result<Value> {
+    let absolute = d
+        .path
+        .as_deref()
+        .map(|rel_path| {
+            let p = b.join(relative(rel_path)?);
+            ensure_no_symlink(b, &p)?;
+            Ok::<_, anyhow::Error>(p)
+        })
+        .transpose()?;
     let missing = absolute.as_ref().map(|p| !p.is_file()).unwrap_or(false);
     let parent = d
         .path
@@ -266,10 +330,31 @@ fn expected(request: &Value, d: &Doc) -> Result<()> {
     }
     Ok(())
 }
+fn doc_stat(c: &Connection, id: &str) -> Result<FileStat> {
+    Ok(c.query_row(
+        "SELECT file_dev,file_ino,file_size,file_mtime_sec,file_mtime_nsec FROM documents WHERE id=?1",
+        [id],
+        |r| {
+            Ok(FileStat {
+                dev: r.get(0)?,
+                ino: r.get(1)?,
+                size: r.get(2)?,
+                mtime_sec: r.get(3)?,
+                mtime_nsec: r.get(4)?,
+            })
+        },
+    )?)
+}
 fn refresh(root: &Path, c: &Connection, mut d: Doc) -> Result<Doc> {
     if d.path.is_some() {
         d = relink_missing(root, c, d, &mut None)?;
         let p = file_path(root, c, &d)?;
+        let stat = doc_stat(c, &d.id)?;
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.is_file() && stat.matches(&m) && !d.hash.is_empty() {
+                return Ok(d);
+            }
+        }
         let bytes = read_bytes(&p)?;
         let h = digest(&bytes);
         if h != d.hash {
@@ -284,19 +369,26 @@ fn refresh(root: &Path, c: &Connection, mut d: Doc) -> Result<Doc> {
                 params![d.id, d.hash, d.version],
             )?;
         }
-        if d.kind == "md" {
-            remember_identity(c, &d.id, &p)?;
-        }
+        remember_identity(c, &d.id, &p)?;
     }
     Ok(d)
 }
-/// Store the filesystem identity of a document file; unreadable metadata is ignored.
+/// Store the filesystem identity and stat metadata of a document file; unreadable metadata is ignored.
 fn remember_identity(c: &Connection, id: &str, path: &Path) -> Result<()> {
-    if let Ok(m) = fs::metadata(path) {
-        c.execute(
-            "UPDATE documents SET file_dev=?2,file_ino=?3 WHERE id=?1",
-            params![id, m.dev() as i64, m.ino() as i64],
-        )?;
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.is_file() {
+            c.execute(
+                "UPDATE documents SET file_dev=?2,file_ino=?3,file_size=?4,file_mtime_sec=?5,file_mtime_nsec=?6 WHERE id=?1",
+                params![
+                    id,
+                    m.dev() as i64,
+                    m.ino() as i64,
+                    m.size() as i64,
+                    m.mtime(),
+                    m.mtime_nsec()
+                ],
+            )?;
+        }
     }
     Ok(())
 }
@@ -449,11 +541,20 @@ pub(crate) fn modified_label(updated_at: &str) -> String {
         .unwrap_or_default()
 }
 fn list_docs(c: &Connection, w: &str, drafts: bool) -> Result<Vec<Doc>> {
-    let mut s=c.prepare("SELECT id FROM documents WHERE workspace_id=?1 AND deleted=0 AND ((?2=1 AND kind='draft') OR (?2=0 AND kind<>'draft')) ORDER BY updated_at DESC,id")?;
-    let ids = s
-        .query_map(params![w, drafts], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    ids.iter().map(|id| document(c, id)).collect()
+    let mut s = c.prepare("SELECT id,workspace_id,title,path,kind,version,hash,body FROM documents WHERE workspace_id=?1 AND deleted=0 AND ((?2=1 AND kind='draft') OR (?2=0 AND kind<>'draft')) ORDER BY updated_at DESC,id")?;
+    let rows = s.query_map(params![w, drafts], |r| {
+        Ok(Doc {
+            id: r.get(0)?,
+            workspace_id: r.get(1)?,
+            title: r.get(2)?,
+            path: r.get(3)?,
+            kind: r.get(4)?,
+            version: r.get(5)?,
+            hash: r.get(6)?,
+            body: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 // Finder-hidden directories and dot directories are not navigation targets.
 fn hidden_folder(path: &Path) -> Result<bool> {
@@ -796,6 +897,7 @@ fn relocate(root: &Path, c: &Connection, request: &Value) -> Result<(Value, Opti
     let intent = relocation_intent(root, c, &d, &path, &title)?;
     relocate_no_replace(&source, &destination)?;
     finish_relocation(root, c, &intent)?;
+    remember_identity(c, &d.id, &destination)?;
     let journal = root
         .join("pending-relocations")
         .join(format!("{}.json", required(&intent, "operation")?));
@@ -858,8 +960,314 @@ pub(crate) fn with_live_sources<T>(
 
 const WORKSPACE_LIST: &str = "SELECT id,name,COALESCE(workspace_types.kind,'subject') FROM workspaces LEFT JOIN workspace_types ON workspace_types.workspace_id=id LEFT JOIN workspace_order ON workspace_order.workspace_id=id ORDER BY position IS NULL,position,created_at,id";
 
+fn dir_has_entries(path: &Path) -> bool {
+    fs::read_dir(path)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+}
+
+fn has_pending_journal_dirs(root: &Path) -> bool {
+    dir_has_entries(&root.join("pending-relocations"))
+        || dir_has_entries(&root.join("pending-deletions"))
+}
+
+fn has_pending_db_intents(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_cleanup)
+         OR EXISTS(SELECT 1 FROM pdf_publish_intents)
+         OR EXISTS(SELECT 1 FROM generated_pdf_intents)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn run_recovery_tx(root: &Path, c: &mut Connection) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    workspace_delete::cleanup(root, &tx)?;
+    crate::pdf_recovery::recover(root, &tx)?;
+    crate::generated_pdf::recover(root, &tx)?;
+    let completed_relocations = recover_relocations(root, &tx)?;
+    let completed_deletions = recover_deletions(root, &tx)?;
+    tx.commit()?;
+    for path in completed_relocations {
+        let _ = fs::remove_file(path);
+    }
+    for p in completed_deletions {
+        if let Some(id) = p.file_stem().and_then(|v| v.to_str()) {
+            let _ = crate::pdf_recovery::forget(root, id);
+        }
+        let _ = fs::remove_file(p);
+    }
+    crate::engine::mark_root_recovered(root);
+    Ok(())
+}
+
+pub(crate) fn ensure_recovered(root: &Path) -> Result<()> {
+    if !crate::engine::is_root_recovered(root) || has_pending_journal_dirs(root) {
+        if root.join("storage.sqlite").exists() || has_pending_journal_dirs(root) {
+            let mut c = connect_pooled(root)?;
+            run_recovery_tx(root, &mut c)?;
+        } else {
+            crate::engine::mark_root_recovered(root);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct SourceBatchRow {
+    pub(crate) path: Option<String>,
+    pub(crate) hash: String,
+    pub(crate) stat: FileStat,
+    pub(crate) from_chat: bool,
+}
+
+pub(crate) fn batch_workspace_sources(
+    root: &Path,
+    workspace_id: &str,
+) -> Result<(Option<PathBuf>, std::collections::HashMap<String, SourceBatchRow>)> {
+    ensure_recovered(root)?;
+    if !root.join("storage.sqlite").is_file() {
+        return Ok((None, Default::default()));
+    }
+    let mut c = connect_pooled(root)?;
+    if has_pending_journal_dirs(root) {
+        run_recovery_tx(root, &mut c)?;
+    }
+    let mut tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    if has_pending_db_intents(&tx)? {
+        drop(tx);
+        run_recovery_tx(root, &mut c)?;
+        tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    }
+    let ws_base = base(root, &tx, workspace_id).ok();
+    let mut map = std::collections::HashMap::new();
+    let mut q = tx.prepare(
+        "SELECT id,path,hash,file_dev,file_ino,file_size,file_mtime_sec,file_mtime_nsec,origin_kind FROM documents WHERE workspace_id=?1 AND deleted=0",
+    )?;
+    let rows = q.query_map([workspace_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            SourceBatchRow {
+                path: r.get(1)?,
+                hash: r.get(2)?,
+                stat: FileStat {
+                    dev: r.get(3)?,
+                    ino: r.get(4)?,
+                    size: r.get(5)?,
+                    mtime_sec: r.get(6)?,
+                    mtime_nsec: r.get(7)?,
+                },
+                from_chat: r.get::<_, Option<String>>(8)?.is_some(),
+            },
+        ))
+    })?;
+    for row in rows {
+        let (id, info) = row?;
+        map.insert(id, info);
+    }
+    drop(q);
+    tx.commit()?;
+    Ok((ws_base, map))
+}
+
+pub(crate) fn refresh_source_hashes(
+    root: &Path,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut c = connect_pooled(root)?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    workspace_delete::cleanup(root, &tx)?;
+    crate::pdf_recovery::recover(root, &tx)?;
+    crate::generated_pdf::recover(root, &tx)?;
+    let completed_relocations = recover_relocations(root, &tx)?;
+    let completed_deletions = recover_deletions(root, &tx)?;
+    for id in ids {
+        if let Ok(doc) = document(&tx, id) {
+            if let Ok(refreshed) = refresh(root, &tx, doc) {
+                out.insert(id.clone(), refreshed.hash);
+            }
+        }
+    }
+    tx.commit()?;
+    for path in completed_relocations {
+        let _ = fs::remove_file(path);
+    }
+    for p in completed_deletions {
+        if let Some(id) = p.file_stem().and_then(|v| v.to_str()) {
+            let _ = crate::pdf_recovery::forget(root, id);
+        }
+        let _ = fs::remove_file(p);
+    }
+    Ok(out)
+}
+
+fn try_handle_readonly(root: &Path, c: &mut Connection, op: &str, request: &Value) -> Result<Option<Value>> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    if has_pending_db_intents(&tx)? {
+        return Ok(None);
+    }
+    let response = match op {
+        "workspace.list" => {
+            let mut s = tx.prepare(WORKSPACE_LIST)?;
+            let a = s
+                .query_map([], |r| {
+                    Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            json!({"workspaces":a})
+        }
+        "draft.list" => {
+            let w = required(request, "workspace_id")?;
+            let b = base(root, &tx, w)?;
+            let hashes = analysis_hashes(root, w)?;
+            let mut s = tx.prepare(
+                "SELECT id,workspace_id,title,path,kind,version,hash,body,origin_kind,updated_at FROM documents WHERE workspace_id=?1 AND deleted=0 AND kind='draft' ORDER BY updated_at DESC,id",
+            )?;
+            let rows = s.query_map([w], |r| {
+                Ok((
+                    Doc {
+                        id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        title: r.get(2)?,
+                        path: r.get(3)?,
+                        kind: r.get(4)?,
+                        version: r.get(5)?,
+                        hash: r.get(6)?,
+                        body: r.get(7)?,
+                    },
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })?;
+            let mut a = Vec::new();
+            let image_base = b.to_string_lossy().into_owned();
+            for row in rows {
+                let (d, origin_kind, updated) = row?;
+                let mut v = json!({
+                    "id": d.id,
+                    "workspace_id": d.workspace_id,
+                    "title": d.title,
+                    "path": d.path,
+                    "absolute_path": Value::Null,
+                    "kind": d.kind,
+                    "version": d.version,
+                    "hash": d.hash,
+                    "body": d.body,
+                    "parent": "",
+                    "image_base": image_base,
+                    "origin_kind": origin_kind,
+                    "updated_label": modified_label(&updated),
+                });
+                set_analysis_state(&mut v, &hashes);
+                a.push(v);
+            }
+            json!({"drafts":a})
+        }
+        "tree" => {
+            let w = required(request, "workspace_id")?;
+            let b = base(root, &tx, w)?;
+            let docs = list_docs(&tx, w, false)?;
+            for d in &docs {
+                if d.kind == "md" {
+                    if let Some(rel_path) = d.path.as_deref() {
+                        let p = b.join(relative(rel_path)?);
+                        ensure_no_symlink(&b, &p)?;
+                        if !p.is_file() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            let mut a = Vec::new();
+            for d in docs {
+                if d.path.as_deref().map(|p| inside_hidden_folder(&b, p)).transpose()?.unwrap_or(false) {
+                    continue;
+                }
+                a.push(metadata_with_base(&b, &d)?);
+            }
+            let mut f = Vec::new();
+            folders(&b, &b, &mut f)?;
+            let hashes = analysis_hashes(root, w)?;
+            for entry in &mut a {
+                set_analysis_state(entry, &hashes);
+            }
+            json!({"entries":a,"folders":f,"root_path":b})
+        }
+        "note.diagram.read" => {
+            let b = base(root, &tx, required(request, "workspace_id")?)?;
+            let _ = relative(optional(request, "folder"))?;
+            let id = Uuid::parse_str(required(request, "id")?)?;
+            let path = b.join(".diagram").join(format!("{id}.svg"));
+            ensure_no_symlink(&b, &path)?;
+            anyhow::ensure!(
+                path.is_file() && fs::metadata(&path)?.len() <= crate::diagram_svg::LIMIT as u64,
+                "다이어그램 파일을 열 수 없습니다"
+            );
+            let bytes = fs::read(&path)?;
+            let (diagram, title) = crate::diagram_svg::Diagram::read(std::str::from_utf8(&bytes)?)?;
+            json!({"diagram":diagram,"title":title,"hash":digest(&bytes)})
+        }
+        "draft.get" | "note.read" | "source.get" => {
+            let id = required(request, "id")?;
+            let d = document(&tx, id)?;
+            if d.path.is_some() {
+                let p = file_path(root, &tx, &d)?;
+                let stat = doc_stat(&tx, &d.id)?;
+                let Ok(m) = fs::symlink_metadata(&p) else {
+                    return Ok(None);
+                };
+                if !m.is_file() || !stat.matches(&m) || d.hash.is_empty() {
+                    return Ok(None);
+                }
+            }
+            let mut v = value(root, &tx, &d)?;
+            if op == "source.get" {
+                let retained: Option<String> = tx
+                    .query_row(
+                        "SELECT path FROM source_versions WHERE document_id=?1 AND hash=?2",
+                        params![d.id, d.hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                v["immutable_path"] = json!(retained);
+            }
+            v
+        }
+        _ => return Ok(None),
+    };
+    tx.commit()?;
+    Ok(Some(response))
+}
+
 pub fn handle(root: &Path, request: &Value) -> Result<Value> {
-    let mut c = connect(root)?;
+    let op = required(request, "op")?;
+    let mut c = connect_pooled(root)?;
+    let is_readonly = matches!(
+        op,
+        "workspace.list"
+            | "draft.list"
+            | "tree"
+            | "note.diagram.read"
+            | "draft.get"
+            | "note.read"
+            | "source.get"
+    );
+    if is_readonly {
+        if !crate::engine::is_root_recovered(root) || has_pending_journal_dirs(root) {
+            run_recovery_tx(root, &mut c)?;
+        }
+        if let Some(response) = try_handle_readonly(root, &mut c, op, request)? {
+            return Ok(response);
+        }
+    }
+    if op == "workspace.delete" {
+        c.discard();
+    }
     // Recover and mutate under the same SQLite writer lock. No request may
     // supersede a filesystem move without first reconciling its journal.
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -868,7 +1276,6 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
     crate::generated_pdf::recover(root, &tx)?;
     let mut completed_relocations = recover_relocations(root, &tx)?;
     let mut completed_deletions = recover_deletions(root, &tx)?;
-    let op = required(request, "op")?;
     let response = match op {
         "workspace.list" => {
             let mut s = tx.prepare(WORKSPACE_LIST)?;
@@ -986,7 +1393,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
                     v["updated_label"] = json!(modified_label(&updated));
                     v
                 } else {
-                    metadata(root, &tx, &d)?
+                    metadata_with_base(&b, &d)?
                 });
             }
             if op == "draft.list" {
@@ -1358,6 +1765,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
                 body: String::new(),
             };
             insert(&tx, &d)?;
+            remember_identity(&tx, &d.id, &path)?;
             value(root, &tx, &d)?
         }
         "draft.delete" | "note.delete" | "material.delete" => {
@@ -1374,10 +1782,12 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
         _ => bail!("알 수 없는 저장 명령: {op}"),
     };
     tx.commit()?;
+    crate::engine::mark_root_recovered(root);
     if op == "workspace.delete" {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         workspace_delete::cleanup(root,&tx)?;
         tx.commit()?;
+        crate::engine::purge_root(root, false);
     }
     for path in completed_relocations {
         let _ = fs::remove_file(path);

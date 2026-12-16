@@ -232,6 +232,75 @@ impl Running {
         !self.accepted && workspace == Some(self.workspace.as_str()) && provider == self.provider
     }
 }
+
+const DRAFT_DEBOUNCE: Duration = Duration::from_millis(500);
+
+enum DraftMsg {
+    Save {
+        request: Value,
+        workspace: String,
+        provider: String,
+        draft: String,
+    },
+    Flush(mpsc::Sender<()>),
+}
+
+struct DraftResult {
+    workspace: String,
+    provider: String,
+    draft: String,
+    result: Result<Value, String>,
+}
+
+struct DraftWriter {
+    tx: mpsc::Sender<DraftMsg>,
+    rx: mpsc::Receiver<DraftResult>,
+}
+
+impl DraftWriter {
+    fn new() -> Self {
+        let (tx, rx_cmd) = mpsc::channel::<DraftMsg>();
+        let (res_tx, rx) = mpsc::channel::<DraftResult>();
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx_cmd.recv() {
+                match msg {
+                    DraftMsg::Save {
+                        request,
+                        workspace,
+                        provider,
+                        draft,
+                    } => {
+                        let result = rpc(request);
+                        let _ = res_tx.send(DraftResult {
+                            workspace,
+                            provider,
+                            draft,
+                            result,
+                        });
+                    }
+                    DraftMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        Self { tx, rx }
+    }
+    fn enqueue(&self, request: Value, workspace: String, provider: String, draft: String) {
+        let _ = self.tx.send(DraftMsg::Save {
+            request,
+            workspace,
+            provider,
+            draft,
+        });
+    }
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(DraftMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
 pub struct Panel {
     pub view: Retained<NSView>,
     pub learning: learning_note::Controller,
@@ -295,6 +364,10 @@ pub struct Panel {
     selected: String,
     data: Value,
     last_draft: String,
+    draft_writer: DraftWriter,
+    draft_pending: String,
+    draft_dirty_since: Option<Instant>,
+    draft_inflight: Option<(String, String, String)>,
     positions: HashMap<String, NSPoint>,
     source_jobs: Vec<mpsc::Receiver<(String, Value)>>,
     running: Option<Running>,
@@ -754,6 +827,10 @@ impl Panel {
             selected,
             data: Value::Null,
             last_draft: String::new(),
+            draft_writer: DraftWriter::new(),
+            draft_pending: String::new(),
+            draft_dirty_since: None,
+            draft_inflight: None,
             positions: HashMap::new(),
             source_jobs: Vec::new(),
             running: None,
@@ -1009,18 +1086,88 @@ impl Panel {
             }
         }
     }
+    fn drain_draft_results(&mut self) {
+        while let Ok(item) = self.draft_writer.rx.try_recv() {
+            if self.draft_inflight.as_ref()
+                == Some(&(item.workspace.clone(), item.provider.clone(), item.draft.clone()))
+            {
+                self.draft_inflight = None;
+            }
+            if self.workspace.as_deref() == Some(item.workspace.as_str())
+                && self.selected == item.provider
+            {
+                match item.result {
+                    Ok(_) => {
+                        self.last_draft = item.draft;
+                        self.searched = None;
+                        if self.error.starts_with("초안 저장 실패") {
+                            self.error.clear();
+                        }
+                    }
+                    Err(e) => {
+                        self.error = format!("초안 저장 실패 · {e}");
+                    }
+                }
+            }
+        }
+    }
+    unsafe fn maybe_schedule_draft(&mut self) {
+        let Some(ws) = self.workspace.clone() else {
+            self.draft_dirty_since = None;
+            return;
+        };
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.pending_in(Some(&ws), &self.selected))
+        {
+            self.draft_dirty_since = None;
+            return;
+        }
+        let draft = self.input.string().to_string();
+        if draft == self.last_draft {
+            self.draft_pending = draft;
+            self.draft_dirty_since = None;
+            return;
+        }
+        if self.draft_inflight.as_ref() == Some(&(ws.clone(), self.selected.clone(), draft.clone()))
+        {
+            return;
+        }
+        if draft != self.draft_pending {
+            self.draft_pending = draft;
+            self.draft_dirty_since = Some(Instant::now());
+            return;
+        }
+        if self
+            .draft_dirty_since
+            .is_some_and(|at| at.elapsed() >= DRAFT_DEBOUNCE)
+        {
+            self.draft_dirty_since = None;
+            let mut r = self.request("chat.draft");
+            r["draft"] = json!(draft);
+            self.draft_inflight = Some((ws.clone(), self.selected.clone(), draft.clone()));
+            self.draft_writer
+                .enqueue(r, ws, self.selected.clone(), draft);
+        }
+    }
     pub unsafe fn save_draft(&mut self) -> Result<(), String> {
+        self.draft_writer.flush();
+        self.drain_draft_results();
+        self.draft_dirty_since = None;
         if self.workspace.is_none() || self.running.as_ref().is_some_and(|r| r.pending_in(self.workspace.as_deref(), &self.selected)) {
             return Ok(());
         }
         let draft = self.input.string().to_string();
         if draft == self.last_draft {
+            self.draft_pending = draft;
             return Ok(());
         }
         let mut r = self.request("chat.draft");
         r["draft"] = json!(draft);
         rpc(r)?;
-        self.last_draft = draft;
+        self.last_draft = draft.clone();
+        self.draft_pending = draft;
         self.searched = None;
         if self.error.starts_with("초안 저장 실패") {
             self.error.clear();
@@ -1037,7 +1184,15 @@ impl Panel {
     pub fn seed_position(&mut self, ws: &str, position: NSPoint) {
         self.positions.entry(format!("{:?}/{}", Some(ws), self.selected)).or_insert(position);
     }
+    pub unsafe fn flush_drafts(&mut self) {
+        self.draft_writer.flush();
+        self.drain_draft_results();
+        self.draft_dirty_since = None;
+    }
     pub unsafe fn forget_workspace(&mut self) {
+        self.flush_drafts();
+        self.draft_inflight = None;
+        self.draft_pending.clear();
         self.quiet_since = None;
         self.workspace = None;
         self.load();
@@ -1080,6 +1235,8 @@ impl Panel {
         }
         self.learning.context(self.workspace.as_deref(), self.data["id"].as_str());
         self.last_draft = strv(&self.data, "draft");
+        self.draft_pending = self.last_draft.clone();
+        self.draft_dirty_since = None;
         let pending = self.running.as_ref().is_some_and(|r| r.pending_in(self.workspace.as_deref(), &self.selected));
         set_input(&self.input, if pending { "" } else { &self.last_draft });
         // 붙인 노트는 그 과목의 질문에만 간다.
@@ -1866,6 +2023,9 @@ impl Panel {
             if visible && kind == "accepted" {
                 set_input(&self.input, "");
                 self.last_draft.clear();
+                self.draft_pending.clear();
+                self.draft_dirty_since = None;
+                self.draft_inflight = None;
                 if !self.data["turns"].is_array() {
                     self.data["turns"] = json!([])
                 }
@@ -1917,11 +2077,10 @@ impl Panel {
                 self.judge("distill.flush", &ws, &provider);
             }
         }
+        self.drain_draft_results();
         let marked: bool = msg_send![&self.input, hasMarkedText];
         if !marked {
-            if let Err(e) = self.save_draft() {
-                self.error = format!("초안 저장 실패 · {e}");
-            }
+            self.maybe_schedule_draft();
         }
         self.tick_learning();
         self.render();
