@@ -45,7 +45,8 @@ with tempfile.TemporaryDirectory(prefix='stology-integration-') as temp:
   call('note.read',id=doc['id'])
   assert set(pathlib.Path(temp).joinpath('versions').glob('*'))==before
   ext=call('extract',path=call('source.snapshot',id=doc['id'])['immutable_path'])
-  assert ext['units'];assert ext['units'][0]['images'];passed(f+' real native extraction')
+  # A page that is only text is sent as text; every other source keeps its page image.
+  first=ext['units'][0];assert first['text'].strip() and not first['images'] if f=='biology.pdf' else first['images'];passed(f+' real native extraction')
  deleted=call('note.delete',id=n['id']);assert pathlib.Path(deleted['trash_path']).exists()
  call('note.update',id=n['id'],body='resurrect',expected_version=updated['version'],fail=True)
  assert not call('graph.get',workspace_id=w)['assertions'];passed('trash / no late-save resurrection / evidence cleanup')
