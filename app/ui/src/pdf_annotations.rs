@@ -14,8 +14,16 @@ use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
+
+static PARSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[allow(dead_code)]
+pub fn parse_count() -> usize {
+    PARSE_COUNT.load(Ordering::Relaxed)
+}
 
 const MODEL_KEY: &str = "/StologyPayload";
 const HISTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -110,6 +118,7 @@ unsafe fn model(annotation: &AnyObject) -> Option<Value> {
         return None;
     }
     let s = &*(&*s as *const AnyObject as *const NSString);
+    PARSE_COUNT.fetch_add(1, Ordering::Relaxed);
     let v: Value = serde_json::from_str(&s.to_string()).ok()?;
     let supported = matches!(
         v["type"].as_str(),
@@ -168,6 +177,214 @@ pub unsafe fn apply(document: &AnyObject, c: &Value) -> Result<(), String> {
     Ok(())
 }
 type PreparedAnnotation = (Retained<AnyObject>, String, Option<Retained<AnyObject>>);
+unsafe fn build_ink_bezier(v: &Value, origin: NSPoint) -> Retained<AnyObject> {
+    let path: Retained<AnyObject> = msg_send![class!(NSBezierPath), bezierPath];
+    for (i, point) in v["points"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_POINTS)
+        .enumerate()
+    {
+        let point = NSPoint::new(
+            number(&point[0]) - origin.x,
+            number(&point[1]) - origin.y,
+        );
+        if i == 0 {
+            let _: () = msg_send![&*path, moveToPoint: point];
+        } else {
+            let _: () = msg_send![&*path, lineToPoint: point];
+        }
+    }
+    path
+}
+unsafe fn replace_ink_paths(annotation: &AnyObject, path: &AnyObject) {
+    let existing: Option<Retained<NSArray<AnyObject>>> = msg_send![annotation, paths];
+    if let Some(existing) = existing {
+        for p in existing.iter() {
+            let _: () = msg_send![annotation, removeBezierPath: &*p];
+        }
+    }
+    let _: () = msg_send![annotation, addBezierPath: path];
+}
+unsafe fn update_highlight_quads(annotation: &AnyObject, v: &Value, origin: NSPoint) {
+    let points: Vec<Retained<NSValue>> = v["quads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| {
+            NSValue::valueWithPoint(NSPoint::new(
+                number(&q[0]) - origin.x,
+                number(&q[1]) - origin.y,
+            ))
+        })
+        .collect();
+    if !points.is_empty() {
+        let refs: Vec<&NSValue> = points.iter().map(|p| &**p).collect();
+        let array = NSArray::from_slice(&refs);
+        let _: () = msg_send![annotation, setQuadrilateralPoints: &*array];
+    }
+}
+unsafe fn set_annotation_payload(annotation: &AnyObject, id: &str, v: &Value) -> Result<(), String> {
+    let mut saved = v.clone();
+    saved["schema"] = json!(1);
+    let ok: bool = msg_send![annotation, setValue: &*NSString::from_str(id), forAnnotationKey: &*NSString::from_str("/NM")];
+    let ok3: bool = msg_send![annotation, setValue: &*NSString::from_str(id), forAnnotationKey: &*NSString::from_str("/StologyUUID")];
+    let schema: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInteger: 1isize];
+    let _: bool = msg_send![annotation, setValue: &*schema, forAnnotationKey: &*NSString::from_str("/StologySchema")];
+    let ok2: bool = msg_send![annotation, setValue: &*NSString::from_str(&saved.to_string()), forAnnotationKey: &*NSString::from_str(MODEL_KEY)];
+    if !ok || !ok2 || !ok3 {
+        return Err("PDF에 필기 식별자를 기록하지 못했습니다.".into());
+    }
+    Ok(())
+}
+unsafe fn build_annotation(id: &str, v: &Value) -> Result<Retained<AnyObject>, String> {
+    let subtype = match v["type"].as_str() {
+        Some("box" | "area") => "Square",
+        Some("note") => "FreeText",
+        Some("ink") => "Ink",
+        Some("highlight") => "Highlight",
+        _ => return Err("지원하지 않는 필기입니다.".into()),
+    };
+    let rect = bounds(v);
+    let a: Allocated<AnyObject> = msg_send![class!(PDFAnnotation), alloc];
+    let a: Option<Retained<AnyObject>> = msg_send![a,initWithBounds:rect,forType:&*NSString::from_str(subtype),withProperties:std::ptr::null::<AnyObject>()];
+    let a = a.ok_or("필기 객체를 만들 수 없습니다.")?;
+    let _: () = msg_send![&*a, setShouldPrint: true];
+    let kind = v["type"].as_str().unwrap_or("");
+    let (r, g, b, alpha) = if kind == "highlight" || kind == "area" {
+        // Standard Highlight uses PDF multiply blending. PDFKit does not
+        // persist its NSColor alpha, so use its native opaque color both
+        // before and after reload; Square's appearance carries its alpha.
+        (1.0, 0.82, 0.15, if kind == "area" { 0.32 } else { 1.0 })
+    } else {
+        (0.13, 0.34, 0.88, 1.0)
+    };
+    let color: Retained<AnyObject> =
+        msg_send![class!(NSColor),colorWithSRGBRed:r,green:g,blue:b,alpha:alpha];
+    let _: () = msg_send![&*a, setColor: &*color];
+    let border: Retained<AnyObject> = msg_send![class!(PDFBorder), new];
+    let width = if kind == "area" || kind == "note" {
+        0.0f64
+    } else {
+        1.8f64
+    };
+    let _: () = msg_send![&*border, setLineWidth: width];
+    let _: () = msg_send![&*a, setBorder: &*border];
+    if kind == "area" {
+        let _: () = msg_send![&*a, setInteriorColor: &*color];
+    }
+    if kind == "note" {
+        let _: () =
+            msg_send![&*a,setContents:&*NSString::from_str(v["text"].as_str().unwrap_or(""))];
+        let font = crate::font::regular(NOTE_FONT_SIZE);
+        let _: () = msg_send![&*a, setFont: &*font];
+        let _: () = msg_send![&*a, setFontColor: &*color];
+        let clear: Retained<AnyObject> = msg_send![class!(NSColor), clearColor];
+        let _: () = msg_send![&*a, setColor: &*clear];
+    }
+    if kind == "ink" {
+        let path = build_ink_bezier(v, rect.origin);
+        let _: () = msg_send![&*a, addBezierPath: &*path];
+    }
+    if kind == "highlight" {
+        update_highlight_quads(&a, v, rect.origin);
+    }
+    set_annotation_payload(&a, id, v)?;
+    Ok(a)
+}
+unsafe fn sync_live_annotation_geometry(
+    annotation: &AnyObject,
+    old_bounds: NSRect,
+    v: &Value,
+    is_ink_append: bool,
+    cached_path: &mut Option<Retained<AnyObject>>,
+) {
+    let rect = bounds(v);
+    let _: () = msg_send![annotation, setBounds: rect];
+    match v["type"].as_str() {
+        Some("ink") => {
+            let size_unchanged = (old_bounds.size.width - rect.size.width).abs() < 1e-6
+                && (old_bounds.size.height - rect.size.height).abs() < 1e-6;
+            let origin_unchanged = (old_bounds.origin.x - rect.origin.x).abs() < 1e-6
+                && (old_bounds.origin.y - rect.origin.y).abs() < 1e-6;
+            if !is_ink_append && size_unchanged && origin_unchanged {
+                return;
+            }
+            if !is_ink_append && size_unchanged {
+                if cached_path.is_none() {
+                    let existing: Option<Retained<NSArray<AnyObject>>> =
+                        msg_send![annotation, paths];
+                    *cached_path = existing.and_then(|a| a.firstObject());
+                }
+                if let Some(path) = cached_path.as_ref() {
+                    replace_ink_paths(annotation, path);
+                    return;
+                }
+            }
+            if is_ink_append && origin_unchanged {
+                if let Some(path) = cached_path.as_ref() {
+                    if let Some(last) = v["points"].as_array().and_then(|pts| pts.last()) {
+                        let pt = NSPoint::new(
+                            number(&last[0]) - rect.origin.x,
+                            number(&last[1]) - rect.origin.y,
+                        );
+                        let _: () = msg_send![&**path, lineToPoint: pt];
+                        replace_ink_paths(annotation, path);
+                        return;
+                    }
+                }
+            }
+            let path = build_ink_bezier(v, rect.origin);
+            replace_ink_paths(annotation, &path);
+            *cached_path = Some(path);
+        }
+        Some("highlight") => {
+            let size_unchanged = (old_bounds.size.width - rect.size.width).abs() < 1e-6
+                && (old_bounds.size.height - rect.size.height).abs() < 1e-6;
+            let origin_unchanged = (old_bounds.origin.x - rect.origin.x).abs() < 1e-6
+                && (old_bounds.origin.y - rect.origin.y).abs() < 1e-6;
+            if !size_unchanged || !origin_unchanged {
+                update_highlight_quads(annotation, v, rect.origin);
+            }
+        }
+        _ => {}
+    }
+}
+unsafe fn hit_page_annotation(
+    document: &AnyObject,
+    index: usize,
+    p: NSPoint,
+) -> Option<(Value, Retained<AnyObject>)> {
+    let pg = page(document, index)?;
+    let all: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+    let count = all.count();
+    for idx in (0..count).rev() {
+        let annotation = all.objectAtIndex(idx);
+        if let Some(v) = model(&annotation) {
+            if contains(bounds(&v), p) {
+                return Some((v, annotation));
+            }
+        }
+    }
+    None
+}
+fn union_rect(a: NSRect, b: NSRect) -> NSRect {
+    let min_x = a.origin.x.min(b.origin.x);
+    let min_y = a.origin.y.min(b.origin.y);
+    let max_x = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let max_y = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    NSRect::new(
+        NSPoint::new(min_x, min_y),
+        NSSize::new((max_x - min_x).max(1.0), (max_y - min_y).max(1.0)),
+    )
+}
+fn expand_rect(r: NSRect, pad: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(r.origin.x - pad, r.origin.y - pad),
+        NSSize::new(r.size.width + pad * 2.0, r.size.height + pad * 2.0),
+    )
+}
 unsafe fn prepare(document: &AnyObject, c: &Value) -> Result<PreparedAnnotation, String> {
     let index = c["page"].as_u64().ok_or("필기 페이지가 없습니다.")? as usize;
     let p = page(document, index).ok_or("필기 페이지를 찾을 수 없습니다.")?;
@@ -179,100 +396,7 @@ unsafe fn prepare(document: &AnyObject, c: &Value) -> Result<PreparedAnnotation,
         if v["id"].as_str() != Some(id) || v["page"].as_u64() != Some(index as u64) {
             return Err("필기 식별 정보가 일치하지 않습니다.".into());
         }
-        let subtype = match v["type"].as_str() {
-            Some("box" | "area") => "Square",
-            Some("note") => "FreeText",
-            Some("ink") => "Ink",
-            Some("highlight") => "Highlight",
-            _ => return Err("지원하지 않는 필기입니다.".into()),
-        };
-        let rect = bounds(v);
-        let a: Allocated<AnyObject> = msg_send![class!(PDFAnnotation), alloc];
-        let a: Option<Retained<AnyObject>> = msg_send![a,initWithBounds:rect,forType:&*NSString::from_str(subtype),withProperties:std::ptr::null::<AnyObject>()];
-        let a = a.ok_or("필기 객체를 만들 수 없습니다.")?;
-        let _: () = msg_send![&*a,setShouldPrint:true];
-        let kind = v["type"].as_str().unwrap_or("");
-        let (r, g, b, alpha) = if kind == "highlight" || kind == "area" {
-            // Standard Highlight uses PDF multiply blending. PDFKit does not
-            // persist its NSColor alpha, so use its native opaque color both
-            // before and after reload; Square's appearance carries its alpha.
-            (1.0, 0.82, 0.15, if kind == "area" { 0.32 } else { 1.0 })
-        } else {
-            (0.13, 0.34, 0.88, 1.0)
-        };
-        let color: Retained<AnyObject> =
-            msg_send![class!(NSColor),colorWithSRGBRed:r,green:g,blue:b,alpha:alpha];
-        let _: () = msg_send![&*a,setColor:&*color];
-        let border: Retained<AnyObject> = msg_send![class!(PDFBorder), new];
-        let width = if kind == "area" || kind == "note" {
-            0.0f64
-        } else {
-            1.8f64
-        };
-        let _: () = msg_send![&*border,setLineWidth:width];
-        let _: () = msg_send![&*a,setBorder:&*border];
-        if kind == "area" {
-            let _: () = msg_send![&*a,setInteriorColor:&*color];
-        }
-        if kind == "note" {
-            let _: () =
-                msg_send![&*a,setContents:&*NSString::from_str(v["text"].as_str().unwrap_or(""))];
-            let font = crate::font::regular(NOTE_FONT_SIZE);
-            let _: () = msg_send![&*a,setFont:&*font];
-            let _: () = msg_send![&*a,setFontColor:&*color];
-            let clear: Retained<AnyObject> = msg_send![class!(NSColor), clearColor];
-            let _: () = msg_send![&*a,setColor:&*clear];
-        }
-        if kind == "ink" {
-            let path: Retained<AnyObject> = msg_send![class!(NSBezierPath), bezierPath];
-            for (i, point) in v["points"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(MAX_POINTS)
-                .enumerate()
-            {
-                let point = NSPoint::new(
-                    number(&point[0]) - rect.origin.x,
-                    number(&point[1]) - rect.origin.y,
-                );
-                if i == 0 {
-                    let _: () = msg_send![&*path,moveToPoint:point];
-                } else {
-                    let _: () = msg_send![&*path,lineToPoint:point];
-                }
-            }
-            let _: () = msg_send![&*a,addBezierPath:&*path];
-        }
-        if kind == "highlight" {
-            let points: Vec<Retained<NSValue>> = v["quads"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|q| {
-                    NSValue::valueWithPoint(NSPoint::new(
-                        number(&q[0]) - rect.origin.x,
-                        number(&q[1]) - rect.origin.y,
-                    ))
-                })
-                .collect();
-            if !points.is_empty() {
-                let refs: Vec<&NSValue> = points.iter().map(|p| &**p).collect();
-                let array = NSArray::from_slice(&refs);
-                let _: () = msg_send![&*a,setQuadrilateralPoints:&*array];
-            }
-        }
-        let mut saved = v.clone();
-        saved["schema"] = json!(1);
-        let ok: bool = msg_send![&*a,setValue:&*NSString::from_str(id),forAnnotationKey:&*NSString::from_str("/NM")];
-        let ok3: bool = msg_send![&*a,setValue:&*NSString::from_str(id),forAnnotationKey:&*NSString::from_str("/StologyUUID")];
-        let schema: Retained<AnyObject> = msg_send![class!(NSNumber),numberWithInteger:1isize];
-        let _: bool = msg_send![&*a,setValue:&*schema,forAnnotationKey:&*NSString::from_str("/StologySchema")];
-        let ok2: bool = msg_send![&*a,setValue:&*NSString::from_str(&saved.to_string()),forAnnotationKey:&*NSString::from_str(MODEL_KEY)];
-        if !ok || !ok2 || !ok3 {
-            return Err("PDF에 필기 식별자를 기록하지 못했습니다.".into());
-        }
-        Some(a)
+        Some(build_annotation(id, v)?)
     };
     Ok((p, id.to_owned(), replacement))
 }
@@ -317,6 +441,10 @@ struct Gesture {
     resize: bool,
     last_commit: Instant,
     committed: Value,
+    live_annotation: Option<Retained<AnyObject>>,
+    ink_path: Option<Retained<AnyObject>>,
+    last_page_bounds: NSRect,
+    last_overlay_dirty: Option<NSRect>,
 }
 struct Marquee {
     start: NSPoint,
@@ -369,7 +497,13 @@ define_class!(
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify(&self, event: &NSEvent) { unsafe { self.forward_scroll(event, true); } }
         #[unsafe(method(undo:))]
-        fn undo_action(&self, _sender: Option<&AnyObject>) { unsafe { self.history(false); } }
+        fn undo_action(&self, _sender: Option<&AnyObject>) { unsafe {
+            if self.ivars().gesture.borrow().is_some() {
+                self.cancel_gesture();
+            } else {
+                self.history(false);
+            }
+        } }
         #[unsafe(method(redo:))]
         fn redo_action(&self, _sender: Option<&AnyObject>) { unsafe { self.history(true); } }
         #[unsafe(method(deleteBackward:))]
@@ -615,6 +749,105 @@ unsafe fn annotations_changed(pdf: &NSView, document: &AnyObject, index: usize) 
     }
     pdf.setNeedsDisplay(true);
 }
+unsafe fn commit_live_command_on_doc(
+    doc: &AnyObject,
+    c: &Value,
+    live: Option<&AnyObject>,
+    already_synced: bool,
+    on_edit: &dyn Fn(Value) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(ann) = live {
+        let index = c["page"].as_u64().unwrap_or(0) as usize;
+        let pg = page(doc, index).ok_or_else(|| "필기 페이지를 찾을 수 없습니다.".to_owned())?;
+        if c["after"].is_null() {
+            let _: () = msg_send![&*pg, removeAnnotation: ann];
+        } else {
+            let id = c["id"].as_str().unwrap_or("");
+            if !already_synced {
+                let old_rect: NSRect = msg_send![ann, bounds];
+                let mut dummy_path = None;
+                sync_live_annotation_geometry(ann, old_rect, &c["after"], false, &mut dummy_path);
+            }
+            set_annotation_payload(ann, id, &c["after"])?;
+        }
+    } else {
+        apply(doc, c)?;
+    }
+    if let Err(e) = on_edit(c.clone()) {
+        if let Some(ann) = live {
+            let index = c["page"].as_u64().unwrap_or(0) as usize;
+            if let Some(pg) = page(doc, index) {
+                if c["before"].is_null() {
+                    let _: () = msg_send![&*pg, removeAnnotation: ann];
+                } else {
+                    let mut dummy_path = None;
+                    let cur_rect: NSRect = msg_send![ann, bounds];
+                    sync_live_annotation_geometry(
+                        ann,
+                        cur_rect,
+                        &c["before"],
+                        false,
+                        &mut dummy_path,
+                    );
+                    let id = c["id"].as_str().unwrap_or("");
+                    let _ = set_annotation_payload(ann, id, &c["before"]);
+                    if c["after"].is_null() {
+                        let _: () = msg_send![&*pg, addAnnotation: ann];
+                    }
+                }
+            }
+        } else {
+            let _ = apply(doc, &inverse(c));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+unsafe fn sync_live_gesture_on_doc(doc: &AnyObject, g: &mut Gesture, updated: bool) -> NSRect {
+    let is_ink_append = g.before.is_null() && g.current["type"] == "ink";
+    if g.live_annotation.is_none() {
+        let id = g.current["id"].as_str().unwrap_or("");
+        if let Ok(ann) = build_annotation(id, &g.current) {
+            if let Some(pg) = page(doc, g.page) {
+                let _: () = msg_send![&*pg, addAnnotation: &*ann];
+                if is_ink_append {
+                    let paths: Option<Retained<NSArray<AnyObject>>> = msg_send![&*ann, paths];
+                    g.ink_path = paths.and_then(|a| a.firstObject());
+                }
+                g.live_annotation = Some(ann);
+            }
+        }
+    } else if updated {
+        if let Some(ann) = g.live_annotation.as_deref() {
+            sync_live_annotation_geometry(
+                ann,
+                g.last_page_bounds,
+                &g.current,
+                is_ink_append,
+                &mut g.ink_path,
+            );
+        }
+    }
+    let new_page_bounds = bounds(&g.current);
+    let dirty_page = expand_rect(union_rect(g.last_page_bounds, new_page_bounds), 6.0);
+    g.last_page_bounds = new_page_bounds;
+    dirty_page
+}
+unsafe fn rollback_failed_drag_commit(doc: &AnyObject, g: &mut Gesture) -> bool {
+    let mut removed = false;
+    if g.committed.is_null() {
+        if let Some(ann) = g.live_annotation.take() {
+            if let Some(pg) = page(doc, g.page) {
+                let _: () = msg_send![&*pg, removeAnnotation: &*ann];
+                removed = true;
+            }
+        }
+        g.ink_path = None;
+    }
+    g.current = g.committed.clone();
+    g.last_page_bounds = bounds(&g.committed);
+    removed
+}
 impl Overlay {
     unsafe fn hit_point(&self, point: NSPoint) -> *mut NSView {
         if !contains(self.frame(), point) {
@@ -699,13 +932,23 @@ impl Overlay {
             .contains(NSEventModifierFlags::Command)
             && text == "z"
         {
-            self.history(event.modifierFlags().contains(NSEventModifierFlags::Shift));
+            if self.ivars().gesture.borrow().is_some() {
+                self.cancel_gesture();
+            } else {
+                self.history(event.modifierFlags().contains(NSEventModifierFlags::Shift));
+            }
         } else if matches!(text.as_str(), "\u{8}" | "\u{7f}" | "\u{f728}")
             || matches!(event.keyCode(), 51 | 117)
         {
             self.keyboard_delete();
         } else if text == "\u{1b}" {
-            if self.finish_memo() && self.finish_gesture() {
+            if self.ivars().gesture.borrow().is_some() {
+                self.cancel_gesture();
+                self.ivars().selected.borrow_mut().clear();
+                self.ivars().tool.set(0);
+                self.update_tool_buttons();
+                self.setNeedsDisplay(true);
+            } else if self.finish_memo() && self.finish_gesture() {
                 self.ivars().selected.borrow_mut().clear();
                 self.ivars().tool.set(0);
                 self.update_tool_buttons();
@@ -859,18 +1102,22 @@ impl Overlay {
         Some((index, point))
     }
     unsafe fn record(&self, c: Value, history: bool) -> bool {
+        self.record_with_live(c, history, None, false)
+    }
+    unsafe fn record_with_live(
+        &self,
+        c: Value,
+        history: bool,
+        live: Option<&AnyObject>,
+        already_synced: bool,
+    ) -> bool {
         let Some(pdf) = self.ivars().pdf.load() else {
             return false;
         };
         let Some(doc) = document(&pdf) else {
             return false;
         };
-        if let Err(e) = apply(&doc, &c) {
-            self.ivars().status.setStringValue(&NSString::from_str(&e));
-            return false;
-        }
-        if let Err(e) = (self.ivars().on_edit)(c.clone()) {
-            let _ = apply(&doc, &inverse(&c));
+        if let Err(e) = commit_live_command_on_doc(&doc, &c, live, already_synced, &*self.ivars().on_edit) {
             for index in command_pages(&c) {
                 annotations_changed(&pdf, &doc, index);
             }
@@ -897,6 +1144,52 @@ impl Overlay {
         }
         self.ivars().redo.borrow_mut().clear();
     }
+    unsafe fn cancel_gesture(&self) {
+        self.ivars().marquee.borrow_mut().take();
+        let Some(mut g) = self.ivars().gesture.borrow_mut().take() else {
+            return;
+        };
+        let Some(pdf) = self.ivars().pdf.load() else {
+            return;
+        };
+        let Some(doc) = document(&pdf) else {
+            return;
+        };
+        if g.before.is_null() {
+            if !g.committed.is_null() {
+                let _ = self.record_with_live(
+                    command(g.committed.clone(), Value::Null),
+                    false,
+                    g.live_annotation.as_deref(),
+                    false,
+                );
+            } else if let Some(ann) = g.live_annotation.take() {
+                if let Some(pg) = page(&doc, g.page) {
+                    let _: () = msg_send![&*pg, removeAnnotation: &*ann];
+                }
+                annotations_changed(&pdf, &doc, g.page);
+            }
+            self.ivars().selected.borrow_mut().clear();
+        } else {
+            if g.committed != g.before {
+                let _ = self.record_with_live(
+                    command(g.committed.clone(), g.before.clone()),
+                    false,
+                    g.live_annotation.as_deref(),
+                    false,
+                );
+            } else if let Some(ann) = g.live_annotation.as_deref() {
+                let cur_rect: NSRect = msg_send![ann, bounds];
+                let mut dummy_path = None;
+                sync_live_annotation_geometry(ann, cur_rect, &g.before, false, &mut dummy_path);
+                let id = g.before["id"].as_str().unwrap_or("");
+                let _ = set_annotation_payload(ann, id, &g.before);
+                annotations_changed(&pdf, &doc, g.page);
+            }
+            *self.ivars().selected.borrow_mut() = vec![g.before];
+        }
+        self.setNeedsDisplay(true);
+    }
     unsafe fn finish_gesture(&self) -> bool {
         self.ivars().marquee.borrow_mut().take();
         let gesture = self.ivars().gesture.borrow_mut().take();
@@ -905,7 +1198,12 @@ impl Overlay {
                 return true;
             }
             if g.current != g.committed
-                && !self.record(command(g.committed.clone(), g.current.clone()), false)
+                && !self.record_with_live(
+                    command(g.committed.clone(), g.current.clone()),
+                    false,
+                    g.live_annotation.as_deref(),
+                    true,
+                )
             {
                 *self.ivars().gesture.borrow_mut() = Some(g);
                 return false;
@@ -1035,6 +1333,7 @@ impl Overlay {
         let mut before = Value::Null;
         let mut current;
         let mut resize = false;
+        let mut live_annotation = None;
         if tool == 1 {
             let Some(pdf) = self.ivars().pdf.load() else {
                 return;
@@ -1042,12 +1341,9 @@ impl Overlay {
             let Some(doc) = document(&pdf) else {
                 return;
             };
-            let hit = read_page(&doc, index)
-                .into_iter()
-                .rev()
-                .find(|v| contains(bounds(v), p));
-            *self.ivars().selected.borrow_mut() = hit.clone().into_iter().collect();
-            if let Some(v) = hit {
+            let hit = hit_page_annotation(&doc, index, p);
+            *self.ivars().selected.borrow_mut() = hit.as_ref().map(|(v, _)| v.clone()).into_iter().collect();
+            if let Some((v, ann)) = hit {
                 if v["type"] == "note" && e.clickCount() > 1 {
                     self.edit_note(v);
                     return;
@@ -1059,6 +1355,7 @@ impl Overlay {
                     && (p.y - r.origin.y).abs() < tolerance;
                 before = v.clone();
                 current = v;
+                live_annotation = Some(ann);
             } else {
                 self.setNeedsDisplay(true);
                 return;
@@ -1082,6 +1379,7 @@ impl Overlay {
                 return;
             }
         }
+        let last_page_bounds = bounds(&current);
         *self.ivars().gesture.borrow_mut() = Some(Gesture {
             page: index,
             start: p,
@@ -1093,6 +1391,10 @@ impl Overlay {
             resize,
             last_commit: Instant::now(),
             committed: before,
+            live_annotation,
+            ink_path: None,
+            last_page_bounds,
+            last_overlay_dirty: None,
         });
     }
     unsafe fn drag(&self, e: &NSEvent, finish: bool) {
@@ -1117,82 +1419,113 @@ impl Overlay {
             }
             g.shape_started = true;
         }
-        let Some((_, p)) = self.event_point(e, Some(g.page)) else {
-            *self.ivars().gesture.borrow_mut() = Some(g);
-            return;
-        };
-        if g.before.is_null() {
-            if g.current["type"] == "ink" {
-                let points = g.current["points"].as_array_mut().unwrap();
-                if points.len() < MAX_POINTS {
-                    points.push(json!([p.x, p.y]));
-                }
-                let old = bounds(&g.current);
-                let minx = (old.origin.x + 2.0).min(g.start.x).min(p.x);
-                let miny = (old.origin.y + 2.0).min(g.start.y).min(p.y);
-                let maxx = (old.origin.x + old.size.width - 2.0)
-                    .max(g.start.x)
-                    .max(p.x);
-                let maxy = (old.origin.y + old.size.height - 2.0)
-                    .max(g.start.y)
-                    .max(p.y);
-                g.current["bounds"] =
-                    json!([minx - 2.0, miny - 2.0, maxx - minx + 4.0, maxy - miny + 4.0]);
-            } else {
-                g.current["bounds"] = json!([
-                    g.start.x.min(p.x),
-                    g.start.y.min(p.y),
-                    (p.x - g.start.x).abs().max(2.0),
-                    (p.y - g.start.y).abs().max(2.0)
-                ]);
-            }
-        } else {
-            let r = bounds(&g.before);
-            let mut target = r;
-            let note = g.before["type"] == "note";
-            if g.resize {
-                let top = r.origin.y + r.size.height;
-                target.origin.y = p.y.min(top - 2.0);
-                target.size.width = (p.x - r.origin.x).max(if note { NOTE_MIN_WIDTH } else { 2.0 });
-                target.size.height = top - target.origin.y;
-                if note {
-                    let text = g.before["text"].as_str().unwrap_or("");
-                    let fit = note_size(text, target.size.width).height;
-                    target.size.height = target.size.height.max(fit);
-                    target.origin.y = top - target.size.height;
-                }
-            } else {
-                target.origin.x += p.x - g.start.x;
-                target.origin.y += p.y - g.start.y;
-            }
-            g.current = transform(&g.before, target);
-            if note && g.resize {
-                g.current["sized"] = json!(true);
-            }
-        }
         let Some(pdf) = self.ivars().pdf.load() else {
             return;
         };
         let Some(doc) = document(&pdf) else {
             return;
         };
-        let _ = apply(&doc, &command(g.committed.clone(), g.current.clone()));
-        annotations_changed(&pdf, &doc, g.page);
+        let mut updated = false;
+        if let Some((_, p)) = self.event_point(e, Some(g.page)) {
+            updated = true;
+            if g.before.is_null() {
+                if g.current["type"] == "ink" {
+                    let points = g.current["points"].as_array_mut().unwrap();
+                    if points.len() < MAX_POINTS {
+                        points.push(json!([p.x, p.y]));
+                    }
+                    let old = bounds(&g.current);
+                    let minx = (old.origin.x + 2.0).min(g.start.x).min(p.x);
+                    let miny = (old.origin.y + 2.0).min(g.start.y).min(p.y);
+                    let maxx = (old.origin.x + old.size.width - 2.0)
+                        .max(g.start.x)
+                        .max(p.x);
+                    let maxy = (old.origin.y + old.size.height - 2.0)
+                        .max(g.start.y)
+                        .max(p.y);
+                    g.current["bounds"] =
+                        json!([minx - 2.0, miny - 2.0, maxx - minx + 4.0, maxy - miny + 4.0]);
+                } else {
+                    g.current["bounds"] = json!([
+                        g.start.x.min(p.x),
+                        g.start.y.min(p.y),
+                        (p.x - g.start.x).abs().max(2.0),
+                        (p.y - g.start.y).abs().max(2.0)
+                    ]);
+                }
+            } else {
+                let r = bounds(&g.before);
+                let mut target = r;
+                let note = g.before["type"] == "note";
+                if g.resize {
+                    let top = r.origin.y + r.size.height;
+                    target.origin.y = p.y.min(top - 2.0);
+                    target.size.width =
+                        (p.x - r.origin.x).max(if note { NOTE_MIN_WIDTH } else { 2.0 });
+                    target.size.height = top - target.origin.y;
+                    if note {
+                        let text = g.before["text"].as_str().unwrap_or("");
+                        let fit = note_size(text, target.size.width).height;
+                        target.size.height = target.size.height.max(fit);
+                        target.origin.y = top - target.size.height;
+                    }
+                } else {
+                    target.origin.x += p.x - g.start.x;
+                    target.origin.y += p.y - g.start.y;
+                }
+                g.current = transform(&g.before, target);
+                if note && g.resize {
+                    g.current["sized"] = json!(true);
+                }
+            }
+        } else if !finish {
+            *self.ivars().gesture.borrow_mut() = Some(g);
+            return;
+        }
+        let dirty_page = sync_live_gesture_on_doc(&doc, &mut g, updated);
         *self.ivars().selected.borrow_mut() = vec![g.current.clone()];
-        self.setNeedsDisplay(true);
+        if let Some(pg) = page(&doc, g.page) {
+            let dirty_pdf: NSRect = msg_send![&*pdf, convertRect: dirty_page, fromPage: &*pg];
+            pdf.setNeedsDisplayInRect(dirty_pdf);
+            let doc_view: Option<Retained<NSView>> = msg_send![&*pdf, documentView];
+            if let Some(dv) = doc_view {
+                let dirty_dv = dv.convertRect_fromView(dirty_pdf, Some(&pdf));
+                dv.setNeedsDisplayInRect(dirty_dv);
+            }
+            let cur_overlay = expand_rect(self.convertRect_fromView(dirty_pdf, Some(&pdf)), 8.0);
+            let dirty_overlay = match g.last_overlay_dirty {
+                Some(prev) => union_rect(prev, cur_overlay),
+                None => cur_overlay,
+            };
+            g.last_overlay_dirty = Some(cur_overlay);
+            self.setNeedsDisplayInRect(dirty_overlay);
+        }
         if finish || g.last_commit.elapsed() >= Duration::from_millis(100) {
             if g.current != g.committed {
-                if !self.record(command(g.committed.clone(), g.current.clone()), false) {
-                    g.current = g.committed.clone();
+                if !self.record_with_live(
+                    command(g.committed.clone(), g.current.clone()),
+                    false,
+                    g.live_annotation.as_deref(),
+                    true,
+                ) {
+                    if rollback_failed_drag_commit(&doc, &mut g) {
+                        annotations_changed(&pdf, &doc, g.page);
+                    }
                     *self.ivars().selected.borrow_mut() = (!g.committed.is_null())
                         .then(|| g.committed.clone())
                         .into_iter()
                         .collect();
                     self.setNeedsDisplay(true);
+                    if !finish && g.committed.is_null() {
+                        return;
+                    }
                 } else {
                     g.committed = g.current.clone();
                     g.last_commit = Instant::now();
                 }
+            } else if finish {
+                annotations_changed(&pdf, &doc, g.page);
+                self.setNeedsDisplay(true);
             }
         }
         if finish {
@@ -1635,6 +1968,275 @@ mod tests {
             assert_eq!(all.len(), 1);
             let foreign: Retained<NSString> = msg_send![&*all.objectAtIndex(0), contents];
             assert_eq!(foreign.to_string(), "foreign note");
+        });
+    }
+    #[test]
+    fn moved_ink_annotation_persists_ink_list_across_save_and_reopen() {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            use objc2_foundation::NSData;
+            let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+            let data = NSData::with_bytes(pdf_bytes);
+            let doc_alloc: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+            let doc: Retained<AnyObject> = msg_send![doc_alloc, initWithData: &*data];
+            let pg = page(&doc, 0).unwrap();
+
+            let before = json!({
+                "schema": 1,
+                "id": "ink-move-regression",
+                "page": 0,
+                "type": "ink",
+                "bounds": [120.0, 420.0, 120.0, 60.0],
+                "points": [[122.0, 422.0], [180.0, 460.0], [238.0, 478.0]]
+            });
+            apply(&doc, &command(Value::Null, before.clone())).unwrap();
+            let anns: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            let ann = anns.objectAtIndex(0);
+            let moved = transform(
+                &before,
+                NSRect::new(NSPoint::new(150.0, 435.0), NSSize::new(120.0, 60.0)),
+            );
+            let mut cached = None;
+            sync_live_annotation_geometry(&ann, bounds(&before), &moved, false, &mut cached);
+            set_annotation_payload(&ann, "ink-move-regression", &moved).unwrap();
+
+            let saved: Retained<NSData> = msg_send![&*doc, dataRepresentation];
+            let reload_alloc: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+            let reloaded: Retained<AnyObject> = msg_send![reload_alloc, initWithData: &*saved];
+            let rpg = page(&reloaded, 0).unwrap();
+            let ranns: Retained<NSArray<AnyObject>> = msg_send![&*rpg, annotations];
+            let rann = ranns.objectAtIndex(0);
+            let rbounds: NSRect = msg_send![&*rann, bounds];
+            assert!((rbounds.origin.x - 150.0).abs() < 1e-3 && (rbounds.origin.y - 435.0).abs() < 1e-3);
+            let paths: Retained<NSArray<AnyObject>> = msg_send![&*rann, paths];
+            let path = paths.objectAtIndex(0);
+            let mut p0 = NSPoint::ZERO;
+            let _: usize = msg_send![&*path, elementAtIndex: 0isize, associatedPoints: &mut p0];
+            let page_p0_x = rbounds.origin.x + p0.x;
+            let page_p0_y = rbounds.origin.y + p0.y;
+            assert!(
+                (page_p0_x - 152.0).abs() < 1e-3 && (page_p0_y - 437.0).abs() < 1e-3,
+                "reloaded Ink /InkList stayed at old coordinates ({page_p0_x}, {page_p0_y}) instead of (152.0, 437.0)"
+            );
+        });
+    }
+    #[test]
+    fn failed_periodic_commit_resets_last_page_bounds_for_highlight_and_ink() {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            use objc2_foundation::NSData;
+            let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+            let data = NSData::with_bytes(pdf_bytes);
+            let doc_alloc: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+            let doc: Retained<AnyObject> = msg_send![doc_alloc, initWithData: &*data];
+            let pg = page(&doc, 0).unwrap();
+
+            // 1. Highlight drag: 100 ms periodic commit fails, then next drag moves to the same target bounds.
+            let hl_before = json!({
+                "schema": 1,
+                "id": "hl-rollback",
+                "page": 0,
+                "type": "highlight",
+                "bounds": [30.0, 450.0, 120.0, 40.0],
+                "quads": [[30.0, 490.0], [150.0, 490.0], [30.0, 450.0], [150.0, 450.0]]
+            });
+            apply(&doc, &command(Value::Null, hl_before.clone())).unwrap();
+            let anns: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            let hl_ann = anns.objectAtIndex(0);
+            let target_rect = NSRect::new(NSPoint::new(90.0, 470.0), NSSize::new(160.0, 50.0));
+            let hl_moved = transform(&hl_before, target_rect);
+            let mut g = Gesture {
+                page: 0,
+                start: NSPoint::new(40.0, 460.0),
+                start_in_window: NSPoint::ZERO,
+                shape_started: true,
+                before: hl_before.clone(),
+                current: hl_moved.clone(),
+                resize: false,
+                last_commit: Instant::now() - Duration::from_millis(200),
+                committed: hl_before.clone(),
+                live_annotation: Some(hl_ann.clone()),
+                ink_path: None,
+                last_page_bounds: bounds(&hl_before),
+                last_overlay_dirty: None,
+            };
+            sync_live_gesture_on_doc(&doc, &mut g, true);
+            let cmd1 = command(g.committed.clone(), g.current.clone());
+            assert!(commit_live_command_on_doc(
+                &doc,
+                &cmd1,
+                g.live_annotation.as_deref(),
+                true,
+                &|_| Err("simulated save failure".into())
+            )
+            .is_err());
+            rollback_failed_drag_commit(&doc, &mut g);
+            assert_eq!(g.last_page_bounds, bounds(&hl_before));
+            assert_eq!(g.current, hl_before);
+
+            // Second drag moves to the exact same target_rect and succeeds.
+            g.current = hl_moved.clone();
+            sync_live_gesture_on_doc(&doc, &mut g, true);
+            let cmd2 = command(g.committed.clone(), g.current.clone());
+            assert!(commit_live_command_on_doc(
+                &doc,
+                &cmd2,
+                g.live_annotation.as_deref(),
+                true,
+                &|_| Ok(())
+            )
+            .is_ok());
+            let ann_bounds: NSRect = msg_send![&*hl_ann, bounds];
+            assert_eq!(ann_bounds, target_rect);
+            let quads: Retained<NSArray<NSValue>> = msg_send![&*hl_ann, quadrilateralPoints];
+            assert_eq!(quads.len(), 4);
+            // Annotation-relative top-left and bottom-left corners must match the resized height (50.0) & origin (0.0).
+            assert_eq!(quads.objectAtIndex(0).pointValue(), NSPoint::new(0.0, 50.0));
+            assert_eq!(quads.objectAtIndex(1).pointValue(), NSPoint::new(160.0, 50.0));
+            assert_eq!(quads.objectAtIndex(2).pointValue(), NSPoint::new(0.0, 0.0));
+            assert_eq!(quads.objectAtIndex(3).pointValue(), NSPoint::new(160.0, 0.0));
+
+            // 2. Ink resize/drag: 100 ms periodic commit fails, then next drag resizes to the same target bounds.
+            let ink_before = json!({
+                "schema": 1,
+                "id": "ink-rollback",
+                "page": 0,
+                "type": "ink",
+                "bounds": [100.0, 200.0, 80.0, 40.0],
+                "points": [[100.0, 200.0], [180.0, 240.0]]
+            });
+            apply(&doc, &command(Value::Null, ink_before.clone())).unwrap();
+            let anns: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            let ink_ann = anns.objectAtIndex(1);
+            let ink_target = NSRect::new(NSPoint::new(120.0, 210.0), NSSize::new(160.0, 80.0));
+            let ink_resized = transform(&ink_before, ink_target);
+            let mut ig = Gesture {
+                page: 0,
+                start: NSPoint::new(100.0, 200.0),
+                start_in_window: NSPoint::ZERO,
+                shape_started: true,
+                before: ink_before.clone(),
+                current: ink_resized.clone(),
+                resize: true,
+                last_commit: Instant::now() - Duration::from_millis(200),
+                committed: ink_before.clone(),
+                live_annotation: Some(ink_ann.clone()),
+                ink_path: None,
+                last_page_bounds: bounds(&ink_before),
+                last_overlay_dirty: None,
+            };
+            sync_live_gesture_on_doc(&doc, &mut ig, true);
+            let icmd1 = command(ig.committed.clone(), ig.current.clone());
+            assert!(commit_live_command_on_doc(
+                &doc,
+                &icmd1,
+                ig.live_annotation.as_deref(),
+                true,
+                &|_| Err("simulated save failure".into())
+            )
+            .is_err());
+            rollback_failed_drag_commit(&doc, &mut ig);
+            assert_eq!(ig.last_page_bounds, bounds(&ink_before));
+
+            ig.current = ink_resized;
+            sync_live_gesture_on_doc(&doc, &mut ig, true);
+            let paths: Retained<NSArray<AnyObject>> = msg_send![&*ink_ann, paths];
+            let path = paths.objectAtIndex(0);
+            let mut p1 = NSPoint::ZERO;
+            let _: usize = msg_send![&*path, elementAtIndex: 1isize, associatedPoints: &mut p1];
+            assert!(
+                (p1.x - 160.0).abs() < 1e-3 && (p1.y - 80.0).abs() < 1e-3,
+                "ink path stayed at stale scale ({}, {}) instead of (160.0, 80.0)",
+                p1.x,
+                p1.y
+            );
+        });
+    }
+    #[test]
+    fn failed_first_periodic_commit_removes_orphan_new_annotation() {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            use objc2_foundation::NSData;
+            let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+            let data = NSData::with_bytes(pdf_bytes);
+            let doc_alloc: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+            let doc: Retained<AnyObject> = msg_send![doc_alloc, initWithData: &*data];
+            let pg = page(&doc, 0).unwrap();
+
+            // Case A: new ink annotation added to page in sync_live_gesture_on_doc,
+            // then commit fails in on_edit.
+            let created = json!({
+                "schema": 1,
+                "id": "ink-orphan-a",
+                "page": 0,
+                "type": "ink",
+                "bounds": [48.0, 48.0, 34.0, 34.0],
+                "points": [[50.0, 50.0], [80.0, 80.0]]
+            });
+            let mut g = Gesture {
+                page: 0,
+                start: NSPoint::new(50.0, 50.0),
+                start_in_window: NSPoint::ZERO,
+                shape_started: true,
+                before: Value::Null,
+                current: created,
+                resize: false,
+                last_commit: Instant::now() - Duration::from_millis(200),
+                committed: Value::Null,
+                live_annotation: None,
+                ink_path: None,
+                last_page_bounds: NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(1.0, 1.0)),
+                last_overlay_dirty: None,
+            };
+            sync_live_gesture_on_doc(&doc, &mut g, true);
+            assert!(g.live_annotation.is_some());
+            let before_count: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            assert_eq!(before_count.len(), 1);
+
+            let cmd = command(g.committed.clone(), g.current.clone());
+            assert!(commit_live_command_on_doc(
+                &doc,
+                &cmd,
+                g.live_annotation.as_deref(),
+                true,
+                &|_| Err("simulated error".into())
+            )
+            .is_err());
+            rollback_failed_drag_commit(&doc, &mut g);
+            assert!(g.live_annotation.is_none());
+            assert!(g.ink_path.is_none());
+            let after_a: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            assert_eq!(after_a.len(), 0);
+
+            // Case B: brand-new annotation added to page whose commit fails BEFORE on_edit
+            // (simulated by bypassing commit_live_command_on_doc's on_edit removal).
+            let created_b = json!({
+                "schema": 1,
+                "id": "ink-orphan-b",
+                "page": 0,
+                "type": "ink",
+                "bounds": [98.0, 98.0, 24.0, 24.0],
+                "points": [[100.0, 100.0], [120.0, 120.0]]
+            });
+            let mut gb = Gesture {
+                page: 0,
+                start: NSPoint::new(100.0, 100.0),
+                start_in_window: NSPoint::ZERO,
+                shape_started: true,
+                before: Value::Null,
+                current: created_b,
+                resize: false,
+                last_commit: Instant::now() - Duration::from_millis(200),
+                committed: Value::Null,
+                live_annotation: None,
+                ink_path: None,
+                last_page_bounds: NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(1.0, 1.0)),
+                last_overlay_dirty: None,
+            };
+            sync_live_gesture_on_doc(&doc, &mut gb, true);
+            let before_b: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            assert_eq!(before_b.len(), 1);
+            assert!(rollback_failed_drag_commit(&doc, &mut gb));
+            assert!(gb.live_annotation.is_none());
+            let after_b: Retained<NSArray<AnyObject>> = msg_send![&*pg, annotations];
+            assert_eq!(after_b.len(), 0);
         });
     }
 }

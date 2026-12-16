@@ -37,9 +37,31 @@ pub enum Event {
     /// 고른 자료로 구술 면접을 시작한다. 폴더는 안의 자료로 풀어 넣는다.
     Interview(Vec<Value>),
 }
-thread_local! { static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) }; }
+thread_local! {
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static WAKE_IMMEDIATE: Cell<Option<fn()>> = const { Cell::new(None) };
+    static WAKE_DEFERRED: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+pub fn set_wake_hooks(immediate: fn(), deferred: fn()) {
+    WAKE_IMMEDIATE.with(|h| h.set(Some(immediate)));
+    WAKE_DEFERRED.with(|h| h.set(Some(deferred)));
+}
 fn enqueue(event: Event) {
+    let defer = matches!(event, Event::Open(_));
     EVENTS.with(|q| q.borrow_mut().push(event));
+    if defer {
+        WAKE_DEFERRED.with(|h| {
+            if let Some(f) = h.get() {
+                f();
+            }
+        });
+    } else {
+        WAKE_IMMEDIATE.with(|h| {
+            if let Some(f) = h.get() {
+                f();
+            }
+        });
+    }
 }
 pub fn drain() -> Vec<Event> {
     EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))

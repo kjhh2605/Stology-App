@@ -13,8 +13,10 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -124,8 +126,10 @@ struct PendingTranslation {
 
 struct PendingPdfLoad {
     tab_id: isize,
+    generation: u64,
     url: String,
-    rx: Receiver<Result<Vec<u8>, String>>,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<(isize, u64, Result<browser_pdf::PreparedPdf, String>)>,
 }
 
 /// A WKWebView subclass that suppresses Apple's default context menu items
@@ -426,6 +430,8 @@ struct Browser {
     loading_pill: Option<LoadingPill>,
     translations: Vec<PendingTranslation>,
     pdf_loads: Vec<PendingPdfLoad>,
+    pdf_load_gen: u64,
+    tab_pdf_gen: HashMap<isize, u64>,
 }
 
 fn ink() -> Retained<NSColor> {
@@ -1598,8 +1604,21 @@ impl Browser {
         }
         self.show_active();
     }
+    fn cancel_pdf_loads_for_tab(&mut self, tab_id: isize) {
+        self.pdf_loads.retain(|p| {
+            if p.tab_id == tab_id {
+                p.cancel.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+        self.pdf_load_gen += 1;
+        self.tab_pdf_gen.insert(tab_id, self.pdf_load_gen);
+    }
     unsafe fn begin_pdf_load(&mut self, tab_id: isize, url: String) {
-        self.pdf_loads.retain(|p| p.tab_id != tab_id);
+        self.cancel_pdf_loads_for_tab(tab_id);
+        let generation = self.tab_pdf_gen.get(&tab_id).copied().unwrap_or(self.pdf_load_gen);
         self.cancel_tab_translations(tab_id);
         self.clear_loading_for_tab(tab_id);
         if self.selection.as_ref().is_some_and(|s| s.tab_id == tab_id) {
@@ -1613,10 +1632,11 @@ impl Browser {
         if index == self.active && self.address.currentEditor().is_none() {
             self.address.setStringValue(&NSString::from_str(&url));
         }
+        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let ua = format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) {USER_AGENT_SUFFIX}");
-        browser_pdf::fetch_pdf(&url, &ua, tx);
-        self.pdf_loads.push(PendingPdfLoad { tab_id, url, rx });
+        browser_pdf::fetch_and_prepare_pdf(tab_id, generation, Arc::clone(&cancel), &url, &ua, tx);
+        self.pdf_loads.push(PendingPdfLoad { tab_id, generation, url, cancel, rx });
         if self.open {
             self.sync_progress();
         }
@@ -1659,21 +1679,34 @@ impl Browser {
         let mut finished = Vec::new();
         for pending in self.pdf_loads.drain(..) {
             match pending.rx.try_recv() {
-                Ok(result) => finished.push((pending.tab_id, pending.url, result)),
+                Ok((tab_id, generation, result)) => {
+                    if !pending.cancel.load(Ordering::Acquire) {
+                        finished.push((tab_id, generation, pending.url, result));
+                    }
+                }
                 Err(TryRecvError::Empty) => still_loading.push(pending),
                 Err(TryRecvError::Disconnected) => {
-                    finished.push((pending.tab_id, pending.url, Err("PDF 불러오기가 중단되었습니다.".into())));
+                    if !pending.cancel.load(Ordering::Acquire) {
+                        finished.push((
+                            pending.tab_id,
+                            pending.generation,
+                            pending.url,
+                            Err("PDF 불러오기가 중단되었습니다.".into()),
+                        ));
+                    }
                 }
             }
         }
         self.pdf_loads = still_loading;
-        for (tab_id, url, result) in finished {
+        for (tab_id, generation, url, result) in finished {
+            if self.tab_pdf_gen.get(&tab_id).copied() != Some(generation) {
+                continue;
+            }
             let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else { continue };
             match result {
-                Ok(bytes) => {
-                    let pdf_result = PdfTab::from_bytes(
-                        url.clone(),
-                        &bytes,
+                Ok(prepared) => {
+                    let pdf_result = PdfTab::from_prepared(
+                        prepared,
                         self.page.bounds(),
                         &self.controller,
                         |html| {
@@ -1713,7 +1746,7 @@ impl Browser {
         }
     }
     unsafe fn drop_tab_pdf(&mut self, tab_id: isize) {
-        self.pdf_loads.retain(|p| p.tab_id != tab_id);
+        self.cancel_pdf_loads_for_tab(tab_id);
         let old = self.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| t.pdf.take());
         if let Some(pdf) = old {
             self.teardown_pdf(&pdf);
@@ -2166,7 +2199,8 @@ impl Browser {
     }
     unsafe fn close_tab(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
-        self.pdf_loads.retain(|p| p.tab_id != tab.id);
+        self.cancel_pdf_loads_for_tab(tab.id);
+        self.tab_pdf_gen.remove(&tab.id);
         self.cancel_tab_translations(tab.id);
         self.clear_loading_for_tab(tab.id);
         if self.selection.as_ref().is_some_and(|s| s.tab_id == tab.id) {
@@ -2625,6 +2659,8 @@ pub unsafe fn install(parent: &NSView, key: &str, session_only: bool) {
         loading_pill: None,
         translations: Vec::new(),
         pdf_loads: Vec::new(),
+        pdf_load_gen: 0,
+        tab_pdf_gen: HashMap::new(),
     };
     for tab in saved.tabs {
         let tab = make_tab(&browser.controller, browser.next_id, tab);
@@ -2658,6 +2694,15 @@ pub unsafe fn set_frames(split: &Split, insets: [f64; 2], y: f64, height: f64) {
         b.divider.setFrame(rect(split.divider_x, y, layout::DIVIDER_WIDTH, height));
         theme::sync_surface_shadow(&b.panel);
         b.layout();
+    });
+}
+
+pub unsafe fn poll_pdf_loads() {
+    with(|b| {
+        b.poll_pdf_loads();
+        if b.open {
+            b.sync_progress();
+        }
     });
 }
 
