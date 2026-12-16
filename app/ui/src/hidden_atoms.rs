@@ -77,6 +77,7 @@ pub type Step<'a> = &'a dyn Fn(usize, bool) -> usize;
 #[derive(Debug, Default)]
 pub struct Structure {
     atoms: Vec<Atom>,
+    has_tables: bool,
 }
 
 fn is_line(kind: &Kind) -> bool {
@@ -121,7 +122,8 @@ impl Structure {
                 _ => kept.push(atom),
             }
         }
-        Self { atoms: kept }
+        let has_tables = kept.iter().any(|atom| atom.kind == Kind::Table);
+        Self { atoms: kept, has_tables }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,7 +197,10 @@ impl Structure {
     /// The line breaks under a quote that `range` selects, when it selects
     /// nothing else.
     pub fn gap_holding(&self, range: &Range<usize>) -> Option<Range<usize>> {
-        self.atoms.iter()
+        let start = self.atoms.partition_point(|atom| atom.bytes.end < range.end);
+        self.atoms[start..]
+            .iter()
+            .take_while(|atom| atom.bytes.start <= range.start)
             .find(|atom| atom.kind == Kind::Gap && atom.bytes.start <= range.start && range.end <= atom.bytes.end)
             .map(|atom| atom.bytes.clone())
     }
@@ -203,9 +208,9 @@ impl Structure {
     /// The drawn block that ends where the caret stands at the start of the
     /// line below it.
     pub fn drawn_before(&self, at: usize) -> Option<Range<usize>> {
-        self.atoms.iter()
-            .find(|atom| matches!(atom.kind, Kind::Drawn | Kind::Table) && atom.bytes.end == at)
-            .map(|atom| atom.bytes.clone())
+        let index = self.index_at(at.checked_sub(1)?)?;
+        let atom = &self.atoms[index];
+        (matches!(atom.kind, Kind::Drawn | Kind::Table) && atom.bytes.end == at).then(|| atom.bytes.clone())
     }
 
     /// The note ends with a hidden line, blank lines aside: there is no
@@ -220,11 +225,13 @@ impl Structure {
     /// text: at the end of marked text it is inside, before marked text it is
     /// outside, and at the start of a line it is inside what the line opens with.
     fn side(&self, source: &str, cluster: &Range<usize>) -> usize {
-        let closes = self.atoms.iter().any(|atom| {
-            cluster.start <= atom.bytes.start
-                && atom.bytes.end <= cluster.end
-                && matches!(&atom.kind, Kind::Mark { content, .. } if content.end <= atom.bytes.start)
-        });
+        let start = self.atoms.partition_point(|atom| atom.bytes.start < cluster.start);
+        let closes = self.atoms[start..].iter()
+            .take_while(|atom| atom.bytes.start < cluster.end)
+            .any(|atom| {
+                atom.bytes.end <= cluster.end
+                    && matches!(&atom.kind, Kind::Mark { content, .. } if content.end <= atom.bytes.start)
+            });
         if closes || self.visible_before(source, cluster.start) {
             cluster.start
         } else {
@@ -234,7 +241,11 @@ impl Structure {
 
     /// Something the reader sees stands on this line right before `at`.
     fn visible_before(&self, source: &str, at: usize) -> bool {
-        !at_line_start(source, at) && !self.atoms.iter().any(|atom| atom.bytes.end == at && atom.kind == Kind::Prefix)
+        if at_line_start(source, at) {
+            return false;
+        }
+        !self.index_at(at.saturating_sub(1))
+            .is_some_and(|i| self.atoms[i].bytes.end == at && self.atoms[i].kind == Kind::Prefix)
     }
 
     /// Where a caret that was at `from` and is asked to go to `to` comes to rest.
@@ -463,7 +474,11 @@ impl Structure {
 
     /// Rule 7. Returns whether a line break was added to the replacement.
     fn keep_table_apart(&self, source: &str, range: &Range<usize>, replacement: &mut String) -> bool {
-        let Some(table) = self.atoms.iter().find(|atom| atom.kind == Kind::Table && atom.bytes.start >= range.end) else {
+        if !self.has_tables {
+            return false;
+        }
+        let start = self.atoms.partition_point(|atom| atom.bytes.start < range.end);
+        let Some(table) = self.atoms[start..].iter().find(|atom| atom.kind == Kind::Table && atom.bytes.start >= range.end) else {
             return false;
         };
         let gap = &source[range.end..table.bytes.start];
@@ -561,13 +576,15 @@ impl Structure {
                     }
                 }
                 let start = line_start(source, b);
-                if let Some(prefix) = self.atoms.iter().find(|atom| atom.kind == Kind::Prefix && atom.bytes.start == start) {
+                let p_idx = self.atoms.partition_point(|atom| atom.bytes.start < start);
+                if let Some(prefix) = self.atoms.get(p_idx).filter(|atom| atom.kind == Kind::Prefix && atom.bytes.start == start) {
                     // At the start of the line's text the prefix alone goes,
                     // as Backspace does there; further in, only that text.
                     let floor = if b > prefix.bytes.end { prefix.bytes.end } else { prefix.bytes.start };
                     a = a.max(floor.min(b));
                 }
-                if let Some(above) = self.atoms.iter().rev().find(|atom| is_line(&atom.kind) && atom.bytes.end <= b) {
+                let end_idx = self.atoms.partition_point(|atom| atom.bytes.end <= b);
+                if let Some(above) = self.atoms[..end_idx].iter().rev().find(|atom| is_line(&atom.kind) && atom.bytes.end <= b) {
                     a = a.max(above.bytes.end.min(b));
                 }
             }
@@ -609,22 +626,29 @@ impl Structure {
         // Rule 5 first: marks whose text goes entirely go with it, unless new
         // text takes its place between them. That may empty the marks around.
         let inside = |whole: &Range<usize>, a: usize, b: usize| a <= whole.start && whole.end <= b;
-        while let Some(span) = self.atoms.iter().find_map(|atom| match &atom.kind {
-            Kind::Mark { span, content }
-                if !content.is_empty()
-                    && inside(content, a, b)
-                    && !inside(span, a, b)
-                    && (text.is_empty() || a != content.start) =>
-            {
-                Some(span.clone())
-            }
-            _ => None,
-        }) {
+        while let Some(span) = {
+            let lo = self.atoms.partition_point(|atom| atom.bytes.end < a);
+            self.atoms[lo..]
+                .iter()
+                .take_while(|atom| atom.bytes.start <= b)
+                .find_map(|atom| match &atom.kind {
+                    Kind::Mark { span, content }
+                        if !content.is_empty()
+                            && inside(content, a, b)
+                            && !inside(span, a, b)
+                            && (text.is_empty() || a != content.start) =>
+                    {
+                        Some(span.clone())
+                    }
+                    _ => None,
+                })
+        } {
             (a, b) = (a.min(span.start), b.max(span.end));
         }
         // Rule 4.
         let mut kept: Vec<(Range<usize>, bool)> = Vec::new();
-        for atom in self.atoms.iter().filter(|atom| atom.bytes.start < b && a < atom.bytes.end) {
+        let lo = self.atoms.partition_point(|atom| atom.bytes.end <= a);
+        for atom in self.atoms[lo..].iter().take_while(|atom| atom.bytes.start < b) {
             let stays = match &atom.kind {
                 Kind::Prefix | Kind::Tail { .. } => false,
                 Kind::Mark { span, .. } => !inside(span, a, b),

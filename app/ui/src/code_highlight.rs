@@ -361,14 +361,53 @@ struct Highlighted {
     spans: Vec<(usize, Range<usize>, [u8; 3])>,
 }
 
+struct HighlightCache {
+    tick: u64,
+    entries: std::collections::HashMap<u64, (u64, std::rc::Rc<Highlighted>)>,
+}
+
+impl HighlightCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: u64, lengths: &[usize]) -> Option<std::rc::Rc<Highlighted>> {
+        let entry = self.entries.get_mut(&key)?;
+        if entry.1.lengths != lengths {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: u64, value: std::rc::Rc<Highlighted>) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= HIGHLIGHT_CACHE_BLOCKS {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, value));
+    }
+}
+
 thread_local! {
     /// Highlighted blocks by the hash of their fence info and text. A note
     /// is styled again on every key, and only the block being written in
     /// has changed: the others are found here.
-    static HIGHLIGHTED: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Highlighted>>> = Default::default();
+    static HIGHLIGHTED: std::cell::RefCell<HighlightCache> = std::cell::RefCell::new(HighlightCache::new());
     static HIGHLIGHT_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-/// Blocks kept before the oldest work is thrown away with the rest.
+/// Blocks kept before the least-recently-used entry is evicted.
 const HIGHLIGHT_CACHE_BLOCKS: usize = 512;
 
 /// Code blocks highlighted from scratch since the last call. Typing in one
@@ -378,16 +417,69 @@ pub fn take_highlight_runs() -> usize {
     HIGHLIGHT_RUNS.with(|runs| runs.replace(0))
 }
 
-fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowStr<'_>, Range<usize>)]) -> Highlighted {
+#[derive(Clone, Debug)]
+pub struct CodeFragment {
+    pub bytes: Range<usize>,
+    /// `None` when `&source[bytes]` matches the parser text directly.
+    pub synthesized: Option<String>,
+}
+
+impl CodeFragment {
+    pub fn text<'a>(&'a self, source: &'a str) -> &'a str {
+        self.synthesized
+            .as_deref()
+            .unwrap_or_else(|| &source[self.bytes.clone()])
+    }
+
+    pub fn is_direct(&self, source: &str) -> bool {
+        match &self.synthesized {
+            None => true,
+            Some(text) => source.get(self.bytes.clone()) == Some(text.as_str()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.synthesized
+            .as_deref()
+            .map_or_else(|| self.bytes.len(), str::len)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CodeBlockInput {
+    pub info: String,
+    pub bytes: Range<usize>,
+    pub fragments: Vec<CodeFragment>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedCodeHighlight {
+    pub key: u64,
+    pub bytes: Range<usize>,
+    pub info: String,
+    pub frag_count: usize,
+    /// Highlight spans with byte offsets relative to `bytes.start`.
+    pub relative_spans: std::rc::Rc<Vec<HighlightSpan>>,
+}
+
+fn highlight_block_fragments(
+    source: &str,
+    info: &str,
+    fragments: &[CodeFragment],
+) -> Highlighted {
     HIGHLIGHT_RUNS.with(|runs| runs.set(runs.get() + 1));
-    let mut block = Highlighted { lengths: fragments.iter().map(|(code, _)| code.len()).collect(), spans: Vec::new() };
+    let lengths: Vec<usize> = fragments.iter().map(CodeFragment::len).collect();
+    let mut block = Highlighted {
+        lengths,
+        spans: Vec::new(),
+    };
     // Inference sees parser text, excluding quote/list prefixes and
     // the closing fence; no guesses about source string boundaries.
     let language = if info.trim().is_empty() {
         if block.lengths.iter().sum::<usize>() > MAX_INFERENCE_BYTES {
             "text".to_string()
         } else {
-            let body: String = fragments.iter().map(|(code, _)| code.as_ref()).collect();
+            let body: String = fragments.iter().map(|frag| frag.text(source)).collect();
             effective_language(info, &body)
         }
     } else {
@@ -398,12 +490,11 @@ fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowSt
         return block;
     };
     let mut highlighter = HighlightLines::new(syntax, theme);
-    for (index, (code, bytes)) in fragments.iter().enumerate() {
-        // Synthesized parser fragments advance lexer state without
-        // guessing a source offset or touching unrelated characters.
-        let direct = source.get(bytes.clone()) == Some(code.as_ref());
+    for (index, frag) in fragments.iter().enumerate() {
+        let code = frag.text(source);
+        let direct = frag.is_direct(source);
         let mut offset = 0;
-        for line in LinesWithEndings::from(code.as_ref()) {
+        for line in LinesWithEndings::from(code) {
             if let Ok(tokens) = highlighter.highlight_line(line, syntaxes) {
                 if direct {
                     let mut token_offset = offset;
@@ -411,7 +502,15 @@ fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowSt
                         let end = token_offset + token.len();
                         if end > token_offset {
                             let color = style.foreground;
-                            block.spans.push((index, token_offset..end, [color.r, color.g, color.b]));
+                            let rgb = [color.r, color.g, color.b];
+                            if let Some((last_idx, last_range, last_rgb)) = block.spans.last_mut() {
+                                if *last_idx == index && last_range.end == token_offset && *last_rgb == rgb {
+                                    last_range.end = end;
+                                    token_offset = end;
+                                    continue;
+                                }
+                            }
+                            block.spans.push((index, token_offset..end, rgb));
                         }
                         token_offset = end;
                     }
@@ -423,39 +522,169 @@ fn highlight_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowSt
     block
 }
 
-/// A block's colours, from the cache when the same fence info and text were
-/// highlighted before.
-fn cached_block(source: &str, info: &str, fragments: &[(pulldown_cmark::CowStr<'_>, Range<usize>)]) -> std::rc::Rc<Highlighted> {
+fn block_key(source: &str, info: &str, fragments: &[CodeFragment]) -> (u64, Vec<usize>) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     info.hash(&mut hasher);
-    for (code, bytes) in fragments {
-        code.as_ref().hash(&mut hasher);
-        (source.get(bytes.clone()) == Some(code.as_ref())).hash(&mut hasher);
+    let mut lengths = Vec::with_capacity(fragments.len());
+    for frag in fragments {
+        let text = frag.text(source);
+        text.hash(&mut hasher);
+        frag.is_direct(source).hash(&mut hasher);
+        lengths.push(text.len());
     }
-    let key = hasher.finish();
-    let known = HIGHLIGHTED.with(|blocks| blocks.borrow().get(&key).cloned())
-        .filter(|known| known.lengths.iter().copied().eq(fragments.iter().map(|(code, _)| code.len())));
-    known.unwrap_or_else(|| {
-        let fresh = std::rc::Rc::new(highlight_block(source, info, fragments));
-        HIGHLIGHTED.with(|blocks| {
-            let mut blocks = blocks.borrow_mut();
-            if blocks.len() >= HIGHLIGHT_CACHE_BLOCKS {
-                blocks.clear();
+    (hasher.finish(), lengths)
+}
+
+/// A block's colours, from the cache when the same fence info and text were
+/// highlighted before.
+fn cached_block_fragments(
+    source: &str,
+    info: &str,
+    fragments: &[CodeFragment],
+) -> (u64, std::rc::Rc<Highlighted>) {
+    let (key, lengths) = block_key(source, info, fragments);
+    if let Some(known) = HIGHLIGHTED.with(|cache| cache.borrow_mut().get(key, &lengths)) {
+        return (key, known);
+    }
+    let fresh = std::rc::Rc::new(highlight_block_fragments(source, info, fragments));
+    HIGHLIGHTED.with(|cache| cache.borrow_mut().insert(key, fresh.clone()));
+    (key, fresh)
+}
+
+fn relative_spans_for_block(
+    block_start: usize,
+    fragments: &[CodeFragment],
+    colours: &Highlighted,
+) -> Vec<HighlightSpan> {
+    let mut result = Vec::with_capacity(colours.spans.len());
+    for (index, range, rgb) in &colours.spans {
+        let start = fragments[*index].bytes.start.saturating_sub(block_start);
+        let bytes = start + range.start..start + range.end;
+        if let Some(last) = result
+            .last_mut()
+            .filter(|last: &&mut HighlightSpan| last.bytes.end == bytes.start && last.rgb == *rgb)
+        {
+            last.bytes.end = bytes.end;
+        } else {
+            result.push(HighlightSpan { bytes, rgb: *rgb });
+        }
+    }
+    result
+}
+
+/// Highlight code blocks using pre-parsed `CodeBlockInput`s without re-parsing Markdown.
+/// Reuses `CachedCodeHighlight` spans directly for blocks outside the edited byte range,
+/// and prioritizes blocks intersecting `priority_range` (visible viewport / edited range).
+pub fn highlight_blocks_incremental(
+    source: &str,
+    inputs: &[CodeBlockInput],
+    previous: &[CachedCodeHighlight],
+    unchanged_prefix: usize,
+    unchanged_suffix_old: usize,
+    delta: isize,
+    priority_range: Option<Range<usize>>,
+) -> (Vec<HighlightSpan>, Vec<CachedCodeHighlight>) {
+    if inputs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let unchanged_suffix_new = (unchanged_suffix_old as isize + delta).max(0) as usize;
+    let find_prev = |old_range: &Range<usize>, info: &str, frag_count: usize| -> Option<&CachedCodeHighlight> {
+        let idx = previous.partition_point(|p| p.bytes.start < old_range.start);
+        previous.get(idx).filter(|p| {
+            p.bytes == *old_range && p.frag_count == frag_count && p.info == info
+        })
+    };
+
+    let mut per_block: Vec<Option<CachedCodeHighlight>> = vec![None; inputs.len()];
+    let mut priority_indices = Vec::new();
+    let mut rest_indices = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let is_priority = priority_range
+            .as_ref()
+            .is_some_and(|prio| input.bytes.start < prio.end && prio.start < input.bytes.end);
+        if is_priority {
+            priority_indices.push(i);
+        } else {
+            rest_indices.push(i);
+        }
+    }
+
+    for i in priority_indices.into_iter().chain(rest_indices) {
+        let input = &inputs[i];
+        let reused = if input.bytes.end <= unchanged_prefix {
+            find_prev(&input.bytes, &input.info, input.fragments.len()).map(|prev| CachedCodeHighlight {
+                key: prev.key,
+                bytes: input.bytes.clone(),
+                info: prev.info.clone(),
+                frag_count: prev.frag_count,
+                relative_spans: prev.relative_spans.clone(),
+            })
+        } else if input.bytes.start >= unchanged_suffix_new {
+            let old_start = (input.bytes.start as isize - delta) as usize;
+            let old_end = (input.bytes.end as isize - delta) as usize;
+            find_prev(&(old_start..old_end), &input.info, input.fragments.len()).map(|prev| {
+                CachedCodeHighlight {
+                    key: prev.key,
+                    bytes: input.bytes.clone(),
+                    info: prev.info.clone(),
+                    frag_count: prev.frag_count,
+                    relative_spans: prev.relative_spans.clone(),
+                }
+            })
+        } else {
+            None
+        };
+
+        let cached = reused.unwrap_or_else(|| {
+            let (key, colours) = cached_block_fragments(source, &input.info, &input.fragments);
+            let rel = std::rc::Rc::new(relative_spans_for_block(
+                input.bytes.start,
+                &input.fragments,
+                &colours,
+            ));
+            CachedCodeHighlight {
+                key,
+                bytes: input.bytes.clone(),
+                info: input.info.clone(),
+                frag_count: input.fragments.len(),
+                relative_spans: rel,
             }
-            blocks.insert(key, fresh.clone());
         });
-        fresh
-    })
+        per_block[i] = Some(cached);
+    }
+
+    let mut next_cache = Vec::with_capacity(inputs.len());
+    let mut result = Vec::new();
+    for entry in per_block.into_iter().flatten() {
+        let base = entry.bytes.start;
+        for span in entry.relative_spans.iter() {
+            let bytes = base + span.bytes.start..base + span.bytes.end;
+            if let Some(last) = result
+                .last_mut()
+                .filter(|last: &&mut HighlightSpan| last.bytes.end == bytes.start && last.rgb == span.rgb)
+            {
+                last.bytes.end = bytes.end;
+            } else {
+                result.push(HighlightSpan { bytes, rgb: span.rgb });
+            }
+        }
+        next_cache.push(entry);
+    }
+    (result, next_cache)
 }
 
 /// Colours of one code block's text by its fence info, for read-only views
 /// such as chat answers. Ranges are UTF-8 offsets into `code`, adjacent runs
 /// of one colour merged. Unknown languages and Plain Text yield nothing.
 pub fn highlight_code(info: &str, code: &str) -> Vec<HighlightSpan> {
-    let fragments = [(pulldown_cmark::CowStr::Borrowed(code), 0..code.len())];
+    let fragments = [CodeFragment {
+        bytes: 0..code.len(),
+        synthesized: None,
+    }];
     let mut result = Vec::<HighlightSpan>::new();
-    for (_, bytes, rgb) in &cached_block(code, info, &fragments).spans {
+    let (_, colours) = cached_block_fragments(code, info, &fragments);
+    for (_, bytes, rgb) in &colours.spans {
         if let Some(last) = result.last_mut().filter(|last| last.bytes.end == bytes.start && last.rgb == *rgb) {
             last.bytes.end = bytes.end;
         } else {
@@ -470,37 +699,36 @@ pub fn highlight_code(info: &str, code: &str) -> Vec<HighlightSpan> {
 /// Markdown parsing prevents inline code and longer nested fences from being
 /// mistaken for separate blocks; UTF-8 offsets always refer to original source.
 pub fn highlight_markdown(source: &str) -> Vec<HighlightSpan> {
-    let mut result = Vec::<HighlightSpan>::new();
-    let mut block: Option<(String, Vec<(pulldown_cmark::CowStr<'_>, Range<usize>)>)> = None;
+    let mut inputs = Vec::<CodeBlockInput>::new();
+    let mut current: Option<(String, Range<usize>, Vec<CodeFragment>)> = None;
     for (event, bytes) in super::parse(source).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language))) => {
-                block = Some((language.into_string(), Vec::new()));
+                current = Some((language.into_string(), bytes, Vec::new()));
             }
             Event::Text(code) => {
-                if let Some((_, fragments)) = block.as_mut() {
-                    fragments.push((code, bytes));
+                if let Some((_, _, fragments)) = current.as_mut() {
+                    let synthesized = if source.get(bytes.clone()) == Some(code.as_ref()) {
+                        None
+                    } else {
+                        Some(code.into_string())
+                    };
+                    fragments.push(CodeFragment { bytes, synthesized });
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                let Some((info, fragments)) = block.take() else {
-                    continue;
-                };
-                let colours = cached_block(source, &info, &fragments);
-                for (index, range, rgb) in &colours.spans {
-                    let start = fragments[*index].1.start;
-                    let bytes = start + range.start..start + range.end;
-                    if let Some(last) = result.last_mut().filter(|last| last.bytes.end == bytes.start && last.rgb == *rgb) {
-                        last.bytes.end = bytes.end;
-                    } else {
-                        result.push(HighlightSpan { bytes, rgb: *rgb });
-                    }
+                if let Some((info, block_bytes, fragments)) = current.take() {
+                    inputs.push(CodeBlockInput {
+                        info,
+                        bytes: block_bytes,
+                        fragments,
+                    });
                 }
             }
             _ => {}
         }
     }
-    result
+    highlight_blocks_incremental(source, &inputs, &[], 0, 0, 0, None).0
 }
 
 #[cfg(test)]

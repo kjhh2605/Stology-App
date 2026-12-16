@@ -294,13 +294,18 @@ impl MarkdownEditor {
     /// of them stood, the caret on it: what is typed or pasted next takes
     /// their place.
     unsafe fn open_line_for_blocks(&self) -> bool {
-        let source = self.string().to_string();
-        let (note, rows) = note_rows(&source);
-        let selected = self.selected_blocks(&source, &note);
-        if selected.is_empty() || !self.blocks_usable() {
+        if self.ivars().selected_blocks.borrow().1.is_empty() || !self.blocks_usable() {
             return false;
         }
-        let counted = recounted(&source, &note, &rows, &selected, None, None);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let (note, rows) = note_rows(source);
+        let selected = self.selected_blocks(source, &note);
+        if selected.is_empty() {
+            return false;
+        }
+        let counted = recounted(source, &note, &rows, &selected, None, None);
         let (base, blocks) = counted.as_ref().map_or((source.as_str(), &note), |(counted, blocks)| (counted.as_str(), blocks));
         let Some((mut result, _)) = note_blocks::reordered(base, blocks, &selected, None) else {
             return false;
@@ -316,8 +321,8 @@ impl MarkdownEditor {
         }
         self.clear_block_selection();
         // An empty line that was the selection is that line already.
-        if result == source {
-            self.setSelectedRange(NSRange::new(utf16_offset(&source, caret), 0));
+        if result == *source {
+            self.setSelectedRange(NSRange::new(model.offsets.utf16_offset(caret), 0));
             return true;
         }
         commit_source(self, &result, Some(caret))

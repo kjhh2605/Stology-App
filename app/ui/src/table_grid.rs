@@ -39,6 +39,19 @@ impl InlineTableSpec {
     }
 }
 
+fn after_grid_line_in(source: &str, tables: &[InlineTableSpec], at: usize) -> bool {
+    let before = &source[..at];
+    before.ends_with('\n')
+        && before
+            .trim_end_matches(['\r', '\n'])
+            .lines()
+            .last()
+            .is_some_and(|l| l.contains('|'))
+        && !before.ends_with("\n\n")
+        && !before.ends_with("\r\n\r\n")
+        && tables.iter().any(|t| t.bytes.end == at)
+}
+
 fn after_grid_line(source: &str, at: usize) -> bool {
     let before = &source[..at];
     before.ends_with('\n')
@@ -182,11 +195,12 @@ unsafe fn move_grid_selection(view: &InlineTable, key: u16) -> bool {
 /// The table a grid shows, read from the note as it is now.
 unsafe fn grid_spec(view: &InlineTable) -> Option<(Retained<NSTextView>, String, InlineTableSpec)> {
     let text = view.ivars().text.load()?;
-    let source = text.string().to_string();
-    let spec = table_previews(&source)
-        .into_iter()
-        .find(|t| utf16_range(&source, t.bytes.clone()) == view.ivars().range.get())?;
-    Some((text, source, spec))
+    with_text_model(&text, |source| {
+        let spec = table_previews(source)
+            .into_iter()
+            .find(|t| utf16_range(source, t.bytes.clone()) == view.ivars().range.get())?;
+        Some((text.clone(), source.to_owned(), spec))
+    })
 }
 
 /// Keys while cells are selected. Arrows and Tab move, typing opens the cell,
@@ -321,10 +335,11 @@ unsafe fn leave_grid(view: &InlineTable) {
     };
     view.clear_selection();
     let range = view.ivars().range.get();
-    let source = text.string().to_string();
-    let end = byte_for_utf16(&source, range.location + range.length);
-    let below = table_separator(&source, end).map_or(end, |separator| separator.end);
-    text.setSelectedRange(NSRange::new(utf16_offset(&source, below), 0));
+    with_text_model(&text, |source| {
+        let end = byte_for_utf16(source, range.location + range.length);
+        let below = table_separator(source, end).map_or(end, |separator| separator.end);
+        text.setSelectedRange(NSRange::new(utf16_offset(source, below), 0));
+    });
     if let Some(window) = text.window() {
         window.makeFirstResponder(Some(&text));
     }
@@ -590,11 +605,14 @@ unsafe fn grid_menu(cell: &TableCell, event: &NSEvent) {
         menu.addItem(&item);
     }
     // Where the whole table sits in its row.
-    let source = view.ivars().text.load().map(|t| t.string().to_string()).unwrap_or_default();
-    let current = table_previews(&source)
-        .into_iter()
-        .find(|t| utf16_range(&source, t.bytes.clone()) == view.ivars().range.get())
-        .map(|t| t.placement());
+    let current = view.ivars().text.load().and_then(|t| {
+        with_text_model(&t, |source| {
+            table_previews(source)
+                .into_iter()
+                .find(|tbl| utf16_range(source, tbl.bytes.clone()) == view.ivars().range.get())
+                .map(|tbl| tbl.placement())
+        })
+    });
     // Rows and columns, from the cell the menu was opened on.
     let (row, column) = cell.position();
     let (rows, columns) = grid_spec(&view).map_or((1, 1), |(_, _, spec)| {
@@ -769,11 +787,13 @@ unsafe fn resize_grid_pair(divider: &GridDivider, event: &NSEvent) {
     let Some(text) = grid.ivars().text.load() else {
         return;
     };
-    let source = text.string().to_string();
-    let Some(spec) = table_previews(&source)
-        .into_iter()
-        .find(|t| utf16_range(&source, t.bytes.clone()) == grid.ivars().range.get())
-    else {
+    let (source, spec) = with_text_model(&text, |source| {
+        let spec = table_previews(source)
+            .into_iter()
+            .find(|t| utf16_range(source, t.bytes.clone()) == grid.ivars().range.get());
+        (source.to_owned(), spec)
+    });
+    let Some(spec) = spec else {
         return;
     };
     let sizes: Vec<f64> = grid

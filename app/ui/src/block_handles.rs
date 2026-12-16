@@ -101,19 +101,20 @@ impl MarkdownEditor {
     /// Outline of every block in view coordinates. Attachments use their
     /// overlay; text uses its lines without the spacing around them.
     unsafe fn block_boxes(&self, source: &str, note: &[note_blocks::Block]) -> Vec<Option<BlockBox>> {
-        // A caret that comes to the note's empty last line has that line laid
-        // out again (`lay_out_last_line`), and TextKit lays out only what it
-        // shows. Blocks are measured between styling passes, so lay the note
-        // out first: a fragment left without layout has no lines to measure.
-        if let Some(manager) = self.textLayoutManager() {
+        // Lay out only the visible viewport (+ margin) rather than the entire document.
+        let laid_out_range = if let Some(manager) = self.textLayoutManager() {
             if let Some(content) = manager.textContentManager() {
-                manager.ensureLayoutForRange(&content.documentRange());
+                ensure_viewport_layout(self, &manager, &content, &[])
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let mut overlays = Vec::new();
         for child in self.subviews() {
             if let Some(image) = child.downcast_ref::<InlineImage>() {
-                overlays.push((image.ivars().link.bytes.start, image.content_frame()));
+                overlays.push((image.ivars().link.borrow().bytes.start, image.content_frame()));
             } else if let Some(table) = child.downcast_ref::<InlineTable>() {
                 overlays.push((byte_for_utf16(source, table.ivars().range.get().location), child.frame()));
             }
@@ -121,23 +122,35 @@ impl MarkdownEditor {
         let sides = self.ivars().sides.borrow();
         let full = (self.bounds().size.width - 2.0 * EDITOR_INSET).max(80.0);
         let origin = self.textContainerOrigin();
-        let mut units = 0;
-        let mut previous = 0;
         note.iter().enumerate().map(|(index, block)| {
-            units += source[previous..block.bytes.start].encode_utf16().count();
-            previous = block.bytes.start;
             if is_attachment(block) {
                 if let Some((_, rect)) = overlays.iter().find(|(byte, _)| block.bytes.contains(byte)) {
                     return Some(BlockBox { rect: *rect, line: rect.size.height.min(NOTE_LINE_HEIGHT) });
                 }
             }
+            let units = utf16_offset(source, block.bytes.start);
             let content = source[block.bytes.clone()].trim_end_matches(['\r', '\n']);
-            let length = content.encode_utf16().count();
-            let first = layout_fragment(self, units)?;
+            let end_units = utf16_offset(source, block.bytes.start + content.len());
+            if laid_out_range.is_some_and(|(lo, hi)| end_units < lo || units > hi) {
+                return None;
+            }
+            let length = end_units - units;
+            let first = laid_out_fragment(self, units).or_else(|| {
+                let manager = self.textLayoutManager()?;
+                let content_mgr = manager.textContentManager()?;
+                ensure_utf16_range_layout(&manager, &content_mgr, NSRange::new(units, 1));
+                laid_out_fragment(self, units)
+            })?;
             let line = fragment_lines(&first)?.firstObject()?.typographicBounds();
             let top = origin.y + first.layoutFragmentFrame().origin.y + line.origin.y;
             let extra_line = index + 1 == note.len() && source.ends_with('\n');
-            let bottom = paragraph_text_bottom(self, units + length.saturating_sub(1), extra_line)?;
+            let end_loc = units + length.saturating_sub(1);
+            let bottom = paragraph_text_bottom(self, end_loc, extra_line).or_else(|| {
+                let manager = self.textLayoutManager()?;
+                let content_mgr = manager.textContentManager()?;
+                ensure_utf16_range_layout(&manager, &content_mgr, NSRange::new(end_loc, 1));
+                paragraph_text_bottom(self, end_loc, extra_line)
+            })?;
             let (x, width) = match sides.iter().find(|s| s.bytes.contains(&block.bytes.start)) {
                 Some(s) => (EDITOR_INSET + s.left, s.right.map_or(full - s.left, |right| right + LINE_PADDING)),
                 None => (EDITOR_INSET, full),
@@ -163,17 +176,45 @@ impl MarkdownEditor {
         })
     }
 
+    /// Blocks and their outlines, measured once per generation/layout without copying on cache hit.
+    unsafe fn with_measured_blocks<R>(
+        &self,
+        f: impl FnOnce(&[note_blocks::Block], &[Option<BlockBox>]) -> R,
+    ) -> R {
+        let gen = self.ivars().edit_generation.get();
+        let utf16_len = self.string().length();
+        let width = self.bounds().size.width;
+        let laid_out_bounds = self.ivars().laid_out_bounds.get();
+        if let Some(cached) = self.ivars().block_cache.borrow().as_ref().filter(|cached| {
+            cached.edit_generation == gen
+                && cached.utf16_len == utf16_len
+                && cached.width == width
+                && cached.laid_out_bounds == laid_out_bounds
+        }) {
+            return f(&cached.note, &cached.boxes);
+        }
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let note = model.ast().blocks.clone();
+        let boxes = self.block_boxes(&model.source, &note);
+        let cache = BlockCache {
+            edit_generation: model.edit_generation,
+            utf16_len: model.source_utf16_len,
+            fingerprint: model.fingerprint,
+            width,
+            laid_out_bounds: self.ivars().laid_out_bounds.get(),
+            note,
+            boxes,
+        };
+        *self.ivars().block_cache.borrow_mut() = Some(cache);
+        let borrow = self.ivars().block_cache.borrow();
+        let cached = borrow.as_ref().unwrap();
+        f(&cached.note, &cached.boxes)
+    }
+
     /// Blocks and their outlines, measured once per layout.
     unsafe fn measured_blocks(&self) -> (Vec<note_blocks::Block>, Vec<Option<BlockBox>>) {
-        let source = self.string().to_string();
-        let print = fingerprint(&source);
-        if let Some((_, note, boxes)) = self.ivars().block_cache.borrow().as_ref().filter(|cached| cached.0 == print) {
-            return (note.clone(), boxes.clone());
-        }
-        let note = note_structure(&source);
-        let boxes = self.block_boxes(&source, &note);
-        *self.ivars().block_cache.borrow_mut() = Some((print, note.clone(), boxes.clone()));
-        (note, boxes)
+        self.with_measured_blocks(|note, boxes| (note.to_vec(), boxes.to_vec()))
     }
 
     unsafe fn block_handle(&self) -> Retained<BlockHandle> {
@@ -195,22 +236,25 @@ impl MarkdownEditor {
 
     /// Show the handle beside the block under the pointer.
     unsafe fn hover_block(&self, point: Option<NSPoint>) {
-        let handle = self.block_handle();
         let marked: bool = msg_send![self, hasMarkedText];
         let Some(point) = point.filter(|_| self.isEditable() && !marked && !image_edit::interacting() && !table_cell_is_editing(self)) else {
-            handle.setHidden(true);
+            if let Some(handle) = self.subviews().into_iter().find_map(|v| v.downcast::<BlockHandle>().ok()) {
+                handle.setHidden(true);
+            }
             return;
         };
+        let handle = self.block_handle();
         let frame = handle.frame();
         if !handle.isHidden() && point.x >= frame.origin.x - 4.0 && point.x < frame.origin.x + frame.size.width + 4.0
             && point.y >= frame.origin.y && point.y < frame.origin.y + frame.size.height {
             return;
         }
-        let (note, boxes) = self.measured_blocks();
-        match Self::block_at_point(&boxes, point) {
-            Some(index) => self.place_block_handle(&handle, note[index].bytes.start, boxes[index].unwrap()),
-            None => handle.setHidden(true),
-        }
+        self.with_measured_blocks(|note, boxes| {
+            match Self::block_at_point(boxes, point) {
+                Some(index) => self.place_block_handle(&handle, note[index].bytes.start, boxes[index].unwrap()),
+                None => handle.setHidden(true),
+            }
+        });
     }
 
     unsafe fn place_block_handle(&self, handle: &BlockHandle, block: usize, outline: BlockBox) {
@@ -225,14 +269,14 @@ impl MarkdownEditor {
     /// Indices of the selected blocks, when the note has not changed since.
     fn selected_blocks(&self, source: &str, note: &[note_blocks::Block]) -> Vec<usize> {
         let (print, ranges) = &*self.ivars().selected_blocks.borrow();
-        if *print != fingerprint(source) {
+        if ranges.is_empty() || *print != fingerprint_for(source) {
             return Vec::new();
         }
         (0..note.len()).filter(|i| ranges.contains(&note[*i].bytes)).collect()
     }
 
     unsafe fn select_blocks(&self, source: &str, ranges: Vec<Range<usize>>) {
-        *self.ivars().selected_blocks.borrow_mut() = (fingerprint(source), ranges);
+        *self.ivars().selected_blocks.borrow_mut() = (fingerprint_for(source), ranges);
         self.ivars().block_span.set(None);
         self.refresh_blocks();
         // The caret does not blink beside selected blocks (see `shouldDrawInsertionPoint`).
@@ -242,26 +286,28 @@ impl MarkdownEditor {
     /// After any layout: drop a stale selection, redraw the marks and keep
     /// the handle on its block.
     unsafe fn refresh_blocks(&self) {
-        let source = self.string().to_string();
-        let stale = self.ivars().selected_blocks.borrow().0 != fingerprint(&source);
         let handle = self.subviews().into_iter().find_map(|v| v.downcast::<BlockHandle>().ok());
         let empty = self.ivars().selected_blocks.borrow().1.is_empty();
         if empty && handle.as_ref().is_none_or(|h| h.isHidden()) {
             return;
         }
-        let (note, boxes) = self.measured_blocks();
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let stale = self.ivars().selected_blocks.borrow().0 != model.fingerprint;
         if stale {
             self.ivars().selected_blocks.borrow_mut().1.clear();
         }
-        let marks = self.selected_blocks(&source, &note).into_iter().filter_map(|i| boxes[i].map(|b| b.rect)).collect();
-        *self.ivars().block_marks.borrow_mut() = marks;
-        if let Some(handle) = handle.filter(|h| !h.isHidden()) {
-            let block = handle.ivars().block.get();
-            match note.iter().position(|b| b.bytes.start == block).and_then(|i| boxes[i]) {
-                Some(outline) => self.place_block_handle(&handle, block, outline),
-                None => handle.setHidden(true),
+        self.with_measured_blocks(|note, boxes| {
+            let marks = self.selected_blocks(&model.source, note).into_iter().filter_map(|i| boxes[i].map(|b| b.rect)).collect();
+            *self.ivars().block_marks.borrow_mut() = marks;
+            if let Some(handle) = handle.filter(|h| !h.isHidden()) {
+                let block = handle.ivars().block.get();
+                match note.iter().position(|b| b.bytes.start == block).and_then(|i| boxes[i]) {
+                    Some(outline) => self.place_block_handle(&handle, block, outline),
+                    None => handle.setHidden(true),
+                }
             }
-        }
+        });
         self.setNeedsDisplay(true);
     }
 
@@ -278,9 +324,11 @@ impl MarkdownEditor {
 
     /// The selected blocks as Markdown, for the pasteboard.
     unsafe fn copy_selected_blocks(&self) -> bool {
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let note = &*model.ast().blocks;
+        let selected = self.selected_blocks(source, note);
         if selected.is_empty() {
             return false;
         }
@@ -302,8 +350,10 @@ impl MarkdownEditor {
     }
 
     unsafe fn delete_selected_blocks(&self) -> bool {
-        let source = self.string().to_string();
-        let (note, rows) = note_rows(&source);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let (note, rows) = note_rows(source);
         let selected = self.selected_blocks(&source, &note);
         // A column loses the lines deleted from it, not the text below it.
         let counted = recounted(&source, &note, &rows, &selected, None, None);
@@ -350,12 +400,14 @@ impl MarkdownEditor {
         {
             return false;
         }
-        let source = self.string().to_string();
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = (*model.source).clone();
         // With Shift the drag adds to the blocks already selected.
         let base = match flags.contains(NSEventModifierFlags::Shift) {
             true => {
                 let (print, ranges) = &*self.ivars().selected_blocks.borrow();
-                if *print == fingerprint(&source) { ranges.clone() } else { Vec::new() }
+                if *print == model.fingerprint { ranges.clone() } else { Vec::new() }
             }
             false => Vec::new(),
         };
@@ -510,36 +562,40 @@ fn dropped(source: &str, note: &[note_blocks::Block], rows: &[note_blocks::Row],
 /// Selected blocks that hold text, without measuring the layout.
 pub unsafe fn selected_block_count(text: &NSTextView) -> usize {
     let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return 0 };
+    if editor.ivars().selected_blocks.borrow().1.is_empty() { return 0; }
+    let model = editor.document_model();
     let (print, ranges) = &*editor.ivars().selected_blocks.borrow();
-    if ranges.is_empty() { return 0; }
-    let source = text.string().to_string();
-    if *print != fingerprint(&source) { return 0; }
-    ranges.iter().filter(|r| source.get((*r).clone()).is_some_and(|t| !t.trim().is_empty())).count()
+    if *print != model.fingerprint { return 0; }
+    ranges.iter().filter(|r| model.source.get((*r).clone()).is_some_and(|t| !t.trim().is_empty())).count()
 }
 
 /// What attaching the selected blocks now would send.
 pub unsafe fn note_excerpt(text: &NSTextView, title: &str) -> Result<note_context::Excerpt, String> {
     let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return Err("노트를 열어 주세요".into()) };
-    let source = editor.string().to_string();
-    let note = note_structure(&source);
-    let selected = editor.selected_blocks(&source, &note);
-    note_context::excerpt(title, &source, &note, &selected)
+    let model = editor.document_model();
+    let _guard = DocumentModelGuard::push(model.clone());
+    let note = &*model.ast().blocks;
+    let selected = editor.selected_blocks(&model.source, note);
+    note_context::excerpt(title, &model.source, note, &selected)
 }
 
 /// Select the blocks a question was about and scroll them near the top.
 pub unsafe fn reveal_blocks(text: &NSTextView, blocks: &[Range<usize>], heads: &[String]) -> bool {
     let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return false };
-    let source = editor.string().to_string();
-    let note = note_structure(&source);
-    let found = note_context::locate(&source, &note, blocks, heads);
+    let model = editor.document_model();
+    let _guard = DocumentModelGuard::push(model.clone());
+    let source = &*model.source;
+    let note = &*model.ast().blocks;
+    let found = note_context::locate(source, note, blocks, heads);
     let Some(first) = found.first().copied() else { return false };
-    editor.scrollRangeToVisible(utf16_range(&source, note[first].bytes.start..note[first].bytes.start));
+    editor.scrollRangeToVisible(utf16_range(source, note[first].bytes.start..note[first].bytes.start));
     *editor.ivars().block_cache.borrow_mut() = None;
-    editor.select_blocks(&source, found.iter().map(|i| note[*i].bytes.clone()).collect());
-    let (_, boxes) = editor.measured_blocks();
-    if let Some(outline) = boxes.get(first).copied().flatten() {
-        editor.scrollPoint(NSPoint::new(0.0, (outline.rect.origin.y - 48.0).max(0.0)));
-    }
+    editor.select_blocks(source, found.iter().map(|i| note[*i].bytes.clone()).collect());
+    editor.with_measured_blocks(|_, boxes| {
+        if let Some(outline) = boxes.get(first).copied().flatten() {
+            editor.scrollPoint(NSPoint::new(0.0, (outline.rect.origin.y - 48.0).max(0.0)));
+        }
+    });
     true
 }
 
@@ -555,7 +611,9 @@ impl BlockHandle {
         if !text.isEditable() || marked || !window.makeFirstResponder(Some(&text)) {
             return;
         }
-        let source = text.string().to_string();
+        let model = editor.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = (*model.source).clone();
         let (note, rows) = note_rows(&source);
         let Some(own) = note.iter().position(|b| b.bytes.start == self.ivars().block.get()) else {
             return;
@@ -661,7 +719,7 @@ impl BlockHandle {
         };
         editor.ivars().block_drop.set(None);
         text.setNeedsDisplay(true);
-        if text.string().to_string() != drag.source {
+        if current_source(&text) != drag.source {
             return;
         }
         if !drag.dragged {

@@ -220,6 +220,7 @@ define_class!(
         fn window_did_end_live_resize(&self, _notification: &NSNotification) {
             STATE.with(|state| if let Ok(mut state) = state.try_borrow_mut() {
                 if let Some(s) = state.as_mut() { unsafe {
+                    editor::set_defer_restyle(&s.text, false);
                     s.layout(s.root.bounds().size);
                 } }
             });
@@ -510,6 +511,7 @@ struct State {
     sidebar_openness: [f64; 2],
     sidebar_motion: Option<sidebar_layout::Motion>,
     sidebar_timer: Option<Retained<NSTimer>>,
+    browser_resizing: bool,
     header: Retained<NSTextField>,
     analysis_help: Retained<NSTextField>,
     editing_new_title: bool,
@@ -567,6 +569,7 @@ struct State {
     workspace: Option<String>,
     document: Option<Value>,
     last_text: String,
+    last_edit_generation: u64,
     last_selection: NSRange,
     last_editor_focus: bool,
     dirty: bool,
@@ -2645,7 +2648,7 @@ impl State {
                 }));
             }
         }
-        let content = !self.text.string().to_string().trim().is_empty();
+        let content = !editor::current_source(&self.text).trim().is_empty();
         let saved_note = self.document.as_ref().is_some_and(|d| d["kind"] == "md");
         let writable = !self.snapshot
             && self.workspace.is_some()
@@ -2895,15 +2898,22 @@ impl State {
     unsafe fn scroll_note_to(&self, point: NSPoint) {
         // TextKit 2: asking for `layoutManager` would downgrade the editor.
         if let Some(manager) = self.text.textLayoutManager() {
-            if let Some(content) = manager.textContentManager() {
-                manager.ensureLayoutForRange(&content.documentRange());
-                let used = manager.usageBoundsForTextContainer();
-                let height = used.origin.y + used.size.height + 2. * self.text.textContainerInset().height;
-                let mut size = self.text.frame().size;
-                if size.height < height {
-                    size.height = height;
-                    self.text.setFrameSize(size);
-                }
+            let origin = self.text.textContainerOrigin();
+            let container_width = self.text.textContainer()
+                .map_or((self.text.bounds().size.width - 48.0).max(80.0), |c| c.containerSize().width);
+            let viewport_height = self.editor_scroll.contentSize().height.max(600.0);
+            let target_bottom = (point.y - origin.y).max(0.0) + viewport_height + 200.0;
+            manager.ensureLayoutForBounds(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(container_width, target_bottom),
+            ));
+            let used = manager.usageBoundsForTextContainer();
+            let height = (used.origin.y + used.size.height + 2. * self.text.textContainerInset().height)
+                .max(target_bottom);
+            let mut size = self.text.frame().size;
+            if size.height < height {
+                size.height = height;
+                self.text.setFrameSize(size);
             }
         }
         self.text.scrollPoint(point);
@@ -2917,6 +2927,7 @@ impl State {
         self.dirty = false;
         self.note_loaded();
         self.text.setString(&NSString::from_str(""));
+        self.last_edit_generation = editor::edit_generation(&self.text);
         editor::style(&self.text);
         self.clear_undo();
         self.text.setEditable(self.workspace.is_some());
@@ -2962,7 +2973,12 @@ impl State {
         if self.snapshot || self.map.is_some() || self.preview.is_some() {
             return;
         }
-        let current = self.text.string().to_string();
+        let gen = editor::edit_generation(&self.text);
+        if gen == self.last_edit_generation {
+            return;
+        }
+        self.last_edit_generation = gen;
+        let current = editor::current_source(&self.text);
         if current == self.last_text {
             return;
         }
@@ -3200,6 +3216,7 @@ impl State {
                 if kind == "md" || kind == "draft" || doc["body"].is_string() {
                     let body = strv(&doc, "body");
                     self.text.setString(&NSString::from_str(&body));
+                    self.last_edit_generation = editor::edit_generation(&self.text);
                     self.clear_undo();
                     self.last_text = body;
                     self.text.setEditable(true);
@@ -3210,6 +3227,7 @@ impl State {
                 } else {
                     self.text.setEditable(false);
                     self.text.setString(&NSString::from_str(""));
+                    self.last_edit_generation = editor::edit_generation(&self.text);
                     self.last_text.clear();
                     self.clear_undo();
                     editor::style(&self.text);
@@ -3701,6 +3719,7 @@ impl State {
                         if rewritten != self.last_text {
                             let caret: NSRange = msg_send![&self.text, selectedRange];
                             self.text.setString(&NSString::from_str(&rewritten));
+                            self.last_edit_generation = editor::edit_generation(&self.text);
                             self.text.setSelectedRange(NSRange::new(
                                 caret.location.min(rewritten.encode_utf16().count()),
                                 0,
@@ -3952,6 +3971,7 @@ impl State {
                     let rewritten = strv(&saved, "body");
                     if rewritten != self.last_text {
                         self.text.setString(&NSString::from_str(&rewritten));
+                        self.last_edit_generation = editor::edit_generation(&self.text);
                         self.last_text = rewritten;
                         self.clear_undo();
                     }
@@ -5180,6 +5200,7 @@ impl State {
             match std::fs::read_to_string(&path) {
                 Ok(body) => {
                     self.text.setString(&NSString::from_str(&body));
+                    self.last_edit_generation = editor::edit_generation(&self.text);
                     self.clear_undo();
                     self.last_text = body;
                     self.text.setEditable(false);
@@ -6259,6 +6280,12 @@ impl State {
         self.layout_status(width);
         self.map_button.setFrame(rect(width - 192., 13., 170., 30.));
         let f = rect(24., 58., width - 48., height - 156.);
+        let in_motion = self.sidebar_motion.is_some()
+            || self.left_resizer.is_dragging()
+            || self.right_resizer.is_dragging()
+            || self.browser_resizing
+            || self._window.inLiveResize();
+        editor::set_defer_restyle(&self.text, in_motion);
         // Keep the scrollbar and text selection clear of collapsed edge targets.
         let [left_inset, right_inset] = plan.note_insets;
         self.editor_scroll
@@ -6381,6 +6408,7 @@ impl State {
     }
     unsafe fn finish_sidebar_motion(&mut self) {
         self.sidebar_motion = None;
+        editor::set_defer_restyle(&self.text, false);
         self.left_drag_offset = 0.;
         self.left_drag_pending = false;
         self.left_hide_veil.setHidden(true);
@@ -6631,6 +6659,8 @@ fn browser_layout_changed(settled: bool) {
         let Ok(mut state) = state.try_borrow_mut() else { return; };
         let Some(s) = state.as_mut() else { return; };
         unsafe {
+            s.browser_resizing = !settled;
+            editor::set_defer_restyle(&s.text, !settled);
             s.layout_frames(s.root.bounds().size);
             if !settled { return; }
             // Tables and images measure the note's width; settle them once.
@@ -6783,6 +6813,7 @@ fn main() {
             sidebar_openness: [1., 1.],
             sidebar_motion: None,
             sidebar_timer: None,
+            browser_resizing: false,
             header,
             analysis_help,
             editing_new_title: false,
@@ -6842,6 +6873,7 @@ fn main() {
             workspace: None,
             document: None,
             last_text: String::new(),
+            last_edit_generation: 0,
             last_selection: NSRange::new(usize::MAX, 0),
             last_editor_focus: false,
             dirty: false,

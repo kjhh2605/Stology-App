@@ -281,8 +281,10 @@ impl LinkBox {
     unsafe fn current(&self) -> Option<(Retained<NSTextView>, String, LinkSource)> {
         let text = self.ivars().text.load()?;
         let (mark, link) = self.ivars().link.borrow().clone()?;
-        let source = text.string().to_string();
-        (fingerprint(&source) == mark && text.isEditable()).then_some((text, source, link))
+        with_text_model(&text, |source| {
+            (fingerprint_for(source) == mark && text.isEditable())
+                .then(|| (text.clone(), source.to_owned(), link))
+        })
     }
 
     unsafe fn editing(&self) -> bool {
@@ -400,7 +402,7 @@ impl MarkdownEditor {
 
     /// The inline link whose text the caret is in, from what the last pass
     /// read; `None` while the note has changed since.
-    unsafe fn caret_link(&self) -> Option<(u64, String, LinkSource)> {
+    unsafe fn caret_link(&self) -> Option<(u64, std::sync::Arc<String>, LinkSource)> {
         let marked: bool = msg_send![self, hasMarkedText];
         if marked || self.ivars().raw.get() || !self.isEditable() || !editor_focused(self) {
             return None;
@@ -409,15 +411,18 @@ impl MarkdownEditor {
         if selection.length != 0 {
             return None;
         }
-        let source = self.string().to_string();
-        let links = self.ivars().links.borrow();
-        let (mark, length, links) = &*links;
-        if *length != source.len() || *mark != fingerprint(&source) {
+        if self.ivars().links.borrow().2.is_empty() {
             return None;
         }
-        let caret = byte_for_utf16(&source, selection.location);
+        let model = self.document_model();
+        let links = self.ivars().links.borrow();
+        let (mark, length, links) = &*links;
+        if *length != model.source_len || *mark != model.fingerprint {
+            return None;
+        }
+        let caret = model.offsets.byte_for_utf16(selection.location);
         let link = links.iter().find(|link| link.label.start <= caret && caret <= link.label.end)?.clone();
-        Some((*mark, source, link))
+        Some((*mark, model.source.clone(), link))
     }
 
     unsafe fn link_box(&self) -> Option<Retained<LinkBox>> {

@@ -9,30 +9,41 @@ impl MarkdownEditor {
         if marked || !self.isEditable() {
             return false;
         }
-        let source = self.string().to_string();
+        let model = self.document_model();
+        let source = &*model.source;
         if source.ends_with('\n') {
             return false;
+        }
+        let ast = model.ast();
+        if ast.tables.last().is_some_and(|table| table.bytes.end == source.len()) {
+            return true;
+        }
+        if ast.images.last().is_some_and(|link| {
+            source.get(link.bytes.end..).is_some_and(|tail| tail.trim().is_empty())
+                && standalone(source, &link.bytes)
+        }) {
+            return true;
         }
         self.subviews().iter().any(|view| {
             if let Some(table) = view.downcast_ref::<InlineTable>() {
                 let range = table.ivars().range.get();
-                return range.location + range.length == self.string().length();
+                return range.location + range.length == model.source_utf16_len;
             }
             if let Some(image) = view.downcast_ref::<InlineImage>() {
-                let link = &image.ivars().link.bytes;
-                return source.get(link.end..).is_some_and(|tail| tail.trim().is_empty())
-                    && standalone(&source, link);
+                let link = image.ivars().link.borrow();
+                return source.get(link.bytes.end..).is_some_and(|tail| tail.trim().is_empty())
+                    && standalone(source, &link.bytes);
             }
             false
         })
     }
 
     unsafe fn open_writing_line_after_attachment(&self) {
-        let source = self.string().to_string();
-        let separator = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+        let model = self.document_model();
+        let separator = if model.source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
         // The first blank line separates the attachment from its next block.
         // Match below-block clicks by opening a real, undoable writing row.
-        let end = NSRange::new(self.string().length(), 0);
+        let end = NSRange::new(model.source_utf16_len, 0);
         self.breakUndoCoalescing();
         self.insert_block_text(&NSString::from_str(separator), end);
         self.breakUndoCoalescing();
@@ -65,9 +76,11 @@ impl MarkdownEditor {
         for child in self.subviews() {
             let frame = child.frame();
             let byte = if let Some(table) = child.downcast_ref::<InlineTable>() {
-                byte_for_utf16(&self.string().to_string(), table.ivars().range.get().location)
+                let model = self.document_model();
+                let _guard = DocumentModelGuard::push(model.clone());
+                byte_for_utf16(&model.source, table.ivars().range.get().location)
             } else if let Some(image) = child.downcast_ref::<InlineImage>() {
-                image.ivars().link.bytes.start
+                image.ivars().link.borrow().bytes.start
             } else {
                 continue;
             };
@@ -100,7 +113,9 @@ impl MarkdownEditor {
         if point.y < last.origin.y {
             return false;
         }
-        let source = self.string().to_string();
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
         let ending = if source.contains("\r\n") {
             "\r\n"
         } else {
@@ -109,11 +124,11 @@ impl MarkdownEditor {
         // An unfinished last line can end the column beside an attachment.
         // Ending it puts the caret line below the row, where the click was,
         // and the column keeps the lines it has.
-        let (note, placed) = note_rows(&source);
+        let (note, placed) = note_rows(source);
         if let Some(row) = placed.last().filter(|row| !source.ends_with('\n') && !row.side.is_empty() && row.side.end == note.len() && !is_attachment(&note[note.len() - 1])) {
             let floor = bottom.max(last.origin.y + last.size.height);
             let rows = 1 + ((point.y - floor) / NOTE_ROW_PITCH).floor().max(0.) as usize;
-            let mut result = with_beside(&source, &note[row.media], row.side.len()).unwrap_or_else(|| source.clone());
+            let mut result = with_beside(source, &note[row.media], row.side.len()).unwrap_or_else(|| source.to_owned());
             result.push_str(&ending.repeat(rows));
             commit_source(self, &result, Some(result.len()));
             return true;
@@ -121,22 +136,22 @@ impl MarkdownEditor {
         // Only a block that ends the note has no line below it to click.
         // Below ordinary text the caret goes to the end of that text, as in
         // a note without blocks, and no line is added.
-        if !self.structure_now(&source).is_some_and(|structure| structure.ends_hidden(&source)) {
+        if !self.structure_now_in(&model).is_some_and(|structure| structure.ends_hidden(source)) {
             return false;
         }
         let mut rows = ((point.y - last.origin.y) / NOTE_ROW_PITCH).floor() as usize;
         // Imported blocks and the keyboard fence shortcut can end the document
         // without a terminating newline. Add the Markdown boundary before typing.
         if !source.ends_with('\n') {
-            if table_previews(&source)
+            if table_previews(source)
                 .last()
                 .is_some_and(|t| t.bytes.end == source.len())
             {
                 rows = 2 + ((point.y - bottom) / NOTE_ROW_PITCH).floor() as usize;
-            } else if code_blocks(&source)
+            } else if code_blocks(source)
                 .last()
                 .is_some_and(|b| !b.close.is_empty() && b.bytes.end == source.len())
-                || image_edit::markdown::images(&source)
+                || images_cached(source)
                     .last()
                     .is_some_and(|i| i.bytes.end == source.len())
             {
@@ -165,8 +180,10 @@ impl MarkdownEditor {
         let Some(window) = self.window() else {
             return false;
         };
-        let source = self.string().to_string();
-        let (note, rows) = note_rows(&source);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let (note, rows) = note_rows(source);
         let Some(index) = note_blocks::block_at(&note, byte) else {
             return false;
         };

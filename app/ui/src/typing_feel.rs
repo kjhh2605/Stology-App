@@ -210,9 +210,12 @@ impl MarkdownEditor {
     /// An opening bracket or quote brings its closer, and the caret stays
     /// between the two.
     unsafe fn open_pair(&self, value: &AnyObject, typed: &str, range: NSRange) -> bool {
-        let source = self.string().to_string();
         let selection: NSRange = msg_send![self, selectedRange];
-        let Some(close) = typing_rules::paired(&source, byte_for_utf16(&source, selection.location), typed) else { return false };
+        let close = {
+            let model = self.document_model();
+            let Some(close) = typing_rules::paired(&model.source, model.offsets.byte_for_utf16(selection.location), typed) else { return false };
+            close
+        };
         let _: () = msg_send![super(self), insertText:value, replacementRange:range];
         let after: NSRange = msg_send![self, selectedRange];
         let string = self.string();
@@ -262,8 +265,10 @@ impl MarkdownEditor {
         if self.selectedRanges().count() != 1 {
             return false;
         }
-        let source = self.string().to_string();
-        let mut bytes = byte_for_utf16(&source, selection.location)..byte_for_utf16(&source, selection.location + selection.length);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let mut bytes = model.offsets.byte_for_utf16(selection.location)..model.offsets.byte_for_utf16(selection.location + selection.length);
         if inline {
             // Marks hug their text: spaces at the ends stay outside.
             let chosen = &source[bytes.clone()];
@@ -459,8 +464,9 @@ impl MarkdownEditor {
         if marked || selection.length != 0 || !self.isEditable() {
             return false;
         }
-        let source = self.string().to_string();
-        let caret = byte_for_utf16(&source, selection.location);
+        let model = self.document_model();
+        let source = &*model.source;
+        let caret = model.offsets.byte_for_utf16(selection.location);
         let start = source[..caret].rfind('\n').map_or(0, |n| n + 1);
         if !source[start..caret].chars().all(|c| c == ' ' || c == '\t') {
             return false;
