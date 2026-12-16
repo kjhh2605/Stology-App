@@ -320,6 +320,7 @@ fn finalize(c: &Connection, intent: &Intent) -> Result<()> {
     )?;
     Ok(())
 }
+#[cfg(test)]
 fn prepare(
     root: &Path,
     id: &str,
@@ -343,8 +344,10 @@ fn prepare(
         "PDF가 외부에서 변경되었습니다. 필기를 보존했습니다"
     );
     let target_identity = identity(temp_path)?;
-    ensure!(target_identity.len <= storage::MAX_FILE_BYTES,
-        "PDF 저장 결과가 현재 자료 크기 제한 256 MiB를 초과합니다. 기존 PDF와 미반영 필기를 보존했습니다");
+    ensure!(
+        target_identity.len <= storage::MAX_FILE_BYTES,
+        "PDF 저장 결과가 현재 자료 크기 제한 256 MiB를 초과합니다. 기존 PDF와 미반영 필기를 보존했습니다"
+    );
     let bytes = fs::read(temp_path)?;
     ensure!(
         bytes.starts_with(b"%PDF-") && bytes.windows(5).any(|s| s == b"%%EOF"),
@@ -396,49 +399,119 @@ pub fn publish(
     through_seq: u64,
     temp_path: &Path,
 ) -> Result<Published> {
-    // Reconcile a previous interrupted attempt before validating this attempt.
-    storage::handle(root, &json!({"op":"source.get","id":id}))?;
-    let c = storage::connect(root)?;
-    if pdf_seq(&c, id)? >= through_seq {
+    // Phase 1: Single connection to reconcile any pending intent and read document state before file I/O.
+    let (done_seq, doc_hash, path) = {
+        let mut c = storage::connect(root)?;
+        let has_intents: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pdf_publish_intents)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_intents {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            recover(root, &tx)?;
+            tx.commit()?;
+        }
+        let done_seq = pdf_seq(&c, id)?;
         let d = storage::document(&c, id)?;
-        return Ok(Published {
+        let path = storage::file_path(root, &c, &d)?;
+        if done_seq >= through_seq {
+            return Ok(Published {
+                hash: d.hash,
+                version: d.version,
+                pdf_seq: done_seq,
+                path,
+            });
+        }
+        ensure!(
+            d.kind == "pdf" && d.version == expected_version && d.hash == base_hash,
+            "PDF가 이동·삭제·수정되었습니다. 필기를 보존하고 저장을 중단했습니다"
+        );
+        (done_seq, d.hash, path)
+    };
+    acknowledge(root, id, &doc_hash, done_seq)?;
+    ensure!(
+        temp_path != path && temp_path.parent() == path.parent(),
+        "임시 PDF는 작업 파일과 같은 폴더에 있어야 합니다"
+    );
+    let base_identity = identity(&path)?;
+    let actual_hash = storage::digest(&fs::read(&path)?);
+    ensure!(
+        actual_hash == base_hash && identity(&path)? == base_identity,
+        "PDF가 외부에서 변경되었습니다. 필기를 보존했습니다"
+    );
+    let target_identity = identity(temp_path)?;
+    ensure!(
+        target_identity.len <= storage::MAX_FILE_BYTES,
+        "PDF 저장 결과가 현재 자료 크기 제한 256 MiB를 초과합니다. 기존 PDF와 미반영 필기를 보존했습니다"
+    );
+    let bytes = fs::read(temp_path)?;
+    ensure!(
+        bytes.starts_with(b"%PDF-") && bytes.windows(5).any(|s| s == b"%%EOF"),
+        "임시 PDF 형식이 올바르지 않습니다"
+    );
+    let target_hash = storage::digest(&bytes);
+    fs::File::open(temp_path)?.sync_all()?;
+    ensure!(
+        identity(temp_path)? == target_identity,
+        "임시 PDF가 작성 중 변경되었습니다"
+    );
+    let intent = Intent {
+        id: id.into(),
+        path,
+        temp: temp_path.to_path_buf(),
+        base_hash: base_hash.into(),
+        target_hash,
+        base_version: expected_version,
+        through_seq,
+        base_identity,
+        target_identity,
+    };
+    // Phase 2: Single connection for durable intent recording (prepare) + atomic rename & finalize.
+    let result = {
+        let mut c = storage::connect(root)?;
+        {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            verify_doc(root, &tx, &intent)?;
+            ensure!(
+                identity(&intent.path)? == intent.base_identity,
+                "PDF가 외부에서 변경되었습니다"
+            );
+            let (base, done, last) =
+                state(&*journal(root)?, id)?.context("필기 세션이 없습니다")?;
+            ensure!(
+                base == base_hash && through_seq > done && through_seq <= last,
+                "PDF에 반영할 필기가 복구 기록에 없습니다"
+            );
+            tx.execute(
+                "INSERT INTO pdf_publish_intents VALUES(?1,?2)",
+                params![id, serde_json::to_string(&intent)?],
+            )?;
+            tx.commit()?;
+        }
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another process may already have recovered this durable intent.
+        if pdf_seq(&tx, id)? < through_seq {
+            verify_doc(root, &tx, &intent)?;
+            ensure!(
+                identity(&intent.path)? == intent.base_identity
+                    && identity(&intent.temp)? == intent.target_identity,
+                "PDF 파일이 변경되어 저장을 중단했습니다"
+            );
+            fs::rename(&intent.temp, &intent.path)?;
+            storage::sync_dir(intent.path.parent().unwrap())?;
+            finalize(&tx, &intent)?;
+        }
+        let d = storage::document(&tx, id)?;
+        let res = Published {
             hash: d.hash.clone(),
             version: d.version,
-            pdf_seq: pdf_seq(&c, id)?,
-            path: storage::file_path(root, &c, &d)?,
-        });
-    }
-    drop(c);
-    let intent = prepare(
-        root,
-        id,
-        expected_version,
-        base_hash,
-        through_seq,
-        temp_path,
-    )?;
-    let mut c = storage::connect(root)?;
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Another process may already have recovered this durable intent.
-    if pdf_seq(&tx, id)? < through_seq {
-        verify_doc(root, &tx, &intent)?;
-        ensure!(
-            identity(&intent.path)? == intent.base_identity
-                && identity(&intent.temp)? == intent.target_identity,
-            "PDF 파일이 변경되어 저장을 중단했습니다"
-        );
-        fs::rename(&intent.temp, &intent.path)?;
-        storage::sync_dir(intent.path.parent().unwrap())?;
-        finalize(&tx, &intent)?;
-    }
-    let d = storage::document(&tx, id)?;
-    let result = Published {
-        hash: d.hash.clone(),
-        version: d.version,
-        pdf_seq: pdf_seq(&tx, id)?,
-        path: storage::file_path(root, &tx, &d)?,
+            pdf_seq: pdf_seq(&tx, id)?,
+            path: storage::file_path(root, &tx, &d)?,
+        };
+        tx.commit()?;
+        res
     };
-    tx.commit()?;
     // Publication is complete even when journal GC is temporarily unavailable.
     // The next open/publish repairs GC from authoritative storage pdf_seq.
     let _ = acknowledge(root, id, &result.hash, result.pdf_seq);
@@ -447,6 +520,14 @@ pub fn publish(
 /// Reconcile durable intent before refresh can mistake our replacement for an external edit.
 /// On recovery only, full hashes may be required to identify the interrupted side of rename.
 pub(crate) fn recover(root: &Path, c: &Connection) -> Result<()> {
+    let has_intents: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pdf_publish_intents)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_intents {
+        return Ok(());
+    }
     let payloads = {
         let mut s = c.prepare("SELECT payload FROM pdf_publish_intents")?;
         let rows = s

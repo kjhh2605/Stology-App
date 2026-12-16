@@ -13,14 +13,14 @@ mod metal;
 #[path = "menu_icons.rs"]
 mod menu_icons;
 use math::{ray_sphere, Camera, Rig, Vec3};
-use metal::{FlatVertex, Metal, SphereInstance};
+use metal::{FlatVertex, LabelInput, LabelTone, Metal, SphereInstance};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::{
-    MainThreadMarker, NSAffineTransform, NSDictionary, NSNotification, NSNotificationCenter,
-    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    MainThreadMarker, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 use serde_json::{json, Value};
 use std::{
@@ -32,7 +32,7 @@ use std::{
 
 // Measurement helpers for the examples; the app itself does not call them.
 #[allow(unused_imports)]
-pub use metal::{silhouette_deviation, stroke_width, write_png, Silhouette};
+pub use metal::{buffer_alloc_count, silhouette_deviation, stroke_width, write_png, Silhouette};
 
 const NODE_RADIUS: f64 = 15.;
 /// One web-map world unit in local units (the web's mean node radius is 1.25).
@@ -183,6 +183,31 @@ struct Insets {
     bottom: f64,
     left: f64,
 }
+#[derive(Clone, Copy, Debug)]
+struct RunRange {
+    start: usize,
+    len: usize,
+    from_start: bool,
+    to_end: bool,
+}
+#[derive(Default)]
+struct GeometryScratch {
+    world: Vec<Vec3>,
+    runs: Vec<RunRange>,
+    screen_pts: Vec<ScreenPoint>,
+    smoothed: Vec<ScreenPoint>,
+    ribbon_pts: Vec<ScreenPoint>,
+    ribbon_sides: Vec<(f64, FlatVertex, FlatVertex)>,
+    spheres: Vec<SphereInstance>,
+    halos: Vec<SphereInstance>,
+    flat: Vec<FlatVertex>,
+    labels: Vec<LabelDraw>,
+    metal_labels: Vec<LabelInput>,
+    label_order: Vec<(usize, (i32, Tone, bool))>,
+    label_goal: Vec<bool>,
+    label_placed: Vec<NSRect>,
+    label_rects: Vec<Option<(NSRect, String, String)>>,
+}
 struct State {
     data: Value,
     nodes: Vec<Node>,
@@ -241,6 +266,7 @@ struct State {
     overlay: Option<Retained<GraphView>>,
     last_bounds: NSSize,
     widths: HashMap<(String, u8), (String, f64)>,
+    scratch: GeometryScratch,
     /// Counters for the on-screen self-test: display-link ticks, drawn frames
     /// and seconds of CPU spent advancing and composing them.
     ticks: u64,
@@ -304,18 +330,35 @@ impl Default for State {
             overlay: None,
             last_bounds: NSSize::new(800., 600.),
             widths: HashMap::new(),
+            scratch: GeometryScratch::default(),
             ticks: 0,
             draws: 0,
             work: 0.,
         }
     }
 }
-thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());static UI_COMMAND:RefCell<Option<String>>=const{RefCell::new(None)};static BACKGROUND_MOTION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static UI_COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
+    static BACKGROUND_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WAKE_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+pub fn set_wake_hook(hook: fn()) {
+    WAKE_HOOK.with(|h| h.set(Some(hook)));
+}
+fn wake_host() {
+    WAKE_HOOK.with(|h| {
+        if let Some(f) = h.get() {
+            f();
+        }
+    });
+}
 pub fn take_ui_command() -> Option<String> {
     UI_COMMAND.with(|c| c.borrow_mut().take())
 }
 fn command(c: &str) {
     UI_COMMAND.with(|v| *v.borrow_mut() = Some(c.to_owned()));
+    wake_host();
 }
 
 // ── Model ────────────────────────────────────────────────────────────────
@@ -1031,7 +1074,7 @@ unsafe fn start_loop(s: &mut State) {
 /// Call after any state change: animate towards the new goals when the map is on
 /// screen, otherwise arrive at once. Then request one redraw.
 fn kick() {
-    let view = STATE.with(|cell| {
+    let (view, direct) = STATE.with(|cell| {
         let mut s = cell.borrow_mut();
         if animated(&s) && live(&s) {
             unsafe { start_loop(&mut s) }
@@ -1039,10 +1082,21 @@ fn kick() {
             stop_loop(&mut s);
             settle(&mut s);
         }
-        s.overlay.clone()
+        let direct = s.metal.is_some()
+            && s.overlay
+                .as_ref()
+                .and_then(|v| v.window())
+                .is_some_and(|w| {
+                    w.isVisible() && w.occlusionState().contains(NSWindowOcclusionState::Visible)
+                });
+        (s.overlay.clone(), direct)
     });
     if let Some(view) = view {
-        view.setNeedsDisplay(true);
+        if direct {
+            unsafe { draw(view.bounds()) };
+        } else {
+            view.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -1059,29 +1113,28 @@ fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64, target: f64) -> f64 
     (lo + hi) / 2.
 }
 /// World-space centre line of a relation, from the surface of its subject to the
-/// surface of its object. Straight relations need two points: a straight line
-/// stays straight under perspective.
-fn link_path(s: &State, link: &Link) -> Option<Vec<Vec3>> {
+/// surface of its object, written into `out` without allocating.
+fn link_path_into(s: &State, link: &Link, out: &mut Vec<Vec3>) -> bool {
+    out.clear();
     let (p, q) = (position(s, link.a), position(s, link.b));
     let (rp, rq) = (s.scale[link.a], s.scale[link.b]);
     if rp < 0.5 || rq < 0.5 {
-        return None;
+        return false;
     }
     // The line starts just inside the sphere so no gap can open; an arrowhead
     // stops just outside so its tip touches the surface.
     let start = rp * 0.94;
     let end = if link.directed { rq * 1.02 } else { rq * 0.94 };
-    let sample = |at: &dyn Fn(f64) -> Vec3, count: usize| -> Option<Vec<Vec3>> {
+    let mut sample = |at: &dyn Fn(f64) -> Vec3, count: usize| -> bool {
         if (at(0.5) - p).length() <= start || (at(0.5) - q).length() <= end {
-            return None;
+            return false;
         }
         let t0 = bisect(|t| (at(t) - p).length(), 0., 0.5, start);
         let t1 = bisect(|t| -(at(t) - q).length(), 0.5, 1., -end);
-        Some(
-            (0..=count)
-                .map(|i| at(t0 + (t1 - t0) * i as f64 / count as f64))
-                .collect(),
-        )
+        for i in 0..=count {
+            out.push(at(t0 + (t1 - t0) * i as f64 / count as f64));
+        }
+        true
     };
     // Loops and bowed lanes open towards the viewer, so parallel relations fan
     // out on screen from any direction instead of hiding behind one another.
@@ -1096,13 +1149,16 @@ fn link_path(s: &State, link: &Link) -> Option<Vec<Vec3>> {
         );
     }
     let span = (q - p).length();
-    let dir = (q - p).normalized();
     if link.lane == 0. {
         if span <= start + end + 1. {
-            return None;
+            return false;
         }
-        return Some(vec![p + dir * start, q - dir * end]);
+        let dir = (q - p).normalized();
+        out.push(p + dir * start);
+        out.push(q - dir * end);
+        return true;
     }
+    let dir = (q - p).normalized();
     let mut normal = dir.cross(toward);
     if normal.length() < 0.05 {
         // Seen end-on, any sideways direction will do.
@@ -1125,33 +1181,35 @@ struct ScreenPoint {
     /// Camera-space distance.
     depth: f64,
 }
-/// A visible stretch of a relation on screen.
-struct Run {
-    points: Vec<ScreenPoint>,
-    /// Whether it still begins at the subject and ends at the object.
-    from_start: bool,
-    to_end: bool,
-}
-/// Project a world polyline, cutting it where it comes too close to the eye.
-fn project_path(camera: &Camera, world: &[Vec3], w: f64, h: f64) -> Vec<Run> {
+/// Project a world polyline into reusable `runs` + `pts` buffers, cutting it where
+/// it comes too close to the eye.
+fn project_path_into(
+    camera: &Camera,
+    world: &[Vec3],
+    w: f64,
+    h: f64,
+    runs: &mut Vec<RunRange>,
+    pts: &mut Vec<ScreenPoint>,
+) {
+    runs.clear();
+    pts.clear();
+    if world.len() < 2 {
+        return;
+    }
     let eye = camera.position();
     let toward = camera.basis().2;
     let depth = |p: Vec3| -(p - eye).dot(toward);
-    let project = |p: Vec3| {
-        camera.project(p, w, h).map(|v| ScreenPoint {
-            x: v.x,
-            y: v.y,
-            z: (v.clip[2] / v.clip[3]) as f64,
-            depth: v.depth,
-        })
-    };
-    let push = |run: &mut Vec<ScreenPoint>, p: Vec3| {
-        if let Some(v) = project(p) {
-            run.push(v);
+    let push = |pts: &mut Vec<ScreenPoint>, p: Vec3| {
+        if let Some(v) = camera.project(p, w, h) {
+            pts.push(ScreenPoint {
+                x: v.x,
+                y: v.y,
+                z: (v.clip[2] / v.clip[3]) as f64,
+                depth: v.depth,
+            });
         }
     };
-    let mut runs = Vec::new();
-    let mut points: Vec<ScreenPoint> = Vec::new();
+    let mut run_start = 0usize;
     let mut from_start = false;
     for (i, pair) in world.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
@@ -1159,41 +1217,49 @@ fn project_path(camera: &Camera, world: &[Vec3], w: f64, h: f64) -> Vec<Run> {
         let cut = |target: f64| a.lerp(b, (target - da) / (db - da));
         match (da >= NEAR_CLIP, db >= NEAR_CLIP) {
             (true, true) => {
-                if points.is_empty() {
+                if pts.len() == run_start {
                     from_start = i == 0;
-                    push(&mut points, a);
+                    push(pts, a);
                 }
-                push(&mut points, b);
+                push(pts, b);
             }
             (true, false) => {
-                if points.is_empty() {
+                if pts.len() == run_start {
                     from_start = i == 0;
-                    push(&mut points, a);
+                    push(pts, a);
                 }
-                push(&mut points, cut(NEAR_CLIP));
-                runs.push(Run {
-                    points: std::mem::take(&mut points),
-                    from_start,
-                    to_end: false,
-                });
+                push(pts, cut(NEAR_CLIP));
+                let len = pts.len() - run_start;
+                if len > 1 {
+                    runs.push(RunRange {
+                        start: run_start,
+                        len,
+                        from_start,
+                        to_end: false,
+                    });
+                }
+                run_start = pts.len();
             }
             (false, true) => {
                 from_start = false;
-                push(&mut points, cut(NEAR_CLIP));
-                push(&mut points, b);
+                run_start = pts.len();
+                push(pts, cut(NEAR_CLIP));
+                push(pts, b);
             }
             (false, false) => {}
         }
-        if i + 2 == world.len() && points.len() > 1 {
-            runs.push(Run {
-                points: std::mem::take(&mut points),
-                from_start,
-                to_end: db >= NEAR_CLIP,
-            });
+        if i + 2 == world.len() {
+            let len = pts.len() - run_start;
+            if len > 1 {
+                runs.push(RunRange {
+                    start: run_start,
+                    len,
+                    from_start,
+                    to_end: db >= NEAR_CLIP,
+                });
+            }
         }
     }
-    runs.retain(|run| run.points.len() > 1);
-    runs
 }
 /// Outline of a sphere on screen: centre and radius in logical pixels.
 type Disc = (f64, f64, f64);
@@ -1252,7 +1318,7 @@ fn ndc(p: (f64, f64), z: f64, w: f64, h: f64) -> [f32; 3] {
     ]
 }
 /// Constant-width screen-space ribbon with mitred joins and analytic edges.
-fn ribbon(
+fn ribbon_into(
     out: &mut Vec<FlatVertex>,
     run: &[ScreenPoint],
     half: f64,
@@ -1262,13 +1328,15 @@ fn ribbon(
     h: f64,
     cap_end: bool,
     dashed: bool,
+    points: &mut Vec<ScreenPoint>,
+    sides: &mut Vec<(f64, FlatVertex, FlatVertex)>,
 ) {
-    let points = run
-        .iter()
-        .enumerate()
-        .filter(|(i, p)| *i == 0 || (p.x - run[i - 1].x).hypot(p.y - run[i - 1].y) > 0.05)
-        .map(|(_, p)| *p)
-        .collect::<Vec<_>>();
+    points.clear();
+    for (i, p) in run.iter().enumerate() {
+        if i == 0 || (p.x - run[i - 1].x).hypot(p.y - run[i - 1].y) > 0.05 {
+            points.push(*p);
+        }
+    }
     if points.len() < 2 {
         return;
     }
@@ -1283,7 +1351,7 @@ fn ribbon(
         .sum();
     let reach = half + AA_PAD;
     let mut travelled = 0.;
-    let mut sides = Vec::with_capacity(points.len());
+    sides.clear();
     for i in 0..points.len() {
         let before = (i > 0).then(|| direction(&points[i - 1], &points[i]));
         let after = (i + 1 < points.len()).then(|| direction(&points[i], &points[i + 1]));
@@ -1446,9 +1514,11 @@ fn trim_end(run: &mut Vec<ScreenPoint>, length: f64) -> Option<(ScreenPoint, Scr
 /// Refine a projected curve until no piece is longer than a few pixels, so a
 /// bowed relation stays smooth however far the camera zooms in. The added points
 /// lie on a Catmull-Rom spline through the projected samples.
-fn smooth(points: &[ScreenPoint]) -> Vec<ScreenPoint> {
+fn smooth_into(points: &[ScreenPoint], out: &mut Vec<ScreenPoint>) {
+    out.clear();
     if points.len() < 3 {
-        return points.to_vec();
+        out.extend_from_slice(points);
+        return;
     }
     // Beyond either end the curve is continued by reflection.
     let last = points.len() as isize - 1;
@@ -1466,7 +1536,6 @@ fn smooth(points: &[ScreenPoint]) -> Vec<ScreenPoint> {
             points[i as usize]
         }
     };
-    let mut out = Vec::with_capacity(points.len() * 2);
     out.push(points[0]);
     for i in 0..points.len() - 1 {
         let (p0, p1, p2, p3) = (
@@ -1494,17 +1563,28 @@ fn smooth(points: &[ScreenPoint]) -> Vec<ScreenPoint> {
             });
         }
     }
-    out
 }
 fn run_length(run: &[ScreenPoint]) -> f64 {
     run.windows(2)
         .map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y))
         .sum()
 }
-fn link_geometry(
-    out: &mut Vec<FlatVertex>,
+fn run_offscreen_or_subpixel(pts: &[ScreenPoint], w: f64, h: f64) -> bool {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if max_x < -16. || min_x > w + 16. || max_y < -16. || min_y > h + 16. {
+        return true;
+    }
+    (max_x - min_x).hypot(max_y - min_y) < 0.75
+}
+fn link_geometry_into(
+    scratch: &mut GeometryScratch,
     camera: &Camera,
-    world: &[Vec3],
     directed: bool,
     dashed: bool,
     stroke: Stroke,
@@ -1512,13 +1592,27 @@ fn link_geometry(
     w: f64,
     h: f64,
 ) {
-    for run in project_path(camera, world, w, h) {
-        let mut points = smooth(&run.points);
+    project_path_into(
+        camera,
+        &scratch.world,
+        w,
+        h,
+        &mut scratch.runs,
+        &mut scratch.screen_pts,
+    );
+    for r_idx in 0..scratch.runs.len() {
+        let run = scratch.runs[r_idx];
+        let src = &scratch.screen_pts[run.start..run.start + run.len];
+        if run_offscreen_or_subpixel(src, w, h) {
+            continue;
+        }
+        smooth_into(src, &mut scratch.smoothed);
+        let points = &mut scratch.smoothed;
         if let (true, Some(disc)) = (run.from_start, outlines.0) {
-            clip_to_outline(&mut points, disc, false);
+            clip_to_outline(points, disc, false);
         }
         if let (true, Some(disc)) = (run.to_end, outlines.1) {
-            clip_to_outline(&mut points, disc, true);
+            clip_to_outline(points, disc, true);
         }
         if points.len() < 2 {
             continue;
@@ -1528,14 +1622,14 @@ fn link_geometry(
             // Constant on screen, and never longer than the visible line.
             let length = (stroke.width * 4.2)
                 .clamp(7., 11.)
-                .min(run_length(&points) * 0.6);
+                .min(run_length(points) * 0.6);
             if length >= 3. {
-                arrow = trim_end(&mut points, length - 0.5).map(|v| (v, length));
+                arrow = trim_end(points, length - 0.5).map(|v| (v, length));
             }
         }
-        ribbon(
-            out,
-            &points,
+        ribbon_into(
+            &mut scratch.flat,
+            points,
             stroke.width / 2.,
             stroke.rgb,
             stroke.alpha,
@@ -1543,6 +1637,8 @@ fn link_geometry(
             h,
             arrow.is_some(),
             dashed,
+            &mut scratch.ribbon_pts,
+            &mut scratch.ribbon_sides,
         );
         if let Some(((tip, base), length)) = arrow {
             let (dx, dy) = (tip.x - base.x, tip.y - base.y);
@@ -1551,7 +1647,7 @@ fn link_geometry(
             let back = (tip.x - dx * length, tip.y - dy * length);
             let half = length * 0.42;
             triangle(
-                out,
+                &mut scratch.flat,
                 [
                     (tip.x, tip.y, tip.z),
                     (back.0 - dy * half, back.1 + dx * half, base.z),
@@ -1564,6 +1660,22 @@ fn link_geometry(
             );
         }
     }
+}
+fn link_geometry(
+    out: &mut Vec<FlatVertex>,
+    camera: &Camera,
+    world: &[Vec3],
+    directed: bool,
+    dashed: bool,
+    stroke: Stroke,
+    outlines: (Option<Disc>, Option<Disc>),
+    w: f64,
+    h: f64,
+) {
+    let mut scratch = GeometryScratch::default();
+    scratch.world.extend_from_slice(world);
+    link_geometry_into(&mut scratch, camera, directed, dashed, stroke, outlines, w, h);
+    out.extend(scratch.flat);
 }
 
 // ── Picking ──────────────────────────────────────────────────────────────
@@ -1605,36 +1717,46 @@ fn hit_link(s: &State, p: NSPoint, size: NSSize, node_depth: Option<f64>) -> Opt
     let camera = &s.rig.now;
     let (w, h) = (size.width, size.height);
     let focal = h / (2. * (math::FOV_Y / 2.).tan());
-    s.links
-        .iter()
-        .enumerate()
-        .filter(|(i, link)| link_visible(s, link) && s.stroke_goal[*i].alpha > 0.)
-        .filter_map(|(i, link)| {
-            let world = link_path(s, link)?;
-            project_path(camera, &world, w, h)
-                .iter()
-                .flat_map(|run| {
-                    run.points
-                        .windows(2)
-                        .map(|v| segment_distance(p, &v[0], &v[1]))
-                })
-                .filter(|(d, z)| {
-                    let tolerance = if node_depth.is_some() {
-                        (focal * 0.85 / z + 2.).clamp(2., TAP_SLOP)
-                    } else {
-                        TAP_SLOP
-                    };
-                    d.is_finite()
-                        && z.is_finite()
-                        && *d < tolerance
-                        && near_fade(*z) >= 0.5
-                        && node_depth.is_none_or(|n| *z - 0.85 < n)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, z)| (i, z))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
+    let mut world = Vec::new();
+    let mut runs = Vec::new();
+    let mut pts = Vec::new();
+    let mut best: Option<(usize, f64)> = None;
+    for (i, link) in s.links.iter().enumerate() {
+        if !link_visible(s, link) || s.stroke_goal[i].alpha <= 0. {
+            continue;
+        }
+        if !link_path_into(s, link, &mut world) {
+            continue;
+        }
+        project_path_into(camera, &world, w, h, &mut runs, &mut pts);
+        let mut link_best: Option<(f64, f64)> = None;
+        for run in &runs {
+            for seg in pts[run.start..run.start + run.len].windows(2) {
+                let (d, z) = segment_distance(p, &seg[0], &seg[1]);
+                let tolerance = if node_depth.is_some() {
+                    (focal * 0.85 / z + 2.).clamp(2., TAP_SLOP)
+                } else {
+                    TAP_SLOP
+                };
+                if d.is_finite()
+                    && z.is_finite()
+                    && d < tolerance
+                    && near_fade(z) >= 0.5
+                    && node_depth.is_none_or(|n| z - 0.85 < n)
+                {
+                    if link_best.is_none_or(|(bd, _)| d < bd) {
+                        link_best = Some((d, z));
+                    }
+                }
+            }
+        }
+        if let Some((_, z)) = link_best {
+            if best.is_none_or(|(_, bz)| z < bz) {
+                best = Some((i, z));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
 }
 fn pick(s: &State, p: NSPoint, size: NSSize) -> Pick {
     let node = hit_node(s, p, size);
@@ -1715,11 +1837,29 @@ struct LabelDraw {
     tone: Tone,
     alpha: f64,
 }
-struct Composition {
-    spheres: Vec<SphereInstance>,
-    halos: Vec<SphereInstance>,
-    flat: Vec<FlatVertex>,
-    labels: Vec<LabelDraw>,
+impl Tone {
+    fn to_metal(self) -> LabelTone {
+        match self {
+            Tone::Default => LabelTone::Default,
+            Tone::Selected => LabelTone::Selected,
+            Tone::Hover => LabelTone::Hover,
+            Tone::Search => LabelTone::Search,
+            Tone::Relation => LabelTone::Relation,
+        }
+    }
+}
+fn measure_box(text: &str, size: f64, weight: f64) -> NSSize {
+    #[cfg(not(test))]
+    unsafe {
+        let font = crate::font::weighted(size, weight);
+        let attrs = NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]);
+        NSString::from_str(text).sizeWithAttributes(Some(&attrs))
+    }
+    #[cfg(test)]
+    {
+        let _ = (size, weight);
+        NSSize::new(text.chars().count() as f64 * size * 0.6, size * 1.3)
+    }
 }
 fn overlap(a: NSRect, b: NSRect) -> bool {
     a.origin.x < b.origin.x + b.size.width
@@ -1823,26 +1963,46 @@ fn label_rect(
         eyebrow,
     ))
 }
-fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDraw> {
+fn static_label_boxes() -> [NSSize; 3] {
+    thread_local! { static BOXES: std::cell::Cell<Option<[NSSize; 3]>> = const { std::cell::Cell::new(None) }; }
+    BOXES.with(|c| {
+        if let Some(b) = c.get() {
+            return b;
+        }
+        let b = [
+            measure_box("자료에서 시작하는 3D 지식지도", 22., WEIGHT_SEMIBOLD),
+            measure_box("자료를 추가하면 개념과 관계가 공간에 펼쳐집니다.", 14., 0.),
+            measure_box(
+                "드래그 · 3D 회전   스크롤/핀치 · 줌   개념 드래그 · 놓으면 복귀   더블클릭 · 전체 보기",
+                10.,
+                0.,
+            ),
+        ];
+        c.set(Some(b));
+        b
+    })
+}
+fn place_labels_into(s: &mut State, scratch: &mut GeometryScratch, size: NSSize, dt: f64, snap: bool) {
     let n = s.nodes.len();
     let focus = s.selected_node.or(s.hovered);
     let eye = s.rig.now.position();
-    let mut order = (0..n)
-        .map(|i| (i, label_candidate(s, i, focus)))
-        .filter(|(i, c)| {
-            c.0 >= 0
-                && s.shown[*i]
-                && s.scale[*i] > 1.
-                && near_fade((position(s, *i) - eye).length()) >= 0.5
-        })
-        .collect::<Vec<_>>();
-    order.sort_by(|a, b| {
+    scratch.label_order.clear();
+    for i in 0..n {
+        if !s.shown[i] || s.scale[i] <= 1. {
+            continue;
+        }
+        let c = label_candidate(s, i, focus);
+        if c.0 >= 0 && near_fade((position(s, i) - eye).length()) >= 0.5 {
+            scratch.label_order.push((i, c));
+        }
+    }
+    scratch.label_order.sort_by(|a, b| {
         b.1 .0
             .cmp(&a.1 .0)
             .then(s.nodes[b.0].degree.cmp(&s.nodes[a.0].degree))
             .then(s.nodes[a.0].name.cmp(&s.nodes[b.0].name))
     });
-    let required = order.iter().filter(|(_, c)| c.2).count();
+    let required = scratch.label_order.iter().filter(|(_, c)| c.2).count();
     let budget = required.max(13);
     let safe = NSRect::new(
         NSPoint::new(s.insets.left, s.insets.bottom),
@@ -1851,13 +2011,16 @@ fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDr
             size.height - s.insets.top - s.insets.bottom,
         ),
     );
-    let mut placed: Vec<NSRect> = Vec::new();
-    let mut goal = vec![false; n];
-    let mut rects: Vec<Option<(NSRect, String, String)>> = (0..n).map(|_| None).collect();
-    for (i, (_, tone, must)) in order {
-        if placed.len() >= budget {
+    scratch.label_placed.clear();
+    scratch.label_goal.clear();
+    scratch.label_goal.resize(n, false);
+    scratch.label_rects.clear();
+    scratch.label_rects.resize_with(n, || None);
+    for idx in 0..scratch.label_order.len() {
+        if scratch.label_placed.len() >= budget {
             break;
         }
+        let (i, (_, tone, must)) = scratch.label_order[idx];
         let eyebrow = if tone == Tone::Relation {
             s.eyebrow[i].clone()
         } else {
@@ -1879,32 +2042,37 @@ fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDr
             NSPoint::new(rect.origin.x - 4., rect.origin.y - 3.),
             NSSize::new(rect.size.width + 8., rect.size.height + 6.),
         );
-        if !must && placed.iter().any(|other| overlap(padded, *other)) {
+        if !must
+            && scratch
+                .label_placed
+                .iter()
+                .any(|other| overlap(padded, *other))
+        {
             continue;
         }
-        placed.push(padded);
-        goal[i] = true;
+        scratch.label_placed.push(padded);
+        scratch.label_goal[i] = true;
         s.label_style[i] = (tone, eyebrow);
-        rects[i] = Some((rect, title, eyebrow_text));
+        scratch.label_rects[i] = Some((rect, title, eyebrow_text));
     }
     let rate = if snap { 1. } else { 1. - (-dt / 0.045).exp() };
-    let mut labels = Vec::new();
+    scratch.labels.clear();
     s.labels_moving = false;
     for i in 0..n {
-        let target = goal[i] as u8 as f64;
+        let target = scratch.label_goal[i] as u8 as f64;
         s.labels_moving |= approach(&mut s.label_alpha[i], target, rate, 0.01);
         if s.label_alpha[i] <= 0.01 {
             continue;
         }
         // A label on its way out keeps the look it last had.
         let (tone, eyebrow) = s.label_style[i].clone();
-        let Some((rect, title, eyebrow)) = rects[i]
+        let Some((rect, title, eyebrow)) = scratch.label_rects[i]
             .take()
             .or_else(|| label_rect(s, i, tone, &eyebrow, size))
         else {
             continue;
         };
-        labels.push(LabelDraw {
+        scratch.labels.push(LabelDraw {
             rect,
             title,
             eyebrow,
@@ -1923,23 +2091,24 @@ fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDr
         let Some(link) = link else {
             continue;
         };
-        let Some(world) = link_path(s, &s.links[link]) else {
+        if !link_path_into(s, &s.links[link], &mut scratch.world) {
             continue;
-        };
+        }
+        let world_len = scratch.world.len();
         let Some(mid) = s
             .rig
             .now
-            .project(world[world.len() / 2], size.width, size.height)
+            .project(scratch.world[world_len / 2], size.width, size.height)
         else {
             continue;
         };
-        if world.len() == 2 {
+        if world_len == 2 {
             // Two points: the middle of the straight line, not its far end.
-            let Some(other) = s.rig.now.project(world[0], size.width, size.height) else {
+            let Some(other) = s.rig.now.project(scratch.world[0], size.width, size.height) else {
                 continue;
             };
             let label = s.links[link].label.clone();
-            labels.push(link_label(
+            scratch.labels.push(link_label(
                 s,
                 ((mid.x + other.x) / 2., (mid.y + other.y) / 2.),
                 &label,
@@ -1948,10 +2117,97 @@ fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDr
             ));
         } else {
             let label = s.links[link].label.clone();
-            labels.push(link_label(s, (mid.x, mid.y), &label, tone, size));
+            scratch
+                .labels
+                .push(link_label(s, (mid.x, mid.y), &label, tone, size));
         }
     }
-    labels
+    scratch.metal_labels.clear();
+    for l in &scratch.labels {
+        scratch.metal_labels.push(LabelInput {
+            rect: l.rect,
+            title: l.title.clone(),
+            eyebrow: l.eyebrow.clone(),
+            tone: l.tone.to_metal(),
+            alpha: l.alpha,
+        });
+    }
+    let boxes = static_label_boxes();
+    if s.nodes.is_empty() {
+        let b0 = boxes[0];
+        let w0 = b0.width.ceil() + 4.;
+        let h0 = b0.height.ceil() + 4.;
+        scratch.metal_labels.push(LabelInput {
+            rect: NSRect::new(
+                NSPoint::new((size.width / 2. - w0 / 2.).round(), (size.height / 2. + 8.).round()),
+                NSSize::new(w0, h0),
+            ),
+            title: "자료에서 시작하는 3D 지식지도".to_owned(),
+            eyebrow: String::new(),
+            tone: LabelTone::EmptyTitle,
+            alpha: 1.0,
+        });
+        let b1 = boxes[1];
+        let w1 = b1.width.ceil() + 4.;
+        let h1 = b1.height.ceil() + 4.;
+        scratch.metal_labels.push(LabelInput {
+            rect: NSRect::new(
+                NSPoint::new((size.width / 2. - w1 / 2.).round(), (size.height / 2. - 24.).round()),
+                NSSize::new(w1, h1),
+            ),
+            title: "자료를 추가하면 개념과 관계가 공간에 펼쳐집니다.".to_owned(),
+            eyebrow: String::new(),
+            tone: LabelTone::EmptyBody,
+            alpha: 1.0,
+        });
+    }
+    let b2 = boxes[2];
+    let w2 = b2.width.ceil() + 4.;
+    let h2 = b2.height.ceil() + 4.;
+    scratch.metal_labels.push(LabelInput {
+        rect: NSRect::new(NSPoint::new(16., 12.), NSSize::new(w2, h2)),
+        title: "드래그 · 3D 회전   스크롤/핀치 · 줌   개념 드래그 · 놓으면 복귀   더블클릭 · 전체 보기"
+            .to_owned(),
+        eyebrow: String::new(),
+        tone: LabelTone::Hint,
+        alpha: 1.0,
+    });
+}
+#[cfg(test)]
+struct Run {
+    points: Vec<ScreenPoint>,
+    from_start: bool,
+    to_end: bool,
+}
+#[cfg(test)]
+fn link_path(s: &State, link: &Link) -> Option<Vec<Vec3>> {
+    let mut out = Vec::new();
+    link_path_into(s, link, &mut out).then_some(out)
+}
+#[cfg(test)]
+fn project_path(camera: &Camera, world: &[Vec3], w: f64, h: f64) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut pts = Vec::new();
+    project_path_into(camera, world, w, h, &mut runs, &mut pts);
+    runs.into_iter()
+        .map(|r| Run {
+            points: pts[r.start..r.start + r.len].to_vec(),
+            from_start: r.from_start,
+            to_end: r.to_end,
+        })
+        .collect()
+}
+#[cfg(test)]
+fn smooth(points: &[ScreenPoint]) -> Vec<ScreenPoint> {
+    let mut out = Vec::new();
+    smooth_into(points, &mut out);
+    out
+}
+#[cfg(test)]
+fn place_labels(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Vec<LabelDraw> {
+    let mut scratch = GeometryScratch::default();
+    place_labels_into(s, &mut scratch, size, dt, snap);
+    scratch.labels
 }
 fn link_label(s: &mut State, at: (f64, f64), label: &str, tone: Tone, size: NSSize) -> LabelDraw {
     let weight = if tone == Tone::Selected {
@@ -1979,13 +2235,18 @@ fn link_label(s: &mut State, at: (f64, f64), label: &str, tone: Tone, size: NSSi
         alpha: 1.,
     }
 }
-/// Everything one image needs, from the current eased state.
-fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
+/// Everything one image needs, from the current eased state, written into `s.scratch`.
+fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) {
     let (w, h) = (size.width, size.height);
     let camera = s.rig.now;
     let eye = camera.position();
+    let toward = camera.basis().2;
+    let focal = h / (2. * (math::FOV_Y / 2.).tan());
     let n = s.nodes.len();
-    let mut spheres = Vec::with_capacity(n);
+    let mut scratch = std::mem::take(&mut s.scratch);
+    scratch.spheres.clear();
+    scratch.halos.clear();
+    scratch.flat.clear();
     for i in 0..n {
         if s.scale[i] < 0.05 {
             continue;
@@ -1995,7 +2256,7 @@ fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
         if fade <= 0. {
             continue;
         }
-        spheres.push(SphereInstance {
+        scratch.spheres.push(SphereInstance {
             center: [p.x as f32, p.y as f32, p.z as f32],
             radius: s.scale[i] as f32,
             color: [
@@ -2007,7 +2268,6 @@ fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
             params: [s.gloss[i] as f32, 0., 0., 0.],
         });
     }
-    let mut halos = Vec::new();
     let tint = srgb(ACTIVE);
     for (slot, (size_factor, opacity)) in [(2.3, 0.72), (1.9, 0.42)].into_iter().enumerate() {
         let (Some(node), strength) = s.halo[slot] else {
@@ -2017,7 +2277,7 @@ fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
             continue;
         }
         let p = position(s, node);
-        halos.push(SphereInstance {
+        scratch.halos.push(SphereInstance {
             center: [p.x as f32, p.y as f32, p.z as f32],
             radius: (s.scale[node] * size_factor) as f32,
             color: [
@@ -2029,18 +2289,50 @@ fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
             params: [0.; 4],
         });
     }
-    let mut flat = Vec::new();
-    for (i, link) in s.links.iter().enumerate() {
+    for i in 0..s.links.len() {
         let stroke = s.stroke[i];
         if stroke.alpha < 0.01 {
             continue;
         }
-        if let Some(world) = link_path(s, link) {
+        let link = &s.links[i];
+        let (rp, rq) = (s.scale[link.a], s.scale[link.b]);
+        if rp < 0.5 || rq < 0.5 {
+            continue;
+        }
+        let (p, q) = (position(s, link.a), position(s, link.b));
+        let da = -(p - eye).dot(toward);
+        let db = -(q - eye).dot(toward);
+        if link.a != link.b {
+            if da < NEAR_CLIP && db < NEAR_CLIP {
+                continue;
+            }
+            if link.lane == 0. {
+                let end = if link.directed { rq * 1.02 } else { rq * 0.94 };
+                if (q - p).length() <= rp * 0.94 + end + 1. {
+                    continue;
+                }
+            }
+            if da >= NEAR_CLIP && db >= NEAR_CLIP {
+                if let (Some(pa), Some(pb)) = (camera.project(p, w, h), camera.project(q, w, h)) {
+                    let margin = (link.lane.abs() * 92. * focal / da.min(db).max(1.)) + 24.;
+                    if (pa.x < -margin && pb.x < -margin)
+                        || (pa.x > w + margin && pb.x > w + margin)
+                        || (pa.y < -margin && pb.y < -margin)
+                        || (pa.y > h + margin && pb.y > h + margin)
+                    {
+                        continue;
+                    }
+                    if link.lane == 0. && (pa.x - pb.x).hypot(pa.y - pb.y) < 0.75 {
+                        continue;
+                    }
+                }
+            }
+        }
+        if link_path_into(s, link, &mut scratch.world) {
             let outline = |node: usize| silhouette(&camera, position(s, node), s.scale[node], w, h);
-            link_geometry(
-                &mut flat,
+            link_geometry_into(
+                &mut scratch,
                 &camera,
-                &world,
                 link.directed,
                 link.inferred,
                 stroke,
@@ -2050,13 +2342,8 @@ fn compose(s: &mut State, size: NSSize, dt: f64, snap: bool) -> Composition {
             );
         }
     }
-    let labels = place_labels(s, size, dt, snap);
-    Composition {
-        spheres,
-        halos,
-        flat,
-        labels,
-    }
+    place_labels_into(s, &mut scratch, size, dt, snap);
+    s.scratch = scratch;
 }
 
 // ── Drawing ──────────────────────────────────────────────────────────────
@@ -2231,7 +2518,7 @@ unsafe fn draw(b: NSRect) {
             .unwrap_or(1. / 60.)
             .min(0.064);
         s.last_draw = Some(now);
-        let composition = compose(&mut s, b.size, dt, !on_screen);
+        compose(&mut s, b.size, dt, !on_screen);
         s.draws += 1;
         s.work += now.elapsed().as_secs_f64();
         if s.labels_moving && on_screen {
@@ -2246,13 +2533,16 @@ unsafe fn draw(b: NSRect) {
                     w.isVisible() && w.occlusionState().contains(NSWindowOcclusionState::Visible)
                 });
             if visible {
-                renderer.draw(&metal::Scene {
-                    camera: &s.rig.now,
-                    size: (b.size.width, b.size.height),
-                    spheres: &composition.spheres,
-                    halos: &composition.halos,
-                    flat: &composition.flat,
-                });
+                renderer.draw_with_labels(
+                    &metal::Scene {
+                        camera: &s.rig.now,
+                        size: (b.size.width, b.size.height),
+                        spheres: &s.scratch.spheres,
+                        halos: &s.scratch.halos,
+                        flat: &s.scratch.flat,
+                    },
+                    &s.scratch.metal_labels,
+                );
             }
         } else {
             text(
@@ -2275,8 +2565,8 @@ unsafe fn draw(b: NSRect) {
                     true,
                 );
             }
+            draw_overlay(&s, &s.scratch.labels, b.size);
         }
-        draw_overlay(&s, &composition.labels, b.size);
     });
 }
 
@@ -2479,11 +2769,12 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
             let size = self.bounds().size;
-            STATE.with(|cell| {
+            let notify = STATE.with(|cell| {
                 let mut s = cell.borrow_mut();
                 if !release(&mut s) {
-                    return;
+                    return false;
                 }
+                let prev = s.selected_node;
                 let now = Instant::now();
                 let double = s
                     .last_tap
@@ -2498,9 +2789,13 @@ define_class!(
                         .unwrap_or(Pick::Nothing);
                     tap(&mut s, target);
                 }
+                s.selected_node != prev || s.node_selection_pending
             });
             NSCursor::openHandCursor().set();
             kick();
+            if notify {
+                wake_host();
+            }
         }
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
@@ -2541,13 +2836,13 @@ define_class!(
         }
         #[unsafe(method(animationTick:))]
         fn animation_tick(&self, _sender: &AnyObject) {
-            STATE.with(|cell| {
+            let use_metal = STATE.with(|cell| {
                 let mut s = cell.borrow_mut();
                 if !animated(&s) || !live(&s) {
                     // Hidden, occluded or in the background: arrive and stop.
                     stop_loop(&mut s);
                     settle(&mut s);
-                    return;
+                    return s.metal.is_some();
                 }
                 let now = Instant::now();
                 let dt = s
@@ -2562,8 +2857,13 @@ define_class!(
                 if !moving {
                     stop_loop(&mut s);
                 }
+                s.metal.is_some()
             });
-            self.setNeedsDisplay(true);
+            if use_metal {
+                unsafe { draw(self.bounds()) };
+            } else {
+                self.setNeedsDisplay(true);
+            }
         }
     }
 );
@@ -2671,15 +2971,20 @@ pub fn selection() -> Option<Value> {
 /// Select a concept and focus it; an empty id deselects and returns to the
 /// overview. Selecting what is already selected does nothing.
 pub fn select(id: &str) {
-    STATE.with(|cell| {
+    let notify = STATE.with(|cell| {
         let mut s = cell.borrow_mut();
+        let prev = s.selected_node;
         if id.is_empty() {
             clear_selection(&mut s);
         } else if let Some(node) = s.index.get(id).copied() {
             select_node(&mut s, node);
         }
+        s.selected_node != prev || s.node_selection_pending
     });
     kick();
+    if notify {
+        wake_host();
+    }
 }
 /// Highlight matching concepts. Typing never selects or moves the camera.
 pub fn search(query: &str) {
@@ -2722,8 +3027,16 @@ pub fn focus_unit(unit: &str) {
 }
 
 pub fn fit() {
-    STATE.with(|cell| reset_view(&mut cell.borrow_mut()));
+    let notify = STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let prev = s.selected_node;
+        reset_view(&mut s);
+        s.selected_node != prev
+    });
     kick();
+    if notify {
+        wake_host();
+    }
 }
 /// Lay the selected concept's neighbourhood out again, facing the camera as it is now.
 pub fn focus() {
@@ -2757,15 +3070,26 @@ pub fn dispose() {
 }
 #[allow(dead_code)]
 pub unsafe fn refresh_theme() {
-    let view = STATE.with(|cell| {
+    let (view, direct) = STATE.with(|cell| {
         let s = cell.borrow();
         if let Some(metal) = &s.metal {
             metal.sync_clear_color();
         }
-        s.overlay.clone()
+        let direct = s.metal.is_some()
+            && s.overlay
+                .as_ref()
+                .and_then(|v| v.window())
+                .is_some_and(|w| {
+                    w.isVisible() && w.occlusionState().contains(NSWindowOcclusionState::Visible)
+                });
+        (s.overlay.clone(), direct)
     });
     if let Some(view) = view {
-        view.setNeedsDisplay(true);
+        if direct {
+            draw(view.bounds());
+        } else {
+            view.setNeedsDisplay(true);
+        }
     }
 }
 
@@ -2911,47 +3235,20 @@ pub unsafe fn capture(width: f64, height: f64, scale: f64) -> Result<Vec<u8>, St
         let mut s = cell.borrow_mut();
         s.last_bounds = size;
         apply_insets(&mut s);
-        let composition = compose(&mut s, size, 0., true);
+        compose(&mut s, size, 0., true);
         let renderer = s.metal.as_ref().ok_or("Metal 렌더러가 없습니다")?;
-        let mut pixels = renderer.offscreen(
+        renderer.offscreen_with_labels(
             &metal::Scene {
                 camera: &s.rig.now,
                 size: (width, height),
-                spheres: &composition.spheres,
-                halos: &composition.halos,
-                flat: &composition.flat,
+                spheres: &s.scratch.spheres,
+                halos: &s.scratch.halos,
+                flat: &s.scratch.flat,
             },
+            &s.scratch.metal_labels,
             pw,
             ph,
-        )?;
-        let rep = metal::rgba_bitmap(pw, ph).ok_or("라벨 비트맵 생성 실패")?;
-        std::ptr::write_bytes(rep.bitmapData(), 0, rep.bytesPerRow() as usize * ph);
-        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)
-            .ok_or("라벨 그래픽 컨텍스트 생성 실패")?;
-        NSGraphicsContext::saveGraphicsState_class();
-        NSGraphicsContext::setCurrentContext(Some(&context));
-        let transform = NSAffineTransform::transform();
-        transform.scaleBy(scale);
-        transform.concat();
-        draw_overlay(&s, &composition.labels, size);
-        context.flushGraphics();
-        NSGraphicsContext::restoreGraphicsState_class();
-        // Premultiplied RGBA labels over the BGRA map.
-        let (data, row) = (rep.bitmapData(), rep.bytesPerRow() as usize);
-        for y in 0..ph {
-            for x in 0..pw {
-                let src = data.add(y * row + x * 4);
-                let alpha = *src.add(3) as u32;
-                if alpha == 0 {
-                    continue;
-                }
-                let dst = &mut pixels[(y * pw + x) * 4..(y * pw + x) * 4 + 4];
-                for (d, c) in [(0usize, 2usize), (1, 1), (2, 0)] {
-                    dst[d] = (*src.add(c) as u32 + dst[d] as u32 * (255 - alpha) / 255).min(255) as u8;
-                }
-            }
-        }
-        Ok(pixels)
+        )
     })
 }
 /// Set the camera directly. For captures only.

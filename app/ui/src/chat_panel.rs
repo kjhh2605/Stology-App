@@ -195,20 +195,17 @@ define_class!(
 // can switch the workspace. The timer remains the fallback during reentrancy.
 fn enqueue(event: i64) {
     EVENTS.with(|e| e.borrow_mut().push(event));
-    STATE.with(|state| {
-        let Ok(mut state) = state.try_borrow_mut() else {
-            return;
-        };
-        if let Some(s) = state.as_mut() {
-            unsafe {
-                let ws = s.workspace.clone();
-                if s.chat.tick(ws.as_deref()) {
-                    s.connect();
-                }
-                s.invalidate_deleted_chat_draft();
-            }
+    let handled = super::try_with_state_mut(|s| unsafe {
+        let ws = s.workspace.clone();
+        if s.chat.tick(ws.as_deref()) {
+            s.connect();
         }
-    });
+        s.invalidate_deleted_chat_draft();
+    })
+    .is_ok();
+    if !handled {
+        super::wake_main_deferred();
+    }
 }
 struct Running {
     rx: mpsc::Receiver<Value>,
@@ -919,7 +916,10 @@ impl Panel {
         for &provider in providers {
             self.catalog_errors.insert(provider.into(), "목록 확인 중".into());
             let tx = tx.clone();
-            std::thread::spawn(move || { let _ = tx.send((provider.into(), rpc(json!({"op":"chat.models","provider":provider})))); });
+            std::thread::spawn(move || {
+                let _ = tx.send((provider.into(), rpc(json!({"op":"chat.models","provider":provider}))));
+                super::wake_from_background();
+            });
         }
         self.fill_models();
     }
@@ -1318,6 +1318,7 @@ impl Panel {
         std::thread::spawn(move || {
             if writeln!(input, "{request}").and_then(|_| input.flush()).is_err() {
                 let _ = errors.send(json!({"event":"failed","error":"대화 요청을 접수하지 못했습니다"}));
+                super::wake_from_background();
                 return;
             }
             if stop_requests.recv().is_ok() {
@@ -1331,10 +1332,12 @@ impl Panel {
                     if tx.send(v).is_err() {
                         break;
                     }
+                    super::wake_from_background();
                 }
             }
             let _ = child.wait();
             let _ = tx.send(json!({"event":"process_exit"}));
+            super::wake_from_background();
         });
         self.error.clear();
         self.running = Some(Running {
@@ -1810,7 +1813,7 @@ impl Panel {
                 self.source_jobs.push(receiver);
                 std::thread::spawn(move || {
                     let turn=strv(&request,"turn_id");
-                    if let Ok(result)=rpc(request){let _=sender.send((turn,result));}
+                    if let Ok(result)=rpc(request){let _=sender.send((turn,result));super::wake_from_background();}
                 });
                 r.accepted = true;
                 clear_attachments = true;

@@ -79,18 +79,151 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) { unsafe {
             if self.isEditable() {
                 self.setPlaceholderString(None);
-                STATE.with(|state| {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        if let Some(s) = state.as_mut() { s.editing_new_title = true; }
-                    }
-                });
+                let _ = try_with_state_mut(|s| s.editing_new_title = true);
             }
             let _: () = msg_send![super(self), mouseDown: event];
         } }
     }
 );
 
-thread_local! { static WORKSPACE_COMMAND: Cell<i8> = const { Cell::new(0) }; static TITLE_COMMAND: Cell<i8> = const { Cell::new(0) }; static DESC_COMMAND: Cell<i8> = const { Cell::new(0) }; static STATE: RefCell<Option<State>> = const {RefCell::new(None)}; static PENDING_QUIT:Cell<bool>=const{Cell::new(false)}; static PDF_QUIT_PENDING:Cell<bool>=const{Cell::new(false)}; }
+thread_local! {
+    static WORKSPACE_COMMAND: Cell<i8> = const { Cell::new(0) };
+    static TITLE_COMMAND: Cell<i8> = const { Cell::new(0) };
+    static DESC_COMMAND: Cell<i8> = const { Cell::new(0) };
+    static STATE: RefCell<Option<State>> = const {RefCell::new(None)};
+    static PENDING_QUIT:Cell<bool>=const{Cell::new(false)};
+    static PDF_QUIT_PENDING:Cell<bool>=const{Cell::new(false)};
+    static DELEGATE_TARGET: RefCell<Option<Retained<Delegate>>> = const { RefCell::new(None) };
+    static DEFERRED_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static PENDING_WAKE_WHILE_BORROWED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static TEST_DISPATCH_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+static BG_WAKEUP_QUEUED: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    static _dispatch_main_q: std::ffi::c_void;
+    fn dispatch_async_f(
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+extern "C" fn on_bg_wakeup(_ctx: *mut std::ffi::c_void) {
+    BG_WAKEUP_QUEUED.store(false, Ordering::Release);
+    wake_main_immediate();
+}
+pub(crate) fn wake_from_background() {
+    if !BG_WAKEUP_QUEUED.swap(true, Ordering::AcqRel) {
+        unsafe {
+            dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), on_bg_wakeup);
+        }
+    }
+}
+fn schedule_dispatch_pending() -> bool {
+    DELEGATE_TARGET.with(|cell| {
+        if let Some(target) = cell.borrow().as_ref() {
+            unsafe {
+                let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+                let _: () = msg_send![
+                    &**target,
+                    performSelectorOnMainThread: sel!(dispatchPending:)
+                    withObject: std::ptr::null::<AnyObject>()
+                    waitUntilDone: false
+                    modes: &*modes
+                ];
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+fn wake_main_deferred_with(schedule: impl FnOnce() -> bool) {
+    if PENDING_WAKE_WHILE_BORROWED.with(Cell::get) {
+        // A deferred wake already observed an active STATE borrow (such as a
+        // modal or event-tracking nested runloop). Do not schedule another 0ms
+        // NSRunLoopCommonModes selector; flush_pending_wake_if_needed() will
+        // drain once the outer STATE borrow drops.
+        return;
+    }
+    DEFERRED_QUEUED.with(|queued| {
+        if queued.replace(true) {
+            return;
+        }
+        if !schedule() {
+            queued.set(false);
+        }
+    });
+}
+fn flush_pending_wake_if_needed() {
+    let mut spins = 0u8;
+    while PENDING_WAKE_WHILE_BORROWED.with(|p| p.replace(false)) {
+        let ran = STATE.with(|state| {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return false;
+            };
+            #[cfg(test)]
+            TEST_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+            if let Some(s) = state.as_mut() {
+                unsafe { s.dispatch_pending_events() };
+            }
+            true
+        });
+        if !ran {
+            PENDING_WAKE_WHILE_BORROWED.with(|p| p.set(true));
+            break;
+        }
+        spins += 1;
+        if spins >= 8 {
+            wake_main_deferred();
+            break;
+        }
+    }
+}
+pub(crate) fn try_with_state_mut<R>(f: impl FnOnce(&mut State) -> R) -> Result<Option<R>, ()> {
+    let outcome = STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Err(());
+        };
+        Ok(state.as_mut().map(f))
+    });
+    if outcome.is_ok() {
+        flush_pending_wake_if_needed();
+    }
+    outcome
+}
+fn dispatch_pending_step() -> Result<(), ()> {
+    DEFERRED_QUEUED.with(|q| q.set(false));
+    let outcome = try_with_state_mut(|s| unsafe {
+        s.dispatch_pending_events();
+    });
+    if outcome.is_err() {
+        PENDING_WAKE_WHILE_BORROWED.with(|p| p.set(true));
+    } else {
+        #[cfg(test)]
+        TEST_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+    }
+    outcome.map(|_| ())
+}
+pub(crate) fn wake_main_deferred() {
+    wake_main_deferred_with(schedule_dispatch_pending);
+}
+fn wake_main_immediate_with(schedule: impl FnOnce() -> bool) {
+    let handled = try_with_state_mut(|s| unsafe {
+        s.dispatch_pending_events();
+    })
+    .is_ok();
+    if handled {
+        #[cfg(test)]
+        TEST_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+    } else {
+        wake_main_deferred_with(schedule);
+    }
+}
+pub(crate) fn wake_main_immediate() {
+    wake_main_immediate_with(schedule_dispatch_pending);
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -170,16 +303,13 @@ define_class!(
         unsafe fn title_editing_began(&self, notification: &NSNotification) {
             let Some(object) = notification.object() else { return; };
             if object.downcast_ref::<NSControl>().and_then(|c| c.identifier()).is_some_and(|id| id.to_string() == "concept-desc") {
-                STATE.with(|state| if let Ok(mut state) = state.try_borrow_mut() { if let Some(s) = state.as_mut() { s.concept_desc_began(); } });
+                let _ = try_with_state_mut(|s| s.concept_desc_began());
                 return;
             }
-            STATE.with(|state| {
-                let Ok(mut state) = state.try_borrow_mut() else { return; };
-                if let Some(s) = state.as_mut() {
-                    if Retained::as_ptr(&object) == Retained::as_ptr(&s.header).cast() {
-                        s.editing_new_title = true;
-                        s.header.setPlaceholderString(None);
-                    }
+            let _ = try_with_state_mut(|s| {
+                if Retained::as_ptr(&object) == Retained::as_ptr(&s.header).cast() {
+                    s.editing_new_title = true;
+                    s.header.setPlaceholderString(None);
                 }
             });
         }
@@ -210,18 +340,14 @@ define_class!(
         fn window_did_resize(&self, _notification: &NSNotification) {
             // The default-mode 200ms work timer pauses during AppKit's resize
             // tracking loop. Geometry must follow the window synchronously.
-            STATE.with(|state| if let Ok(mut state) = state.try_borrow_mut() {
-                if let Some(s) = state.as_mut() { unsafe {
-                    s.layout_frames(s.root.bounds().size);
-                } }
+            let _ = try_with_state_mut(|s| unsafe {
+                s.layout_frames(s.root.bounds().size);
             });
         }
         #[unsafe(method(windowDidEndLiveResize:))]
         fn window_did_end_live_resize(&self, _notification: &NSNotification) {
-            STATE.with(|state| if let Ok(mut state) = state.try_borrow_mut() {
-                if let Some(s) = state.as_mut() { unsafe {
-                    s.layout(s.root.bounds().size);
-                } }
+            let _ = try_with_state_mut(|s| unsafe {
+                s.layout(s.root.bounds().size);
             });
         }
         #[unsafe(method(windowShouldClose:))]
@@ -278,18 +404,18 @@ define_class!(
                 unsafe { ai_settings::open(&parent); }
                 return;
             }
-            STATE.with(|s| if let Ok(mut s) = s.try_borrow_mut() { if let Some(s) = s.as_mut() { unsafe { s.action(tag) } } });
+            let _ = try_with_state_mut(|s| unsafe { s.action(tag) });
         }
         #[unsafe(method(newDocument:))]
-        fn new_document(&self,_sender:Option<&AnyObject>) {STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{if s.leave_note(){if s.map.is_some(){s.close_map();}s.show_blank();s.refresh_right();s._window.makeFirstResponder(Some(&s.text));}}}});}
+        fn new_document(&self,_sender:Option<&AnyObject>) {let _ = try_with_state_mut(|s| unsafe{if s.leave_note(){if s.map.is_some(){s.close_map();}s.show_blank();s.refresh_right();s._window.makeFirstResponder(Some(&s.text));}});}
         #[unsafe(method(saveDocument:))]
-        fn save_document(&self,_sender:Option<&AnyObject>) {STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){unsafe{s.save()}}});}
+        fn save_document(&self,_sender:Option<&AnyObject>) {let _ = try_with_state_mut(|s| unsafe{s.save()});}
         #[unsafe(method(shareDocument:))]
-        fn share_document(&self, _sender:Option<&AnyObject>) { STATE.with(|s| if let Ok(mut s)=s.try_borrow_mut() { if let Some(s)=s.as_mut() { unsafe{s.share_pdf();} } }); }
+        fn share_document(&self, _sender:Option<&AnyObject>) { let _ = try_with_state_mut(|s| unsafe{s.share_pdf();}); }
         #[unsafe(method(exportMarkdown:))]
-        fn export_markdown(&self, _sender:Option<&AnyObject>) { STATE.with(|s| if let Ok(mut s)=s.try_borrow_mut() { if let Some(s)=s.as_mut() { unsafe{s.export_markdown();} } }); }
+        fn export_markdown(&self, _sender:Option<&AnyObject>) { let _ = try_with_state_mut(|s| unsafe{s.export_markdown();}); }
         #[unsafe(method(resolvePdfSave:))]
-        fn resolve_pdf_save(&self, _sender:Option<&AnyObject>) { STATE.with(|s| if let Ok(mut s)=s.try_borrow_mut() { if let Some(s)=s.as_mut() { unsafe{s.resolve_pdf_save();} } }); }
+        fn resolve_pdf_save(&self, _sender:Option<&AnyObject>) { let _ = try_with_state_mut(|s| unsafe{s.resolve_pdf_save();}); }
         #[unsafe(method(focusMapSearch:))]
         fn focus_map_search(&self,_sender:Option<&AnyObject>){unsafe{
             // Cmd+K adds a link when document text is selected. Keep map search
@@ -299,7 +425,7 @@ define_class!(
                 (responder == Retained::as_ptr(&s.text) as *mut AnyObject).then(|| s.text.clone())
             })));
             if text.as_ref().is_some_and(|text| editor::add_link(text)) { return; }
-            STATE.with(|s|if let Ok(mut s)=s.try_borrow_mut(){if let Some(s)=s.as_mut(){if let Some(field)=&s.search{s._window.makeFirstResponder(Some(field));field.selectText(None);}}});
+            let _ = try_with_state_mut(|s| {if let Some(field)=&s.search{s._window.makeFirstResponder(Some(field));field.selectText(None);}});
         }}
         /// 편집 메뉴의 찾기 항목. 노트 편집기의 찾기 막대가 받는다.
         /// 메뉴 항목의 태그가 NSTextFinderAction 값이다.
@@ -324,16 +450,18 @@ define_class!(
         /// ⌘L·블록 우클릭 메뉴: 보고 있는 노트를 학습도우미 질문에 붙인다.
         #[unsafe(method(askAssistant:))]
         fn ask_assistant(&self, _sender: Option<&AnyObject>) {
-            STATE.with(|s| if let Ok(mut s) = s.try_borrow_mut() { if let Some(s) = s.as_mut() { unsafe { s.ask_assistant(); } } });
+            let _ = try_with_state_mut(|s| unsafe { s.ask_assistant(); });
         }
         #[unsafe(method(animateSidebar:))]
         fn animate_sidebar(&self, _timer: &NSTimer) {
-            STATE.with(|s| if let Ok(mut s) = s.try_borrow_mut() {
-                if let Some(s) = s.as_mut() { unsafe { s.animate_sidebar(); } }
-            });
+            let _ = try_with_state_mut(|s| unsafe { s.animate_sidebar(); });
         }
         #[unsafe(method(tick:))]
-        fn tick(&self,_timer:&NSTimer) {STATE.with(|s| if let Ok(mut s)=s.try_borrow_mut() {if let Some(s)=s.as_mut(){unsafe{s.tick()}}});}
+        fn tick(&self,_timer:&NSTimer) {let _ = try_with_state_mut(|s| unsafe{s.tick()});}
+        #[unsafe(method(dispatchPending:))]
+        fn dispatch_pending(&self, _sender: Option<&AnyObject>) {
+            let _ = dispatch_pending_step();
+        }
     }
 );
 
@@ -1193,13 +1321,11 @@ unsafe fn track_workspace(row_button: &NSButton, down: &NSEvent) -> bool {
 }
 
 pub(crate) unsafe fn workspace_context_will_open(tag: isize) {
-    STATE.with(|state| if let Ok(mut state) = state.try_borrow_mut() {
-        if let Some(s) = state.as_mut() {
-            let clicked = s.actions.get(tag as usize).and_then(|a| a.as_ref()).and_then(|a| match a { Action::Workspace(id) => Some(id.clone()), _ => None });
-            if s.workspace_rename.as_ref().is_some_and(|(id, _, _)| clicked.as_ref().is_some_and(|other| other != id)) {
-                WORKSPACE_COMMAND.with(|c| c.set(0));
-                s.finish_workspace_rename(true, false);
-            }
+    let _ = try_with_state_mut(|s| {
+        let clicked = s.actions.get(tag as usize).and_then(|a| a.as_ref()).and_then(|a| match a { Action::Workspace(id) => Some(id.clone()), _ => None });
+        if s.workspace_rename.as_ref().is_some_and(|(id, _, _)| clicked.as_ref().is_some_and(|other| other != id)) {
+            WORKSPACE_COMMAND.with(|c| c.set(0));
+            s.finish_workspace_rename(true, false);
         }
     });
 }
@@ -5804,30 +5930,16 @@ impl State {
         }
         self.root.setNeedsDisplay(true);
     }
-    unsafe fn tick(&mut self) {
-        self.tick_interview();
-        self.update_ai_spinner();
-        self.say_editor_notice();
-        if let Some(scroll) = self.pending_scroll.take() {
-            if self.preview.is_none() && self.map.is_none() { self.scroll_note_to(scroll); }
-        }
-        self.save_screen_if_changed();
-        self.poll_cleanup();
+    unsafe fn drain_chat_events(&mut self) {
         let ws = self.workspace.clone();
         self.chat.connection(self.provider_info.as_ref());
         self.chat.set_note(self.note_source());
         if self.chat.tick(ws.as_deref()) { self.connect(); }
         self.invalidate_deleted_chat_draft();
         if let Some(context) = self.chat.take_reveal() { self.reveal_note(&context); }
-        ai_settings::tick();
-        organize_panel::tick();
-        browser::tick();
         if self.chat.take_notes_changed() {
             // 그대로 저장한 노트가 자료 목록에 바로 보이도록 목록도 다시 그린다.
             self.suggestions_for = None;
-        }
-        if self.suggestions_for != self.workspace || self.last_suggestion_poll.elapsed() > Duration::from_secs(5) {
-            self.poll_suggestions();
         }
         if let Some(id) = self.chat.learning.take_open() {
             self.poll_suggestions();
@@ -5840,6 +5952,71 @@ impl State {
             } else {
                 self.set_status("학습 노트 초안 준비 완료 · 자료의 ‘작성 중 → AI’에서 열 수 있어요");
             }
+        }
+    }
+    unsafe fn sync_graph_events(&mut self) {
+        if self.map.is_none() {
+            return;
+        }
+        while let Some(command) = graph::take_ui_command() {
+            match command.as_str() {
+                cmd if cmd.starts_with("delete_node:") => self.confirm_nodes(vec![cmd[12..].to_owned()], Value::Null),
+                "hide_nodes" => {
+                    self.nodes_open = false;
+                    self.refresh_right();
+                }
+                "overview" => {
+                    self.nodes_open = false;
+                    self.selection = Value::Null;
+                    self.refresh_right();
+                }
+                _ => {}
+            }
+        }
+        let selection = graph::selection().unwrap_or(Value::Null);
+        if graph::take_node_selection() {
+            if self.chat_mode {
+                self.dispatch_action(Action::RightMode(false));
+            }
+            if !self.sidebar_open[1] {
+                self.toggle_sidebar(1);
+            }
+        }
+        if selection != self.selection {
+            self.selection = selection;
+            self.neighbor_limit = 8;
+            self.merged_open = false;
+            self.refresh_relation_options();
+            self.refresh_right();
+        }
+    }
+    unsafe fn dispatch_pending_events(&mut self) {
+        self.handle_tree_events();
+        self.sync_graph_events();
+        self.drain_chat_events();
+        browser::poll_pdf_loads();
+        if let Some(action) = self.deferred_action.take() {
+            self.dispatch_action(action);
+        }
+        if self.tree_refresh_pending {
+            self.refresh_right();
+        }
+    }
+    unsafe fn tick(&mut self) {
+        self.tick_interview();
+        self.update_ai_spinner();
+        self.say_editor_notice();
+        if let Some(scroll) = self.pending_scroll.take() {
+            if self.preview.is_none() && self.map.is_none() { self.scroll_note_to(scroll); }
+        }
+        self.save_screen_if_changed();
+        self.poll_cleanup();
+        self.drain_chat_events();
+        ai_settings::tick();
+        organize_panel::tick();
+        browser::tick();
+        if self.suggestions_for != self.workspace || self.last_suggestion_poll.elapsed() > Duration::from_secs(5) {
+            self.poll_suggestions();
         }
         while let Some(organize_panel::Event::Started(job)) = organize_panel::take_event() {
             self.job = job["id"].as_str().map(str::to_string);
@@ -6025,21 +6202,6 @@ impl State {
             if window_only && self._window.isKeyWindow() {
                 graph::focus_input();
             }
-            while let Some(command) = graph::take_ui_command() {
-                match command.as_str() {
-                    cmd if cmd.starts_with("delete_node:") => self.confirm_nodes(vec![cmd[12..].to_owned()], Value::Null),
-                    "hide_nodes" => {
-                        self.nodes_open = false;
-                        self.refresh_right();
-                    }
-                    "overview" => {
-                        self.nodes_open = false;
-                        self.selection = Value::Null;
-                        self.refresh_right();
-                    }
-                    _ => {}
-                }
-            }
             if let Some(field) = &self.search {
                 let query = field.stringValue().to_string();
                 if query != self.last_query {
@@ -6053,22 +6215,7 @@ impl State {
                     });
                 }
             }
-            let selection = graph::selection().unwrap_or(Value::Null);
-            if graph::take_node_selection() {
-                if self.chat_mode {
-                    self.dispatch_action(Action::RightMode(false));
-                }
-                if !self.sidebar_open[1] {
-                    self.toggle_sidebar(1);
-                }
-            }
-            if selection != self.selection {
-                self.selection = selection;
-                self.neighbor_limit = 8;
-                self.merged_open = false;
-                self.refresh_relation_options();
-                self.refresh_right();
-            }
+            self.sync_graph_events();
         }
         if self.last_job_poll.elapsed() > Duration::from_secs(2) {
             self.last_job_poll = Instant::now();
@@ -6627,32 +6774,87 @@ fn cancel_browser_translation(job_id: String) {
 
 /// The browser pane was opened, closed, moved to the other side or resized.
 fn browser_layout_changed(settled: bool) {
-    STATE.with(|state| {
-        let Ok(mut state) = state.try_borrow_mut() else { return; };
-        let Some(s) = state.as_mut() else { return; };
-        unsafe {
-            s.layout_frames(s.root.bounds().size);
-            if !settled { return; }
-            // Tables and images measure the note's width; settle them once.
-            if s.preview.is_none() && s.map.is_none() {
-                editor::style_with_base(&s.text, s.document.as_ref().and_then(document_base));
-            }
-            // Closing the pane while typing in it hands the keyboard back to the note.
-            let unfocused = s._window.firstResponder()
-                .is_some_and(|responder| Retained::as_ptr(&responder).cast::<AnyObject>() == Retained::as_ptr(&s._window).cast());
-            if browser::placement().is_none() && unfocused && !s.text.isHiddenOrHasHiddenAncestor() {
-                s._window.makeFirstResponder(Some(&s.text));
-            }
+    let _ = try_with_state_mut(|s| unsafe {
+        s.layout_frames(s.root.bounds().size);
+        if !settled { return; }
+        // Tables and images measure the note's width; settle them once.
+        if s.preview.is_none() && s.map.is_none() {
+            editor::style_with_base(&s.text, s.document.as_ref().and_then(document_base));
+        }
+        // Closing the pane while typing in it hands the keyboard back to the note.
+        let unfocused = s._window.firstResponder()
+            .is_some_and(|responder| Retained::as_ptr(&responder).cast::<AnyObject>() == Retained::as_ptr(&s._window).cast());
+        if browser::placement().is_none() && unfocused && !s.text.isHiddenOrHasHiddenAncestor() {
+            s._window.makeFirstResponder(Some(&s.text));
         }
     });
 }
 
 pub unsafe fn apply_theme() {
-    STATE.with(|state| {
-        let Ok(mut state) = state.try_borrow_mut() else { return; };
-        let Some(s) = state.as_mut() else { return; };
-        s.apply_theme();
-    });
+    let _ = try_with_state_mut(|s| s.apply_theme());
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    fn reset_wake_flags() {
+        DEFERRED_QUEUED.with(|q| q.set(false));
+        PENDING_WAKE_WHILE_BORROWED.with(|p| p.set(false));
+        TEST_DISPATCH_COUNT.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn modal_borrowed_state_does_not_spin_dispatch_pending() {
+        reset_wake_flags();
+        let mut armed = 0usize;
+
+        // Simulate an outer handler (e.g. Delegate::action -> NSAlert::runModal) holding STATE.
+        let inner_outcome = STATE.with(|state| {
+            let _modal_borrow = state.borrow_mut();
+
+            // Background wake / re-entrant wake while STATE is borrowed arms dispatchPending once.
+            wake_main_immediate_with(|| {
+                armed += 1;
+                true
+            });
+            assert_eq!(armed, 1);
+            assert!(DEFERRED_QUEUED.with(Cell::get));
+            assert!(!PENDING_WAKE_WHILE_BORROWED.with(Cell::get));
+
+            // Nested runloop fires dispatchPending: while STATE is STILL borrowed.
+            let step = dispatch_pending_step();
+            assert!(step.is_err());
+            // Critical invariant: DEFERRED_QUEUED is cleared and NOT re-armed at 0ms!
+            assert!(!DEFERRED_QUEUED.with(Cell::get));
+            assert!(PENDING_WAKE_WHILE_BORROWED.with(Cell::get));
+            assert_eq!(armed, 1);
+
+            // Subsequent background/deferred wakes during the modal also do NOT re-arm.
+            for _ in 0..10 {
+                wake_main_immediate_with(|| {
+                    armed += 1;
+                    true
+                });
+                wake_main_deferred_with(|| {
+                    armed += 1;
+                    true
+                });
+            }
+            assert_eq!(armed, 1);
+            assert!(!DEFERRED_QUEUED.with(Cell::get));
+            assert!(PENDING_WAKE_WHILE_BORROWED.with(Cell::get));
+            TEST_DISPATCH_COUNT.with(Cell::get)
+        });
+        assert_eq!(inner_outcome, 0);
+
+        // Once the outer STATE borrow drops (simulated via try_with_state_mut exit),
+        // the pending wake drains immediately and clears PENDING_WAKE_WHILE_BORROWED.
+        assert!(try_with_state_mut(|_| {}).is_ok());
+        assert!(!PENDING_WAKE_WHILE_BORROWED.with(Cell::get));
+        assert!(!DEFERRED_QUEUED.with(Cell::get));
+        assert_eq!(TEST_DISPATCH_COUNT.with(Cell::get), 1);
+    }
 }
 
 fn main() {
@@ -7006,18 +7208,22 @@ fn main() {
         s.layout(root.bounds().size);
         s.update_header();
         s.probe_provider();
-        editor::set_diagram_opener(|link|STATE.with(|state|{
-            if let Ok(mut state)=state.try_borrow_mut(){if let Some(s)=state.as_mut(){s.start_diagram(Some(link), false);}}
-        }));
+        editor::set_diagram_opener(|link| {
+            let _ = try_with_state_mut(|s| s.start_diagram(Some(link), false));
+        });
         editor::set_image_importer(import_image);
         browser::set_layout_hook(browser_layout_changed);
         browser::set_translate_hook(translate_browser_text);
         browser::set_translate_cancel_hook(cancel_browser_translation);
+        DELEGATE_TARGET.with(|cell| *cell.borrow_mut() = Some(target.clone()));
+        document_tree::set_wake_hooks(wake_main_immediate, wake_main_deferred);
+        graph::set_wake_hook(wake_main_immediate);
+        browser_pdf::set_wake_hook(wake_from_background);
         STATE.with(|state| *state.borrow_mut() = Some(s));
         STATE.with(|state| if let Some(s) = state.borrow_mut().as_mut() { s.restore_launch(); });
         window.makeKeyAndOrderFront(None);
         app.activateIgnoringOtherApps(true);
-        let _timer: Retained<NSTimer> = msg_send![NSTimer::class(),scheduledTimerWithTimeInterval:0.20f64 target:&*target selector:sel!(tick:) userInfo:std::ptr::null::<AnyObject>() repeats:true];
+        let _timer: Retained<NSTimer> = msg_send![NSTimer::class(),scheduledTimerWithTimeInterval:1.0f64 target:&*target selector:sel!(tick:) userInfo:std::ptr::null::<AnyObject>() repeats:true];
         app.run();
     }
 }

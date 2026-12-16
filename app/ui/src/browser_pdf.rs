@@ -1,13 +1,16 @@
 //! Native PDFKit viewer and line-by-line translation overlays for PDF URLs
 //! opened in the in-app browser.
 use crate::{font, theme};
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::Cell;
-use std::sync::{mpsc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
 
 #[link(name = "PDFKit", kind = "framework")]
 unsafe extern "C" {
@@ -34,10 +37,25 @@ thread_local! {
     static SELECTION_HOOK: Cell<Option<PdfSelectionCallback>> = const { Cell::new(None) };
     static MENU_HOOK: Cell<Option<PdfMenuCallback>> = const { Cell::new(None) };
 }
+static WAKE_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 
 pub fn set_hooks(selection: PdfSelectionCallback, menu: PdfMenuCallback) {
     SELECTION_HOOK.with(|c| c.set(Some(selection)));
     MENU_HOOK.with(|c| c.set(Some(menu)));
+}
+
+pub fn set_wake_hook(hook: fn()) {
+    if let Ok(mut g) = WAKE_HOOK.lock() {
+        *g = Some(hook);
+    }
+}
+
+fn wake_host() {
+    if let Ok(g) = WAKE_HOOK.lock() {
+        if let Some(f) = *g {
+            f();
+        }
+    }
 }
 
 fn mtm() -> MainThreadMarker {
@@ -118,7 +136,189 @@ pub fn filename_from_url(url: &str) -> String {
         .to_owned()
 }
 
+pub struct PreparedPdf {
+    pub url: String,
+    pub bytes: Vec<u8>,
+    pub title: String,
+    pub reader_html: Option<String>,
+}
+
+/// Parses raw PDF bytes on a worker thread using a worker-owned `PDFDocument`
+/// with explicit `isLocked`/`isEncrypted` guards and per-page `autoreleasepool`.
+pub fn prepare_pdf_from_bytes(
+    url: String,
+    bytes: Vec<u8>,
+    cancel: Arc<AtomicBool>,
+) -> Result<PreparedPdf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("PDF 불러오기가 취소되었습니다.".into());
+    }
+    autoreleasepool(|_| unsafe {
+        let data = NSData::with_bytes(&bytes);
+        let allocated: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+        let document: Option<Retained<AnyObject>> = msg_send![allocated, initWithData: &*data];
+        let document = document.ok_or_else(|| {
+            "PDF를 열 수 없습니다. 파일이 손상되었거나 지원하지 않는 형식입니다.".to_owned()
+        })?;
+        let locked: bool = msg_send![&*document, isLocked];
+        if locked {
+            return Err("암호로 잠긴 PDF입니다.".into());
+        }
+        let encrypted: bool = msg_send![&*document, isEncrypted];
+        let allows_copying: bool = msg_send![&*document, allowsCopying];
+        let page_count: usize = msg_send![&*document, pageCount];
+        if page_count == 0 {
+            return Err("표시할 페이지가 없는 PDF입니다.".into());
+        }
+        let attrs: Option<Retained<NSDictionary<NSString, AnyObject>>> =
+            msg_send![&*document, documentAttributes];
+        let meta_title = attrs
+            .and_then(|d| d.objectForKey(&NSString::from_str("Title")))
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let title = meta_title.unwrap_or_else(|| filename_from_url(&url));
+        let reader_html = if encrypted && !allows_copying {
+            None
+        } else {
+            extract_reader_html_with_cancel(&document, &title, page_count, &cancel)
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err("PDF 불러오기가 취소되었습니다.".into());
+        }
+        Ok(PreparedPdf {
+            url,
+            bytes,
+            title,
+            reader_html,
+        })
+    })
+}
+
+/// Fetches a local or remote PDF asynchronously, prepares its reader HTML on a
+/// background worker thread, and delivers `PreparedPdf` on `tx`.
+pub unsafe fn fetch_and_prepare_pdf(
+    tab_id: isize,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    url: &str,
+    user_agent: &str,
+    tx: mpsc::Sender<(isize, u64, Result<PreparedPdf, String>)>,
+) {
+    let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        let _ = tx.send((tab_id, generation, Err("올바르지 않은 PDF 주소입니다.".into())));
+        wake_host();
+        return;
+    };
+    let url_owned = url.to_owned();
+    if nsurl.isFileURL() {
+        let Some(path) = nsurl.path().map(|p| p.to_string()) else {
+            let _ = tx.send((tab_id, generation, Err("로컬 PDF 경로를 읽을 수 없습니다.".into())));
+            wake_host();
+            return;
+        };
+        std::thread::spawn(move || {
+            let result = if cancel.load(Ordering::Acquire) {
+                Err("PDF 불러오기가 취소되었습니다.".into())
+            } else {
+                std::fs::metadata(&path)
+                    .map_err(|e| format!("PDF를 열 수 없습니다: {e}"))
+                    .and_then(|meta| {
+                        if meta.len() as usize > MAX_PDF_BYTES {
+                            return Err("100MB를 넘는 PDF는 브라우저에서 열 수 없습니다.".into());
+                        }
+                        std::fs::read(&path).map_err(|e| format!("PDF를 읽을 수 없습니다: {e}"))
+                    })
+                    .and_then(|bytes| prepare_pdf_from_bytes(url_owned, bytes, cancel))
+            };
+            let _ = tx.send((tab_id, generation, result));
+            wake_host();
+        });
+        return;
+    }
+
+    let req: Retained<AnyObject> = msg_send![
+        class!(NSMutableURLRequest),
+        requestWithURL: &*nsurl,
+        cachePolicy: 0usize,
+        timeoutInterval: 30.0f64
+    ];
+    let _: () = msg_send![
+        &req,
+        setValue: &*NSString::from_str(user_agent),
+        forHTTPHeaderField: &*NSString::from_str("User-Agent")
+    ];
+    let _: () = msg_send![
+        &req,
+        setValue: &*NSString::from_str("application/pdf,*/*;q=0.8"),
+        forHTTPHeaderField: &*NSString::from_str("Accept")
+    ];
+    let sender = Mutex::new(Some(tx));
+    let block = block2::RcBlock::new(
+        move |data: *mut NSData, response: *mut AnyObject, error: *mut AnyObject| {
+            let Some(tx) = sender.lock().ok().and_then(|mut g| g.take()) else { return };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(err) = error.as_ref() {
+                let desc: Retained<NSString> = msg_send![err, localizedDescription];
+                let _ = tx.send((tab_id, generation, Err(desc.to_string())));
+                wake_host();
+                return;
+            }
+            if let Some(resp) = response.as_ref() {
+                let is_http: bool = msg_send![resp, respondsToSelector: sel!(statusCode)];
+                if is_http {
+                    let status: isize = msg_send![resp, statusCode];
+                    if !(200..300).contains(&status) {
+                        let _ = tx.send((
+                            tab_id,
+                            generation,
+                            Err(format!("PDF를 불러오지 못했습니다 (HTTP {status}).")),
+                        ));
+                        wake_host();
+                        return;
+                    }
+                }
+            }
+            let Some(data) = data.as_ref() else {
+                let _ = tx.send((tab_id, generation, Err("PDF 데이터가 비어 있습니다.".into())));
+                wake_host();
+                return;
+            };
+            let len = data.len();
+            if len == 0 {
+                let _ = tx.send((tab_id, generation, Err("PDF 데이터가 비어 있습니다.".into())));
+                wake_host();
+                return;
+            }
+            if len > MAX_PDF_BYTES {
+                let _ = tx.send((
+                    tab_id,
+                    generation,
+                    Err("100MB를 넘는 PDF는 브라우저에서 열 수 없습니다.".into()),
+                ));
+                wake_host();
+                return;
+            }
+            let bytes = data.to_vec();
+            let url = url_owned.clone();
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let result = prepare_pdf_from_bytes(url, bytes, cancel);
+                let _ = tx.send((tab_id, generation, result));
+                wake_host();
+            });
+        },
+    );
+    let session: Retained<AnyObject> = msg_send![class!(NSURLSession), sharedSession];
+    let task: Retained<AnyObject> =
+        msg_send![&session, dataTaskWithRequest: &*req, completionHandler: &*block];
+    let _: () = msg_send![&task, resume];
+}
+
 /// Fetches a local or remote PDF asynchronously and delivers raw bytes on `tx`.
+#[allow(dead_code)]
 pub unsafe fn fetch_pdf(url: &str, user_agent: &str, tx: mpsc::Sender<Result<Vec<u8>, String>>) {
     let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) else {
         let _ = tx.send(Err("올바르지 않은 PDF 주소입니다.".into()));
@@ -283,6 +483,35 @@ pub struct PdfTab {
 }
 
 impl PdfTab {
+    pub unsafe fn from_prepared(
+        prepared: PreparedPdf,
+        frame: NSRect,
+        controller: &AnyObject,
+        make_reader_web: impl FnOnce(&str) -> Retained<NSView>,
+    ) -> Result<Self, String> {
+        let data = NSData::with_bytes(&prepared.bytes);
+        let allocated: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+        let document: Option<Retained<AnyObject>> = msg_send![allocated, initWithData: &*data];
+        let document = document.ok_or_else(|| "PDF를 열 수 없습니다. 파일이 손상되었거나 지원하지 않는 형식입니다.".to_owned())?;
+        let locked: bool = msg_send![&*document, isLocked];
+        if locked {
+            return Err("암호로 잠긴 PDF입니다.".into());
+        }
+        let page_count: usize = msg_send![&*document, pageCount];
+        if page_count == 0 {
+            return Err("표시할 페이지가 없는 PDF입니다.".into());
+        }
+        Self::build_tab(
+            prepared.url,
+            prepared.title,
+            prepared.reader_html,
+            document,
+            frame,
+            controller,
+            make_reader_web,
+        )
+    }
+    #[allow(dead_code)]
     pub unsafe fn from_bytes(
         url: String,
         bytes: &[u8],
@@ -298,6 +527,8 @@ impl PdfTab {
         if locked {
             return Err("암호로 잠긴 PDF입니다.".into());
         }
+        let encrypted: bool = msg_send![&*document, isEncrypted];
+        let allows_copying: bool = msg_send![&*document, allowsCopying];
         let page_count: usize = msg_send![&*document, pageCount];
         if page_count == 0 {
             return Err("표시할 페이지가 없는 PDF입니다.".into());
@@ -311,7 +542,30 @@ impl PdfTab {
             .filter(|s| !s.is_empty());
         let title = meta_title.unwrap_or_else(|| filename_from_url(&url));
 
-        let reader_html = extract_reader_html(&document, &title, page_count);
+        let reader_html = if encrypted && !allows_copying {
+            None
+        } else {
+            extract_reader_html(&document, &title, page_count)
+        };
+        Self::build_tab(
+            url,
+            title,
+            reader_html,
+            document,
+            frame,
+            controller,
+            make_reader_web,
+        )
+    }
+    unsafe fn build_tab(
+        url: String,
+        title: String,
+        reader_html: Option<String>,
+        document: Retained<AnyObject>,
+        frame: NSRect,
+        controller: &AnyObject,
+        make_reader_web: impl FnOnce(&str) -> Retained<NSView>,
+    ) -> Result<Self, String> {
         let (has_reader, mode, reader_web) = match reader_html {
             Some(html) => (true, PdfViewMode::Reader, Some(make_reader_web(&html))),
             None => (false, PdfViewMode::Original, None),
@@ -744,22 +998,45 @@ struct PdfBlock {
     text: String,
 }
 
-unsafe fn extract_reader_html(document: &AnyObject, title: &str, page_count: usize) -> Option<String> {
+unsafe fn extract_reader_html_with_cancel(
+    document: &AnyObject,
+    title: &str,
+    page_count: usize,
+    cancel: &AtomicBool,
+) -> Option<String> {
     let limit = page_count.min(MAX_READER_PAGES);
     let mut raw_pages = Vec::with_capacity(limit);
     for idx in 0..limit {
-        let page: Option<Retained<AnyObject>> = msg_send![document, pageAtIndex: idx];
-        let Some(page) = page else { continue };
-        raw_pages.push(extract_page_lines(&page));
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let page_lines = autoreleasepool(|_| {
+            let page: Option<Retained<AnyObject>> = msg_send![document, pageAtIndex: idx];
+            page.map(|p| extract_page_lines(&p))
+        });
+        if let Some(lines) = page_lines {
+            raw_pages.push(lines);
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return None;
     }
     let body_size = estimate_body_font_size(&raw_pages);
     let mut page_blocks = Vec::with_capacity(raw_pages.len());
     for (pw, ph, lines) in raw_pages {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let ordered = order_page_lines(pw, ph, lines);
         let blocks = build_page_blocks(&ordered, body_size);
         page_blocks.push(blocks);
     }
     render_pdf_reader_html(title, page_count, &page_blocks, page_count > limit)
+}
+
+unsafe fn extract_reader_html(document: &AnyObject, title: &str, page_count: usize) -> Option<String> {
+    let never = AtomicBool::new(false);
+    extract_reader_html_with_cancel(document, title, page_count, &never)
 }
 
 unsafe fn extract_page_lines(page: &AnyObject) -> (f64, f64, Vec<PdfLine>) {
