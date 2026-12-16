@@ -41,7 +41,7 @@ mod typing_rules;
 pub mod diagram_paint;
 #[path = "menu_icons.rs"]
 pub mod menu_icons;
-pub use image_edit::{set_image_importer, set_diagram_opener};
+pub use image_edit::{set_image_importer, set_diagram_opener, insert_below as insert_phone_picture};
 use image_edit::{ImageState, InlineImage};
 
 /// The SF Symbol shown left of a context menu item, at the sidebar menus' size.
@@ -832,6 +832,8 @@ define_class!(
             let selection: NSRange = msg_send![self, selectedRange];
             insert_note_block(self, selection, EMPTY_NOTE_TABLE, EMPTY_NOTE_TABLE.len());
         })}
+        #[unsafe(method(phonePhoto:))]
+        fn phone_photo(&self, _: Option<&AnyObject>) { phone_photo_toggle(); }
         #[unsafe(method(createNoteDiagram:))]
         fn create_note_diagram(&self, _: Option<&AnyObject>) {
             if let Some(create) = self.ivars().create_diagram.get() { create(); }

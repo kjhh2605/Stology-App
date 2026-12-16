@@ -37,6 +37,23 @@ impl MarkdownEditor {
             item.setTarget(Some(self));
             menu.addItem(&item);
         }
+        if let Some(active) = phone_photo_state() {
+            menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+            let (title, symbol) = if active {
+                ("휴대폰 촬영 끝내기", "iphone.slash")
+            } else {
+                ("휴대폰으로 사진 촬영", "iphone")
+            };
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm()),
+                &NSString::from_str(title),
+                Some(sel!(phonePhoto:)),
+                &NSString::new(),
+            );
+            item.setImage(menu_symbol(symbol).as_deref());
+            item.setTarget(Some(self));
+            menu.addItem(&item);
+        }
         menu_icons::inline(&menu);
         Some(menu)
     }
@@ -70,6 +87,74 @@ impl MarkdownEditor {
         let _own = OwnEdit::begin();
         let _: () = msg_send![super(self), insertText:replacement, replacementRange:range];
     }
+}
+
+thread_local! {
+    static PHONE_PHOTO: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    static PHONE_PHOTO_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// What the menu's phone photo item does. The item is there only when the
+/// app has said so; it starts a session, or ends the one that is open.
+pub fn set_phone_photo_action(action: Option<fn()>) {
+    PHONE_PHOTO.with(|cell| cell.set(action));
+}
+pub fn set_phone_photo_active(active: bool) {
+    PHONE_PHOTO_ACTIVE.with(|cell| cell.set(active));
+}
+/// `None` without the action; otherwise whether a session is open.
+fn phone_photo_state() -> Option<bool> {
+    PHONE_PHOTO.with(std::cell::Cell::get).map(|_| PHONE_PHOTO_ACTIVE.with(std::cell::Cell::get))
+}
+fn phone_photo_toggle() {
+    if let Some(action) = PHONE_PHOTO.with(std::cell::Cell::get) {
+        action();
+    }
+}
+
+/// The line a picture that arrives on its own goes under, as a byte on that
+/// line for `note_block_edit`. That is the line of the caret, or the end of
+/// what the caret is inside: the row of a placed picture and its side
+/// column, a code block, a table. Pictures already standing under that line
+/// are passed, so that photos taken one after another stay in order.
+fn picture_landing(
+    source: &str,
+    note: &[note_blocks::Block],
+    images: &[image_edit::markdown::ImageLink],
+    caret: usize,
+) -> usize {
+    use note_blocks::{Kind, Placement};
+    let Some(mut at) = note_blocks::block_at(note, caret) else {
+        return caret;
+    };
+    if note[at].kind == Kind::Blank {
+        return caret;
+    }
+    let rows = note_blocks::rows(note, |index| {
+        if note[index].kind != Kind::Image {
+            return None;
+        }
+        let link = images.iter().find(|image| note[index].bytes.contains(&image.bytes.start))?;
+        Some((image_edit::placement(link), link.beside))
+    });
+    if let Some(row) = rows.iter().find(|row| row.media == at || row.side.contains(&at)) {
+        at = row.side.end.max(row.media + 1) - 1;
+    }
+    let whole_row = |index: usize| {
+        rows.iter().any(|row| row.media == index && row.placement == Placement::Full)
+    };
+    loop {
+        // A picture under a line of text has one blank line above it.
+        let gap = note[at].kind != Kind::Image && note.get(at + 1).is_some_and(|b| b.kind == Kind::Blank);
+        let next = at + 1 + usize::from(gap);
+        if next < note.len() && whole_row(next) {
+            at = next;
+        } else {
+            break;
+        }
+    }
+    let block = note[at].bytes.clone();
+    let end = block.start + source[block.clone()].trim_end().len();
+    source[block.start..end].rfind('\n').map_or(block.start, |n| block.start + n + 1)
 }
 
 pub fn set_menu_diagram_action(text: &NSTextView, create: Option<fn()>) {
@@ -135,7 +220,8 @@ fn note_block_edit(
     }
     // A table is one only under a blank line; under a quote or a list item
     // it would be read as more of their text. `table_shortcut` writes it so too.
-    if block.starts_with('|') {
+    // So does a picture: in the same paragraph it would be an image inside a sentence.
+    if block.starts_with('|') || block.starts_with("![") {
         let above = &source[..start];
         let blank_above = above.strip_suffix('\n').is_none_or(|head| head.rsplit('\n').next().unwrap_or("").trim().is_empty());
         if !replacement.is_empty() || !blank_above {
@@ -255,6 +341,48 @@ mod note_insert_tests {
         }
         // Code needs none.
         assert_eq!(insert("> q¦", "```text\n\n```\n", 8).0, "> q\n```text\n\n```\n");
+    }
+
+    const PHOTO: &str = "![이미지](<.images/new.jpg> \"stology:width=280;x=0.000;wrap=0\")\n\n";
+
+    /// What a photo from the phone does to the note, and the line it went under.
+    fn photo(input: &str) -> String {
+        let caret = input.find('¦').unwrap();
+        let mut source = input.replace('¦', "");
+        let images = image_edit::markdown::images(&source);
+        let under = picture_landing(&source, &note_structure(&source), &images, caret);
+        let edit = note_block_edit(&source, under, PHOTO, PHOTO.len());
+        source.replace_range(edit.range, &edit.replacement);
+        source.replace(PHOTO.trim_end(), "NEW")
+    }
+
+    #[test]
+    fn a_phone_photo_goes_on_the_line_under_the_one_being_written() {
+        let old = |name: &str, layout: &str| format!("![이미지](<.images/{name}.jpg> \"stology:width=280;{layout}\")");
+        let full = old("a", "x=0.000;wrap=0");
+        let full_b = old("b", "x=0.000;wrap=0");
+        let left = old("c", "x=0.000;wrap=1;beside=2");
+        for (input, expected) in [
+            // Under the caret's line, whatever part of the line the caret is in.
+            ("쓰는 ¦중".to_owned(), "쓰는 중\n\nNEW\n\n".to_owned()),
+            ("앞\n쓰는 ¦중\n뒤".to_owned(), "앞\n쓰는 중\n\nNEW\n\n뒤".to_owned()),
+            ("- 항목¦\n- 다음".to_owned(), "- 항목\n\nNEW\n\n- 다음".to_owned()),
+            // An empty line is the picture's own line.
+            ("앞\n¦".to_owned(), "앞\n\nNEW\n\n".to_owned()),
+            ("앞\n\n¦\n뒤".to_owned(), "앞\n\nNEW\n\n뒤".to_owned()),
+            ("¦".to_owned(), "NEW\n\n".to_owned()),
+            // The next photo goes under the one before it.
+            (format!("쓰는 ¦중\n\n{full}\n\n뒤"), format!("쓰는 중\n\n{full}\n\nNEW\n\n뒤")),
+            (format!("쓰는 ¦중\n\n{full}\n\n{full_b}\n\n"), format!("쓰는 중\n\n{full}\n\n{full_b}\n\nNEW\n\n")),
+            (format!("{full}\n\n¦"), format!("{full}\n\nNEW\n\n")),
+            // Never into the column beside a placed picture, or between its lines.
+            (format!("{left}\n\n옆 ¦하나\n옆 둘\n아래"), format!("{left}\n\n옆 하나\n옆 둘\n\nNEW\n\n아래")),
+            (format!("쓰는 ¦중\n\n{left}\n\n옆 하나\n옆 둘\n"), format!("쓰는 중\n\nNEW\n\n{left}\n\n옆 하나\n옆 둘\n")),
+            // Under a code block, not inside it.
+            ("```rust\none¦();\ntwo();\n```\n뒤".to_owned(), "```rust\none();\ntwo();\n```\n\nNEW\n\n뒤".to_owned()),
+        ] {
+            assert_eq!(photo(&input), expected, "{input:?}");
+        }
     }
 
     #[test]

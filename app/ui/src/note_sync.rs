@@ -388,7 +388,12 @@ impl State {
     /// `flush` for an action that leaves the note. When the note cannot be
     /// saved its text can be kept as a draft, and the action goes on.
     pub unsafe fn leave_note(&mut self) -> bool {
-        self.flush() || (self.file.failed() && self.rescue_unsaved() && self.flush())
+        let left = self.flush() || (self.file.failed() && self.rescue_unsaved() && self.flush());
+        if left {
+            // Photos from the phone belong to the note they were asked for.
+            crate::phone_link::note_left();
+        }
+        left
     }
 
     /// The note could not be saved and the user is leaving it. Offer to keep

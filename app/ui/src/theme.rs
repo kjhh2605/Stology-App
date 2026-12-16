@@ -299,6 +299,7 @@ fn symbol(name: &str) -> Option<&'static str> {
         "convert-document" => "doc.badge.arrow.up",
         "sparkle" => "sparkles",
         "mic" => "mic",
+        "phone" => "iphone",
         "fit" => "arrow.up.left.and.arrow.down.right",
         "focus" => "scope",
         "zoom-in" => "plus.magnifyingglass",

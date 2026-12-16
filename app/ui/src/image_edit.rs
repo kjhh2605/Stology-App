@@ -353,31 +353,33 @@ pub unsafe fn drop_pictures(text: &NSTextView, board: &NSPasteboard, index: usiz
     true
 }
 
-/// Put one encoded picture into the note's storage and its Markdown at
-/// `range`. Says why when it cannot.
-unsafe fn import_picture(text: &NSTextView, range: NSRange, bytes: &[u8], extension: &str, say: &dyn Fn(&str)) -> bool {
+/// Keep one encoded picture with the note's attachments. Says why when it
+/// cannot: the link to write and the folder the link is relative to.
+unsafe fn store_picture(bytes: &[u8], extension: &str) -> Result<(String, PathBuf), String> {
     if bytes.len() > 20 * 1024 * 1024 {
-        say("이미지는 20 MiB 이하만 넣을 수 있습니다");
-        return false;
+        return Err("이미지는 20 MiB 이하만 넣을 수 있습니다".into());
     }
     let data = NSData::with_bytes(bytes);
     let Some(bitmap) = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data) else {
-        say("이미지를 읽을 수 없습니다");
-        return false;
+        return Err("이미지를 읽을 수 없습니다".into());
     };
     if bitmap.pixelsWide() <= 0
         || bitmap.pixelsHigh() <= 0
         || bitmap.pixelsWide().saturating_mul(bitmap.pixelsHigh()) > 40_000_000
     {
-        say("이미지 크기가 지원 범위를 벗어났습니다");
-        return false;
+        return Err("이미지 크기가 지원 범위를 벗어났습니다".into());
     }
-    let result = IMPORTER.with(|v| {
+    IMPORTER.with(|v| {
         v.get()
             .ok_or_else(|| "이미지 저장소가 연결되지 않았습니다".to_owned())
             .and_then(|f| f(bytes, extension))
-    });
-    match result {
+    })
+}
+
+/// Put one encoded picture into the note's storage and its Markdown at
+/// `range`. Says why when it cannot.
+unsafe fn import_picture(text: &NSTextView, range: NSRange, bytes: &[u8], extension: &str, say: &dyn Fn(&str)) -> bool {
+    match store_picture(bytes, extension) {
         Ok((destination, base)) => {
             insert_attachment(text,range,"이미지",&destination,&base,280.);
             true
@@ -387,6 +389,64 @@ unsafe fn import_picture(text: &NSTextView, range: NSRange, bytes: &[u8], extens
             false
         }
     }
+}
+
+/// The bytes as the note keeps pictures: PNG and JPEG as they are, anything
+/// else AppKit reads (a phone's HEIC) as JPEG.
+unsafe fn kept_format(bytes: &[u8]) -> Option<(std::borrow::Cow<'_, [u8]>, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((bytes.into(), "png"));
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some((bytes.into(), "jpg"));
+    }
+    let bitmap = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &NSData::with_bytes(bytes))?;
+    let key: &NSString = NSImageCompressionFactor;
+    let quality = objc2_foundation::NSNumber::new_f64(0.9);
+    let properties = NSDictionary::from_slices(&[key], &[&*quality as &AnyObject]);
+    let jpeg = bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)?;
+    Some((jpeg.to_vec().into(), "jpg"))
+}
+
+/// A picture that arrives on its own while the note is being written: a
+/// photo sent from the phone. It goes on the line under the one the caret is
+/// on, and the caret stays in its sentence. On an empty line the picture
+/// takes that line and the caret goes under it. `None` while it has to wait:
+/// a syllable is being composed, or a picture is being dragged.
+pub unsafe fn insert_below(text: &NSTextView, bytes: &[u8]) -> Option<Result<(), String>> {
+    let marked: bool = msg_send![text, hasMarkedText];
+    if marked || interacting() {
+        return None;
+    }
+    if !text.isEditable() {
+        return Some(Err("이 노트는 지금 고칠 수 없습니다".into()));
+    }
+    let Some((bytes, extension)) = kept_format(bytes) else {
+        return Some(Err("이미지를 읽을 수 없습니다".into()));
+    };
+    let (destination, base) = match store_picture(&bytes, extension) {
+        Ok(stored) => stored,
+        Err(message) => return Some(Err(message)),
+    };
+    if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
+        *editor.ivars().base_directory.borrow_mut() = Some(base.clone());
+    }
+    let source = text.string().to_string();
+    let selection: NSRange = msg_send![text, selectedRange];
+    let caret = byte_for_utf16(&source, (selection.location + selection.length).min(text.string().length()));
+    let line = source[..caret].rfind('\n').map_or(0, |n| n + 1)..source[caret..].find('\n').map_or(source.len(), |n| caret + n);
+    let on_empty_line = source[line].trim().is_empty();
+    let under = picture_landing(&source, &note_structure(&source), &images_cached(&source), caret);
+    let markup = attachment_markup("이미지", &destination, 280.);
+    let edit = note_block_edit(&source, under, &markup, markup.len());
+    let range = utf16_range(&source, edit.range.clone());
+    let after = range.location + edit.replacement[..edit.caret - edit.range.start].encode_utf16().count();
+    text.breakUndoCoalescing();
+    super::own_insert(text, &edit.replacement, range);
+    text.setSelectedRange(if on_empty_line { NSRange::new(after, 0) } else { selection });
+    text.breakUndoCoalescing();
+    style_with_base(text, Some(&base));
+    Some(Ok(()))
 }
 pub(super) fn is_diagram_link(destination: &str) -> bool {
     destination.trim_start_matches("../").strip_prefix(".diagram/").is_some_and(markdown::diagram_filename)

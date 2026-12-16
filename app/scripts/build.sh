@@ -66,6 +66,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>단축키로 시작한 음성 입력을 녹음해 OpenAI에서 글로 옮깁니다.</string>
+<key>NSLocalNetworkUsageDescription</key><string>같은 Wi-Fi의 휴대폰에서 촬영한 사진을 노트로 받습니다.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 <key>NSHumanReadableCopyright</key><string>Stology — personal test build</string>
 $SPARKLE_KEYS

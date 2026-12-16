@@ -9,6 +9,7 @@ pub mod merge;
 pub mod ontology;
 pub mod organize;
 pub mod pdf_recovery;
+pub mod phone_link;
 mod generated_pdf;
 mod ppt;
 pub mod providers;

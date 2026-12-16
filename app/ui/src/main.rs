@@ -44,6 +44,7 @@ mod provider_dialog;
 mod pdf_annotations;
 mod pdf_save;
 mod pdf_session;
+mod phone_link;
 mod organize_panel;
 mod pptx_preview;
 mod save_dialog;
@@ -247,6 +248,7 @@ define_class!(
             match ready {
                 Some(Ok(true)) => {
                     STATE.with(|s| if let Some(s) = s.borrow_mut().as_mut() { unsafe { s.save_screen(); s.cancel_background_work(); } });
+                    phone_link::close();
                     NSApplicationTerminateReply::TerminateNow
                 }
                 Some(Err(error)) => {
@@ -458,7 +460,7 @@ define_class!(
             let _ = try_with_state_mut(|s| unsafe { s.animate_sidebar(); });
         }
         #[unsafe(method(tick:))]
-        fn tick(&self,_timer:&NSTimer) {let _ = try_with_state_mut(|s| unsafe{s.tick()});}
+        fn tick(&self,_timer:&NSTimer) {let _ = try_with_state_mut(|s| unsafe{s.tick()}); phone_link::tick();}
         #[unsafe(method(dispatchPending:))]
         fn dispatch_pending(&self, _sender: Option<&AnyObject>) {
             let _ = dispatch_pending_step();
@@ -7385,6 +7387,7 @@ fn main() {
             let _ = try_with_state_mut(|s| s.start_diagram(Some(link), false));
         });
         editor::set_image_importer(import_image);
+        editor::set_phone_photo_action(Some(phone_link::toggle));
         browser::set_layout_hook(browser_layout_changed);
         browser::set_translate_hook(translate_browser_text);
         browser::set_translate_cancel_hook(cancel_browser_translation);

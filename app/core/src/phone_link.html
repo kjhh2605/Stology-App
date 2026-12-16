@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Stology 사진 보내기</title>
+<style>
+  /* The app's own palette: lavender paper, indigo accent, navy ink. */
+  :root { color-scheme: light dark; --ink: #23253d; --muted: #5c6185; --line: #d4d1eb; --paper: #ecf0fb; --card: #fff; --accent: #4f46e5; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #eceefa; --muted: #a3a7c4; --line: #34365a; --paper: #14152a; --card: #1d1f3a; --accent: #8b85f5; --bad: #ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+  main { max-width: 480px; margin: 0 auto; padding: 28px 20px calc(28px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  p { margin: 0 0 22px; color: var(--muted); font-size: 14px; }
+  label { position: relative; display: block; text-align: center; border-radius: 14px; font-weight: 600; overflow: hidden; }
+  label input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+  .shoot { background: var(--accent); color: #fff; padding: 20px; font-size: 18px; }
+  .album { margin-top: 10px; padding: 14px; border: 1px solid var(--line); background: var(--card); color: var(--accent); }
+  ul { list-style: none; margin: 24px 0 0; padding: 0; }
+  li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 14px; }
+  li img { width: 48px; height: 48px; object-fit: cover; border-radius: 8px; background: var(--line); flex: none; }
+  li span { flex: 1; }
+  li.bad span { color: var(--bad); }
+  li button { font: inherit; font-weight: 600; color: var(--accent); background: none; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Stology 노트로 사진 보내기</h1>
+  <p>촬영하면 Mac에서 쓰고 있는 노트에 바로 들어갑니다. 이 화면을 열어 두면 계속 보낼 수 있습니다.</p>
+  <label class="shoot">사진 촬영<input id="camera" type="file" accept="image/*" capture="environment"></label>
+  <label class="album">앨범에서 선택<input id="album" type="file" accept="image/*" multiple></label>
+  <ul id="sent"></ul>
+</main>
+<script>
+(function () {
+  var LONG_EDGE = 2560;
+  var target = location.pathname.replace(/\/+$/, '') + '/photo';
+  var list = document.getElementById('sent');
+  var queue = Promise.resolve();
+
+  // Smaller to send, upright whatever way the phone was held, and without
+  // the place the photo was taken. The original goes when this cannot be done.
+  function shrink(file) {
+    var source = URL.createObjectURL(file);
+    var image = new Image();
+    image.src = source;
+    return image.decode().then(function () {
+      var scale = Math.min(1, LONG_EDGE / Math.max(image.naturalWidth, image.naturalHeight));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      var context = canvas.getContext('2d');
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      return new Promise(function (done) { canvas.toBlob(done, 'image/jpeg', 0.88); });
+    }).then(function (blob) {
+      return blob && blob.size > 0 ? blob : file;
+    }).catch(function () {
+      return file;
+    }).finally(function () {
+      URL.revokeObjectURL(source);
+    });
+  }
+
+  function send(blob, row) {
+    var text = row.querySelector('span');
+    var again = row.querySelector('button');
+    row.className = '';
+    again.hidden = true;
+    text.textContent = '보내는 중…';
+    return fetch(target, { method: 'POST', body: blob, headers: { 'Content-Type': 'application/octet-stream' } })
+      .then(function (response) {
+        return response.json().catch(function () {
+          return { ok: false, error: response.status === 403 ? '다른 휴대폰이 이미 연결되어 있습니다' : 'Mac에서 받지 못했습니다' };
+        });
+      }, function () {
+        return { ok: false, error: 'Mac에 연결할 수 없습니다. Mac에서 ‘휴대폰으로 사진 촬영’을 다시 열어 주세요' };
+      })
+      .then(function (result) {
+        if (result.ok) {
+          text.textContent = result.pending ? 'Mac에서 입력이 끝나면 노트에 들어갑니다' : '노트에 추가됨';
+        } else {
+          row.className = 'bad';
+          text.textContent = result.error || '보내지 못했습니다';
+          again.hidden = false;
+        }
+      });
+  }
+
+  function take(input) {
+    var files = Array.prototype.slice.call(input.files || []);
+    input.value = '';
+    files.forEach(function (file) {
+      var row = document.createElement('li');
+      var thumb = document.createElement('img');
+      var text = document.createElement('span');
+      var again = document.createElement('button');
+      again.textContent = '다시 보내기';
+      again.hidden = true;
+      text.textContent = '준비 중…';
+      row.appendChild(thumb);
+      row.appendChild(text);
+      row.appendChild(again);
+      list.insertBefore(row, list.firstChild);
+      queue = queue.then(function () {
+        return shrink(file);
+      }).then(function (blob) {
+        thumb.src = URL.createObjectURL(blob);
+        again.onclick = function () { queue = queue.then(function () { return send(blob, row); }); };
+        return send(blob, row);
+      });
+    });
+  }
+
+  ['camera', 'album'].forEach(function (id) {
+    var input = document.getElementById(id);
+    input.addEventListener('change', function () { take(input); });
+  });
+})();
+</script>
+</body>
+</html>
