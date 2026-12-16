@@ -17,8 +17,8 @@ if [[ "$INSTALL" == true ]]; then
 fi
 ID="$(python3 "$ROOT/scripts/signing-identity.py")"
 # 공개 배포(scripts/release.sh)가 지정한다. 개발 빌드는 기본값과 Sparkle 없는 앱을 쓴다.
-VERSION="${STOLOGY_VERSION:-1.0.1}"
-BUILD="${STOLOGY_BUILD:-12}"
+VERSION="${STOLOGY_VERSION:-1.0.2}"
+BUILD="${STOLOGY_BUILD:-13}"
 SPARKLE="${STOLOGY_SPARKLE:-}"
 FEED_URL='https://stology-app.vercel.app/updates/appcast.xml'
 SPARKLE_PUBLIC_KEY='pWi1bdG0ZNvvkjO7LTCdSwWH7gia/gQ/Nuo0EX+uJtg='
