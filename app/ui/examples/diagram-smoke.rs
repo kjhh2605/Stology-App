@@ -25,11 +25,9 @@ mod editor {
         NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
     }
 }
-#[path = "../src/pdf_annotation_tooltip.rs"]
-pub mod tooltip;
-mod pdf_annotations {
-    pub use crate::tooltip;
-}
+#[path = "../src/pdf_annotations.rs"]
+#[allow(dead_code)]
+mod pdf_annotations;
 #[path = "../src/diagram_canvas.rs"]
 mod diagram_canvas;
 #[path = "support/controls.rs"]

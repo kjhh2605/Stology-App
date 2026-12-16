@@ -2,6 +2,8 @@
 //! small editing model; unknown annotations are never replaced.
 #[path = "pdf_annotation_tooltip.rs"]
 pub(crate) mod tooltip;
+#[path = "pdf_annotation_style.rs"]
+pub(crate) mod style;
 use objc2::{
     class, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -12,7 +14,7 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSValue};
 use serde_json::{json, Value};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -30,6 +32,11 @@ const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_POINTS: usize = 100_000;
 const SHAPE_DRAG_THRESHOLD: f64 = 3.0;
 const MARQUEE_TOOL: isize = 10;
+const NOTE_TOOL: isize = 4;
+const PEN_TOOL: isize = 5;
+const HIGHLIGHT_TOOL: isize = 6;
+/// A pause this long means the pen is done. Single strokes do not.
+const PEN_REST: f64 = 2.0;
 const NOTE_FONT_SIZE: f64 = 14.0;
 const NOTE_PADDING: f64 = 2.0;
 const NOTE_EDIT_WIDTH: f64 = 220.0;
@@ -69,6 +76,14 @@ fn contains_rect(outer: NSRect, inner: NSRect) -> bool {
 fn command(before: Value, after: Value) -> Value {
     let v = if after.is_null() { &before } else { &after };
     json!({"id":v["id"],"page":v["page"],"before":before,"after":after})
+}
+/// Several changes made by one action are saved and undone together.
+fn single_action(mut commands: Vec<Value>) -> Option<Value> {
+    match commands.len() {
+        0 => None,
+        1 => commands.pop(),
+        _ => Some(json!({"commands":commands})),
+    }
 }
 fn command_leaves<'a>(c: &'a Value, out: &mut Vec<&'a Value>) {
     if let Some(commands) = c["commands"].as_array() {
@@ -252,24 +267,10 @@ unsafe fn build_annotation(id: &str, v: &Value) -> Result<Retained<AnyObject>, S
     let a = a.ok_or("필기 객체를 만들 수 없습니다.")?;
     let _: () = msg_send![&*a, setShouldPrint: true];
     let kind = v["type"].as_str().unwrap_or("");
-    let (r, g, b, alpha) = if kind == "highlight" || kind == "area" {
-        // Standard Highlight uses PDF multiply blending. PDFKit does not
-        // persist its NSColor alpha, so use its native opaque color both
-        // before and after reload; Square's appearance carries its alpha.
-        (1.0, 0.82, 0.15, if kind == "area" { 0.32 } else { 1.0 })
-    } else {
-        (0.13, 0.34, 0.88, 1.0)
-    };
-    let color: Retained<AnyObject> =
-        msg_send![class!(NSColor),colorWithSRGBRed:r,green:g,blue:b,alpha:alpha];
+    let color = style::color(v);
     let _: () = msg_send![&*a, setColor: &*color];
     let border: Retained<AnyObject> = msg_send![class!(PDFBorder), new];
-    let width = if kind == "area" || kind == "note" {
-        0.0f64
-    } else {
-        1.8f64
-    };
-    let _: () = msg_send![&*border, setLineWidth: width];
+    let _: () = msg_send![&*border, setLineWidth: style::line_width(v)];
     let _: () = msg_send![&*a, setBorder: &*border];
     if kind == "area" {
         let _: () = msg_send![&*a, setInteriorColor: &*color];
@@ -277,7 +278,7 @@ unsafe fn build_annotation(id: &str, v: &Value) -> Result<Retained<AnyObject>, S
     if kind == "note" {
         let _: () =
             msg_send![&*a,setContents:&*NSString::from_str(v["text"].as_str().unwrap_or(""))];
-        let font = crate::font::regular(NOTE_FONT_SIZE);
+        let font = crate::font::regular(style::font_size(v));
         let _: () = msg_send![&*a, setFont: &*font];
         let _: () = msg_send![&*a, setFontColor: &*color];
         let clear: Retained<AnyObject> = msg_send![class!(NSColor), clearColor];
@@ -369,6 +370,27 @@ unsafe fn hit_page_annotation(
     }
     None
 }
+/// Lines highlighted together, which may continue onto the neighboring pages.
+unsafe fn group_members(document: &AnyObject, index: usize, group: &str) -> Vec<Value> {
+    let on_page = |i: usize| -> Vec<Value> {
+        let mut found = read_page(document, i);
+        found.retain(|v| v["group"].as_str() == Some(group));
+        found
+    };
+    let mut out = on_page(index);
+    let before = (0..index).rev().map(on_page).take_while(|v| !v.is_empty());
+    out.extend(before.flatten());
+    let after = (index + 1..).map(on_page).take_while(|v| !v.is_empty());
+    out.extend(after.flatten());
+    out
+}
+fn same_rect(a: NSRect, b: NSRect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    near(a.origin.x, b.origin.x)
+        && near(a.origin.y, b.origin.y)
+        && near(a.size.width, b.size.width)
+        && near(a.size.height, b.size.height)
+}
 fn union_rect(a: NSRect, b: NSRect) -> NSRect {
     let min_x = a.origin.x.min(b.origin.x);
     let min_y = a.origin.y.min(b.origin.y);
@@ -431,6 +453,10 @@ pub unsafe fn validate_roundtrip(document: &AnyObject, commands: &[Value]) -> Re
     Ok(())
 }
 
+#[link(name = "PDFKit", kind = "framework")]
+unsafe extern "C" {
+    static PDFViewSelectionChangedNotification: &'static NSString;
+}
 struct Gesture {
     page: usize,
     start: NSPoint,
@@ -470,10 +496,15 @@ struct State {
     tool: Cell<isize>,
     selected: RefCell<Vec<Value>>,
     marquee: RefCell<Option<Marquee>>,
+    /// Where a highlighter drag started, in window coordinates.
+    text_drag: Cell<Option<NSPoint>>,
+    /// The text selected for reading was just highlighted and is still selected.
+    marked: Cell<bool>,
     gesture: RefCell<Option<Gesture>>,
     undo: RefCell<Vec<Value>>,
     redo: RefCell<Vec<Value>>,
     memo: RefCell<Option<Retained<NoteEditor>>>,
+    bar: OnceCell<style::Bar>,
     status: Retained<NSTextField>,
     tool_buttons: RefCell<Vec<Weak<NSButton>>>,
 }
@@ -491,7 +522,9 @@ define_class!(
         #[unsafe(method(hitTest:))]
         fn hit(&self, point: NSPoint) -> *mut NSView { unsafe { self.hit_point(point) } }
         #[unsafe(method(tool:))]
-        fn tool(&self, sender: &NSButton) { unsafe { self.choose_tool(sender.tag()); } }
+        fn tool(&self, sender: &NSButton) { unsafe { self.choose_tool(sender.tag()); } self.refresh_style(); }
+        #[unsafe(method(style:))]
+        fn style(&self, sender: &NSButton) { unsafe { self.choose_style(sender.tag()); } }
         #[unsafe(method(scrollWheel:))]
         fn scroll(&self, event: &NSEvent) { unsafe { self.forward_scroll(event, false); } }
         #[unsafe(method(magnifyWithEvent:))]
@@ -503,25 +536,43 @@ define_class!(
             } else {
                 self.history(false);
             }
-        } }
+        } self.refresh_style(); }
         #[unsafe(method(redo:))]
-        fn redo_action(&self, _sender: Option<&AnyObject>) { unsafe { self.history(true); } }
+        fn redo_action(&self, _sender: Option<&AnyObject>) { unsafe { self.history(true); } self.refresh_style(); }
         #[unsafe(method(deleteBackward:))]
-        fn delete_backward(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } }
+        fn delete_backward(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } self.refresh_style(); }
         #[unsafe(method(deleteForward:))]
-        fn delete_forward(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } }
+        fn delete_forward(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } self.refresh_style(); }
         #[unsafe(method(delete:))]
-        fn delete_action(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } }
+        fn delete_action(&self, _sender: Option<&AnyObject>) { unsafe { self.keyboard_delete(); } self.refresh_style(); }
+        #[unsafe(method(penRested:))]
+        fn pen_rested(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().tool.get() == PEN_TOOL && self.ivars().gesture.borrow().is_none() {
+                self.back_to_reading();
+            }
+        }
+        #[unsafe(method(textSelectionChanged:))]
+        fn text_selection_changed(&self, _note: &AnyObject) {
+            if self.ivars().marked.replace(false) {
+                self.refresh_style();
+            }
+        }
+        #[unsafe(method(copy:))]
+        fn copy_text(&self, sender: Option<&AnyObject>) {
+            if let Some(pdf) = self.ivars().pdf.load() {
+                let _: () = unsafe { msg_send![&*pdf, copy: sender] };
+            }
+        }
         #[unsafe(method(mouseDown:))]
-        fn down(&self, event: &NSEvent) { unsafe { self.begin(event); } }
+        fn down(&self, event: &NSEvent) { unsafe { self.begin(event); } self.refresh_style(); }
         #[unsafe(method(mouseDragged:))]
         fn dragged(&self, event: &NSEvent) { unsafe { self.drag(event, false); } }
         #[unsafe(method(mouseUp:))]
-        fn up(&self, event: &NSEvent) { unsafe { self.drag(event, true); } }
+        fn up(&self, event: &NSEvent) { unsafe { self.drag(event, true); } self.refresh_style(); }
         #[unsafe(method(keyDown:))]
         fn key(&self, event: &NSEvent) { unsafe {
             if !self.handle_key(event) { let _: () = msg_send![super(self), keyDown:event]; }
-        } }
+        } self.refresh_style(); }
         #[unsafe(method(drawRect:))]
         fn draw(&self, _rect: NSRect) { unsafe { self.draw_selection(); } }
     }
@@ -529,8 +580,8 @@ define_class!(
 // Measure with the same native font/word wrapping used by PDF FreeText. The
 // two-point inset keeps glyphs clear of PDFKit's appearance edge without making
 // the selection cover an otherwise empty editing box.
-unsafe fn note_size(text: &str, width: f64) -> NSSize {
-    let font = crate::font::regular(NOTE_FONT_SIZE);
+unsafe fn note_size(text: &str, width: f64, font_size: f64) -> NSSize {
+    let font = crate::font::regular(font_size);
     let attrs = NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]);
     let options =
         NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::UsesFontLeading;
@@ -554,8 +605,8 @@ unsafe fn note_size(text: &str, width: f64) -> NSSize {
     )
 }
 /// An unsized note widens with its text up to the typing width, then wraps.
-unsafe fn auto_note_size(text: &str) -> NSSize {
-    let size = note_size(text, NOTE_EDIT_WIDTH);
+unsafe fn auto_note_size(text: &str, font_size: f64) -> NSSize {
+    let size = note_size(text, NOTE_EDIT_WIDTH, font_size);
     NSSize::new(size.width.max(NOTE_MIN_WIDTH), size.height)
 }
 /// Hide the stored memo while its in-place editor draws the same text.
@@ -627,6 +678,7 @@ impl NoteEditor {
             return false;
         }
         let scale = self.ivars().scale;
+        let font_size = style::font_size(&self.ivars().current.borrow());
         let start = self.frame();
         let top = start.origin.y + start.size.height;
         let p0 = parent.convertPoint_fromView(event.locationInWindow(), None);
@@ -642,7 +694,7 @@ impl NoteEditor {
             };
             let p = parent.convertPoint_fromView(e.locationInWindow(), None);
             let width = (p.x + dx - start.origin.x).max(NOTE_MIN_WIDTH * scale);
-            let fit = note_size(&self.string().to_string(), width / scale).height * scale;
+            let fit = note_size(&self.string().to_string(), width / scale, font_size).height * scale;
             let height = (top - (p.y + dy)).max(fit);
             self.setFrame(NSRect::new(
                 NSPoint::new(start.origin.x, top - height),
@@ -662,6 +714,7 @@ impl NoteEditor {
     /// Page-space memo size for the current text, and whether the user fixed it.
     unsafe fn fitted_size(&self, text: &str) -> (NSSize, bool) {
         let current = self.ivars().current.borrow();
+        let font_size = style::font_size(&current);
         let sized = self
             .ivars()
             .user_size
@@ -672,11 +725,11 @@ impl NoteEditor {
             Some(user) => (
                 NSSize::new(
                     user.width,
-                    user.height.max(note_size(text, user.width).height),
+                    user.height.max(note_size(text, user.width, font_size).height),
                 ),
                 true,
             ),
-            None => (auto_note_size(text), false),
+            None => (auto_note_size(text, font_size), false),
         }
     }
     unsafe fn grow_editor(&self) {
@@ -690,6 +743,32 @@ impl NoteEditor {
         if let Some(parent) = self.superview() {
             parent.setNeedsDisplay(true);
         }
+    }
+    /// Draws the text like the stored memo.
+    unsafe fn match_style(&self) {
+        let current = self.ivars().current.borrow();
+        let size = style::font_size(&current) * self.ivars().scale;
+        self.setFont(Some(&crate::font::regular(size)));
+        self.setTextColor(Some(&style::color(&current)));
+    }
+    /// Restyles the memo while it is being written. Finishing the edit keeps the
+    /// text and the look as one undo step.
+    unsafe fn restyle(&self, group: style::Group, value: &Value) {
+        let Some(o) = self.ivars().overlay.load() else {
+            return;
+        };
+        let before = self.ivars().current.borrow().clone();
+        let after = style::restyle(&before, group, value);
+        if after == before || !o.record(command(before, after.clone()), false) {
+            return;
+        }
+        if let Some(doc) = o.ivars().pdf.load().and_then(|pdf| document(&pdf)) {
+            show_note(&doc, &after, false);
+        }
+        *o.ivars().selected.borrow_mut() = vec![after.clone()];
+        *self.ivars().current.borrow_mut() = after;
+        self.match_style();
+        self.grow_editor();
     }
     unsafe fn finish(&self) -> bool {
         if !self.commit() {
@@ -869,22 +948,53 @@ impl Overlay {
             return;
         }
         match tag {
-            6 => self.highlight(),
             7 => self.history(false),
             8 => self.history(true),
             9 => self.delete_selected(),
             tag => {
+                self.keep_pen();
+                self.ivars().marked.set(false);
                 self.ivars().tool.set(tag);
                 self.ivars().selected.borrow_mut().clear();
+                self.ivars().text_drag.set(None);
                 self.setNeedsDisplay(true);
+                if tag == HIGHLIGHT_TOOL {
+                    // Text selected while reading is highlighted right away.
+                    if self.highlight(true) {
+                        self.ivars().marked.set(true);
+                        self.back_to_reading();
+                    }
+                }
             }
         }
         self.update_tool_buttons();
         // Toolbar clicks must not strand Delete/Backspace focus on a button.
-        if self.ivars().tool.get() != 0 {
+        if self.ivars().tool.get() != 0 || self.ivars().marked.get() {
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
             }
+        }
+    }
+    /// A finished markup ends its tool. Focus stays here so ⌘Z still undoes it.
+    fn back_to_reading(&self) {
+        self.ivars().tool.set(0);
+        self.ivars().selected.borrow_mut().clear();
+        self.update_tool_buttons();
+        self.setNeedsDisplay(true);
+        self.refresh_style();
+    }
+    /// Forgets the pause after the last stroke: the pen is in use again.
+    fn keep_pen(&self) {
+        let none = std::ptr::null::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![class!(NSObject), cancelPreviousPerformRequestsWithTarget: self, selector: sel!(penRested:), object: none];
+        }
+    }
+    fn rest_pen(&self) {
+        self.keep_pen();
+        let none = std::ptr::null::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![self, performSelector: sel!(penRested:), withObject: none, afterDelay: PEN_REST];
         }
     }
     fn update_tool_buttons(&self) {
@@ -1078,6 +1188,15 @@ impl Overlay {
                             }
                         }
                     }
+                    // Grouped lines count as one item, so all must be inside.
+                    let found = selected.clone();
+                    selected.retain(|v| {
+                        v["group"].as_str().is_none_or(|group| {
+                            let page = v["page"].as_u64().unwrap_or(0) as usize;
+                            let inside = found.iter().filter(|o| o["group"] == v["group"]).count();
+                            group_members(&doc, page, group).len() == inside
+                        })
+                    });
                 }
             }
         }
@@ -1224,7 +1343,8 @@ impl Overlay {
         }
         let current = m.ivars().current.borrow().clone();
         let original = m.ivars().original.clone();
-        if current["text"].as_str().unwrap_or("").trim().is_empty() {
+        let written = !current["text"].as_str().unwrap_or("").trim().is_empty();
+        if !written {
             // A memo left without text leaves no annotation behind. A memo
             // created by this edit also drops its creation from history.
             if self.record(command(current, Value::Null), false) {
@@ -1254,6 +1374,9 @@ impl Overlay {
         }
         m.removeFromSuperview();
         self.ivars().memo.borrow_mut().take();
+        if written && self.ivars().tool.get() == NOTE_TOOL {
+            self.back_to_reading();
+        }
         true
     }
     unsafe fn edit_note(&self, v: Value) {
@@ -1288,18 +1411,15 @@ impl Overlay {
         text.setVerticallyResizable(false);
         text.setHorizontallyResizable(false);
         text.setMinSize(NSSize::new(0.0, 0.0));
-        text.setFont(Some(&crate::font::regular(NOTE_FONT_SIZE * scale)));
+        text.match_style();
         text.setTextContainerInset(NSSize::new(NOTE_PADDING * scale, NOTE_PADDING * scale));
         if let Some(container) = text.textContainer() {
             container.setLineFragmentPadding(0.0);
         }
         text.setString(&NSString::from_str(v["text"].as_str().unwrap_or("")));
+        text.match_style();
         text.grow_editor();
         text.setDrawsBackground(false);
-        // Same color as the stored FreeText so editing looks like the memo itself.
-        text.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.13, 0.34, 0.88, 1.0,
-        )));
         show_note(&doc, &v, false);
         annotations_changed(&pdf, &doc, v["page"].as_u64().unwrap_or(0) as usize);
         text.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
@@ -1310,7 +1430,12 @@ impl Overlay {
         *self.ivars().memo.borrow_mut() = Some(text);
     }
     unsafe fn begin(&self, e: &NSEvent) {
+        self.keep_pen();
         if !self.finish_memo() || !self.finish_gesture() {
+            return;
+        }
+        if self.ivars().tool.get() == 0 {
+            // This click only finished a memo.
             return;
         }
         if let Some(w) = self.window() {
@@ -1324,6 +1449,11 @@ impl Overlay {
                 current: start,
             });
             self.setNeedsDisplay(true);
+            return;
+        }
+        if self.ivars().tool.get() == HIGHLIGHT_TOOL {
+            self.ivars().text_drag.set(Some(e.locationInWindow()));
+            self.select_text(None);
             return;
         }
         let Some((index, p)) = self.event_point(e, None) else {
@@ -1354,6 +1484,12 @@ impl Overlay {
                 resize = (p.x - (r.origin.x + r.size.width)).abs() < tolerance
                     && (p.y - r.origin.y).abs() < tolerance;
                 before = v.clone();
+                if let Some(group) = v["group"].as_str() {
+                    // Lines highlighted together stay on their text as one item.
+                    *self.ivars().selected.borrow_mut() = group_members(&doc, index, group);
+                    self.setNeedsDisplay(true);
+                    return;
+                }
                 current = v;
                 live_annotation = Some(ann);
             } else {
@@ -1369,8 +1505,9 @@ impl Overlay {
                 _ => return,
             };
             current = json!({"schema":1,"id":uuid(),"page":index,"type":kind,"bounds":[p.x,p.y,1.0,1.0],"text":"","points":[[p.x,p.y]]});
+            current = style::dress(current);
             if tool == 4 {
-                let size = auto_note_size("");
+                let size = auto_note_size("", style::font_size(&current));
                 current["bounds"] = json!([p.x, p.y - size.height, size.width, size.height]);
                 if self.record(command(Value::Null, current.clone()), true) {
                     *self.ivars().selected.borrow_mut() = vec![current.clone()];
@@ -1402,6 +1539,10 @@ impl Overlay {
             self.drag_marquee(e, finish);
             return;
         }
+        if let Some(start) = self.ivars().text_drag.get() {
+            self.drag_text(start, e.locationInWindow(), finish);
+            return;
+        }
         let Some(mut g) = self.ivars().gesture.borrow_mut().take() else {
             return;
         };
@@ -1430,21 +1571,22 @@ impl Overlay {
             updated = true;
             if g.before.is_null() {
                 if g.current["type"] == "ink" {
+                    let pad = style::ink_padding(&g.current);
                     let points = g.current["points"].as_array_mut().unwrap();
                     if points.len() < MAX_POINTS {
                         points.push(json!([p.x, p.y]));
                     }
                     let old = bounds(&g.current);
-                    let minx = (old.origin.x + 2.0).min(g.start.x).min(p.x);
-                    let miny = (old.origin.y + 2.0).min(g.start.y).min(p.y);
-                    let maxx = (old.origin.x + old.size.width - 2.0)
+                    let minx = (old.origin.x + pad).min(g.start.x).min(p.x);
+                    let miny = (old.origin.y + pad).min(g.start.y).min(p.y);
+                    let maxx = (old.origin.x + old.size.width - pad)
                         .max(g.start.x)
                         .max(p.x);
-                    let maxy = (old.origin.y + old.size.height - 2.0)
+                    let maxy = (old.origin.y + old.size.height - pad)
                         .max(g.start.y)
                         .max(p.y);
                     g.current["bounds"] =
-                        json!([minx - 2.0, miny - 2.0, maxx - minx + 4.0, maxy - miny + 4.0]);
+                        json!([minx - pad, miny - pad, maxx - minx + pad * 2.0, maxy - miny + pad * 2.0]);
                 } else {
                     g.current["bounds"] = json!([
                         g.start.x.min(p.x),
@@ -1465,7 +1607,7 @@ impl Overlay {
                     target.size.height = top - target.origin.y;
                     if note {
                         let text = g.before["text"].as_str().unwrap_or("");
-                        let fit = note_size(text, target.size.width).height;
+                        let fit = note_size(text, target.size.width, style::font_size(&g.before)).height;
                         target.size.height = target.size.height.max(fit);
                         target.origin.y = top - target.size.height;
                     }
@@ -1529,8 +1671,14 @@ impl Overlay {
             }
         }
         if finish {
+            let drawn = g.before.is_null() && !g.committed.is_null();
             if g.before != g.committed {
                 self.push_history(command(g.before, g.committed));
+            }
+            if self.ivars().tool.get() == PEN_TOOL {
+                self.rest_pen();
+            } else if drawn {
+                self.back_to_reading();
             }
         } else {
             *self.ivars().gesture.borrow_mut() = Some(g);
@@ -1544,15 +1692,9 @@ impl Overlay {
         if selected.is_empty() {
             return;
         }
-        let mut commands: Vec<_> = selected
-            .iter()
-            .cloned()
-            .map(|v| command(v, Value::Null))
-            .collect();
-        let action = if commands.len() == 1 {
-            commands.pop().unwrap()
-        } else {
-            json!({"commands":commands})
+        let commands = selected.iter().cloned().map(|v| command(v, Value::Null));
+        let Some(action) = single_action(commands.collect()) else {
+            return;
         };
         if !self.record(action, true) {
             *self.ivars().selected.borrow_mut() = selected;
@@ -1583,21 +1725,85 @@ impl Overlay {
             }
         }
     }
-    unsafe fn highlight(&self) {
+    unsafe fn select_text(&self, selection: Option<&AnyObject>) {
+        if let Some(pdf) = self.ivars().pdf.load() {
+            let _: () = msg_send![&*pdf, setCurrentSelection: selection];
+        }
+    }
+    /// Selects text like reading does, then highlights it on release.
+    unsafe fn drag_text(&self, start: NSPoint, end: NSPoint, finish: bool) {
+        if finish {
+            self.ivars().text_drag.set(None);
+        }
         let Some(pdf) = self.ivars().pdf.load() else {
             return;
         };
         let Some(doc) = document(&pdf) else {
             return;
         };
-        let selection: Option<Retained<AnyObject>> = msg_send![&*pdf, currentSelection];
-        let Some(selection) = selection else {
-            self.ivars().status.setStringValue(&NSString::from_str(
-                "읽기 도구로 텍스트를 선택한 뒤 강조를 누르세요.",
-            ));
-            return;
+        let at = |window: NSPoint| -> Option<(Retained<AnyObject>, NSPoint)> {
+            let local = pdf.convertPoint_fromView(window, None);
+            let p: Option<Retained<AnyObject>> = msg_send![&*pdf, pageForPoint: local, nearest: true];
+            let p = p?;
+            let point: NSPoint = msg_send![&*pdf, convertPoint: local, toPage: &*p];
+            Some((p, point))
         };
-        let lines: Retained<NSArray<AnyObject>> = msg_send![&*selection, selectionsByLine];
+        let moved = (end.x - start.x).hypot(end.y - start.y) >= SHAPE_DRAG_THRESHOLD;
+        let selection: Option<Retained<AnyObject>> = match (at(start), at(end)) {
+            (Some((from, a)), Some((to, b))) if moved => {
+                msg_send![&*doc, selectionFromPage: &*from, atPoint: a, toPage: &*to, atPoint: b]
+            }
+            _ => None,
+        };
+        // PDFKit picks the nearest text even for a drag over empty space.
+        let (a, b) = (pdf.convertPoint_fromView(start, None), pdf.convertPoint_fromView(end, None));
+        let dragged = expand_rect(Marquee { start: a, current: b }.rect(), 2.0);
+        let selection = selection.filter(|s| {
+            let lines: Retained<NSArray<AnyObject>> = msg_send![&**s, selectionsByLine];
+            lines.iter().any(|line| {
+                let pages: Retained<NSArray<AnyObject>> = msg_send![&*line, pages];
+                pages.iter().any(|p| {
+                    let r: NSRect = msg_send![&*line, boundsForPage: &*p];
+                    let r: NSRect = msg_send![&*pdf, convertRect: r, fromPage: &*p];
+                    r.size.width > 0.0
+                        && r.origin.x < dragged.origin.x + dragged.size.width
+                        && dragged.origin.x < r.origin.x + r.size.width
+                        && r.origin.y < dragged.origin.y + dragged.size.height
+                        && dragged.origin.y < r.origin.y + r.size.height
+                })
+            })
+        });
+        self.select_text(selection.as_deref());
+        if finish && moved {
+            let done = self.highlight(true);
+            self.select_text(None);
+            if done {
+                self.back_to_reading();
+            }
+        }
+    }
+    /// Highlights the selected text as one item. Text that already has the same
+    /// highlight changes color instead of getting a second, darker layer.
+    /// Returns whether the selected text is highlighted now.
+    unsafe fn highlight(&self, explain: bool) -> bool {
+        let Some(pdf) = self.ivars().pdf.load() else {
+            return false;
+        };
+        let Some(doc) = document(&pdf) else {
+            return false;
+        };
+        let selection: Option<Retained<AnyObject>> = msg_send![&*pdf, currentSelection];
+        let lines: Option<Retained<NSArray<AnyObject>>> =
+            selection.map(|s| msg_send![&*s, selectionsByLine]);
+        let Some(lines) = lines.filter(|l| !l.is_empty()) else {
+            if explain {
+                self.ivars().status.setStringValue(&NSString::from_str(
+                    "강조할 글자를 드래그하세요. 글자가 없는 곳은 영역 강조를 쓰세요.",
+                ));
+            }
+            return false;
+        };
+        let mut commands = Vec::new();
         for line in lines.iter() {
             let pages: Retained<NSArray<AnyObject>> = msg_send![&*line, pages];
             for p in pages.iter() {
@@ -1610,10 +1816,28 @@ impl Overlay {
                 let y = r.origin.y;
                 let w = r.size.width;
                 let h = r.size.height;
-                let v = json!({"schema":1,"id":uuid(),"page":index,"type":"highlight","bounds":rect_value(r),"quads":[[x,y+h],[x+w,y+h],[x,y],[x+w,y]]});
-                self.record(command(Value::Null, v), true);
+                let v = style::dress(json!({"schema":1,"id":uuid(),"page":index,"type":"highlight","bounds":rect_value(r),"quads":[[x,y+h],[x+w,y+h],[x,y],[x+w,y]]}));
+                let same = read_page(&doc, index)
+                    .into_iter()
+                    .find(|o| o["type"] == "highlight" && same_rect(bounds(o), r));
+                if let Some(old) = same {
+                    let mut new = old.clone();
+                    new["color"] = v["color"].clone();
+                    if new != old {
+                        commands.push(command(old, new));
+                    }
+                } else {
+                    commands.push(command(Value::Null, v));
+                }
             }
         }
+        if commands.iter().filter(|c| c["before"].is_null()).count() > 1 {
+            let group = uuid();
+            for c in commands.iter_mut().filter(|c| c["before"].is_null()) {
+                c["after"]["group"] = json!(group);
+            }
+        }
+        single_action(commands).is_none_or(|action| self.record(action, true))
     }
 }
 /// Preserve pen/quad geometry when moving or resizing, without converting to
@@ -1662,7 +1886,7 @@ pub unsafe fn create(
     let status = NSTextField::labelWithString(&NSString::from_str("PDF에 저장됨"), mtm);
     status.setFrame(NSRect::new(
         NSPoint::new(10.0, height + 2.0),
-        NSSize::new((frame.size.width - 20.0).max(10.0), 20.0),
+        NSSize::new((frame.size.width - 20.0).max(10.0), 17.0),
     ));
     status.setFont(Some(&crate::font::regular(11.0)));
     status.setAutoresizingMask(
@@ -1675,10 +1899,13 @@ pub unsafe fn create(
         tool: Cell::new(0),
         selected: RefCell::new(vec![]),
         marquee: RefCell::new(None),
+        text_drag: Cell::new(None),
+        marked: Cell::new(false),
         gesture: RefCell::new(None),
         undo: RefCell::new(vec![]),
         redo: RefCell::new(vec![]),
         memo: RefCell::new(None),
+        bar: OnceCell::new(),
         status,
         tool_buttons: RefCell::new(vec![]),
     });
@@ -1700,7 +1927,7 @@ pub unsafe fn create(
             "rectangle.dashed",
             "여러 필기 선택",
         ),
-        (6, "강조", "highlighter", "텍스트 강조"),
+        (HIGHLIGHT_TOOL, "강조", "highlighter", "텍스트 강조"),
         (2, "영역", "rectangle.inset.filled", "영역 강조"),
         (3, "박스", "rectangle", "박스 그리기"),
         (4, "메모", "text.bubble", "메모 쓰기"),
@@ -1738,7 +1965,7 @@ pub unsafe fn create(
             button.setImage(Some(&image));
             button.setImagePosition(NSCellImagePosition::ImageOnly);
         }
-        if tag <= 5 || tag == MARQUEE_TOOL {
+        if tag <= HIGHLIGHT_TOOL || tag == MARQUEE_TOOL {
             button.setButtonType(NSButtonType::PushOnPushOff);
             overlay
                 .ivars()
@@ -1751,6 +1978,10 @@ pub unsafe fn create(
         x += width + 3.0;
     }
     overlay.update_tool_buttons();
+    let _ = overlay.ivars().bar.set(style::Bar::new(&root, &overlay, &overlay.ivars().status));
+    overlay.refresh_style();
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    center.addObserver_selector_name_object(&overlay, sel!(textSelectionChanged:), Some(PDFViewSelectionChangedNotification), Some(pdf));
     root
 }
 unsafe fn overlay(view: &NSView) -> Option<Retained<Overlay>> {

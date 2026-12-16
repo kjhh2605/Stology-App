@@ -101,6 +101,7 @@ impl State {
             "left_width": self.left_width,
             "right_width": self.right_width,
             "shortcuts_open": self.shortcuts.as_ref().is_some_and(|p| !p.isHidden()),
+            "pdf_markup": pdf_annotations::style::saved(),
         })
     }
 
@@ -197,6 +198,7 @@ impl State {
         if let Some(panel) = &self.shortcuts {
             panel.setHidden(!app["shortcuts_open"].as_bool().unwrap_or(false));
         }
+        pdf_annotations::style::restore(&app["pdf_markup"]);
         self.layout_frames(self.root.bounds().size);
         self.finish_sidebar_motion();
         self.restore_screen();

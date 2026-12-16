@@ -181,6 +181,15 @@ fn main() {
             let id = pdf_annotations::read_page(&document, 0)[0]["id"].clone();
             // Test both keyboards' backward deletion values, forward-delete, and native
             // responder actions. Undo restores the same annotation UUID every time.
+            // The finished box returned to reading, so it is selected first.
+            let select_box = || {
+                choose(&root, 1);
+                let center = page_to_window(&pdf, &page, 170., 460.);
+                mouse(&overlay, &window, NSEventType::LeftMouseDown, center);
+                mouse(&overlay, &window, NSEventType::LeftMouseUp, center);
+            };
+            assert_eq!(button(&root, 0).state(), 1);
+            select_box();
             for (text, keycode) in [("\u{8}", 51), ("\u{7f}", 51), ("\u{f728}", 117)] {
                 key(&window, text, keycode);
                 assert!(
@@ -189,10 +198,7 @@ fn main() {
                 );
                 choose(&root, 7);
                 assert_eq!(pdf_annotations::read_page(&document, 0)[0]["id"], id);
-                choose(&root, 1);
-                let center = page_to_window(&pdf, &page, 170., 460.);
-                mouse(&overlay, &window, NSEventType::LeftMouseDown, center);
-                mouse(&overlay, &window, NSEventType::LeftMouseUp, center);
+                select_box();
             }
             let responder = window.firstResponder().unwrap();
             let _: () = msg_send![&*responder,deleteForward:std::ptr::null::<AnyObject>()];

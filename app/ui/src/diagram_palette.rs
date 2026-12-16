@@ -3,23 +3,8 @@ use super::*;
 use objc2::AnyThread;
 use std::cell::Cell;
 
-const COLORS: [&str; 32] = [
-    "#FFFFFF", "#FBE4E8", "#FBE8DB", "#FFF1C2", "#DDF3E4", "#DCF2F1", "#E0EAFF", "#E7E5FF",
-    "#C8C7CF", "#EFA5B4", "#F0B185", "#F2D57C", "#9ED4AF", "#8DCDC8", "#A6BFF1", "#BDAAE9",
-    "#75747F", "#D6455D", "#CA7138", "#B39429", "#1F8A5B", "#258680", "#4479C4", "#8462BD",
-    "#1E1E2A", "#882C47", "#894A2A", "#786023", "#285F45", "#205B5E", "#2D4D80", "#4F46E5",
-];
-const FAMILIES: [&str; 8] = [
-    "무채색",
-    "빨강",
-    "주황",
-    "노랑",
-    "초록",
-    "청록",
-    "파랑",
-    "보라",
-];
-const TONES: [&str; 4] = ["옅은", "연한", "선명한", "짙은"];
+use pdf_annotations::style::{color_name, COLORS};
+
 thread_local! { static RECENTS: RefCell<Vec<String>> = RefCell::default(); }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,7 +92,7 @@ fn describe(value: &str) -> String {
         "" => "여러 색".into(),
         "none" => "없음".into(),
         _ => match COLORS.iter().position(|c| c.eq_ignore_ascii_case(value)) {
-            Some(i) => format!("{} {} · {}", TONES[i / 8], FAMILIES[i % 8], COLORS[i]),
+            Some(i) => format!("{} · {}", color_name(i), COLORS[i]),
             None => value.to_uppercase(),
         },
     }
@@ -550,7 +535,7 @@ impl Palette {
                 let (v, name) = if i == 0 && target == Target::Fill {
                     ("none", "채우기 없음".into())
                 } else if i < COLORS.len() {
-                    (COLORS[i], format!("{} {}", TONES[i / 8], FAMILIES[i % 8]))
+                    (COLORS[i], color_name(i))
                 } else if let Some(v) = recent.get(i - COLORS.len()) {
                     (v.as_str(), "최근 색상".into())
                 } else {
