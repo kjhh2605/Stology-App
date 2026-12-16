@@ -150,7 +150,7 @@ pub fn indent_selected_lines(
     outdent: bool,
 ) -> Option<super::markdown_shortcuts::Edit> {
     let mut changes: Vec<(usize, isize)> = Vec::new();
-    for block in super::markdown_shortcuts::blocks(source) {
+    for block in super::block_lines(source) {
         let at = block.bytes.start;
         if at >= selection.end {
             break;
@@ -302,50 +302,56 @@ fn is_closing(line: &str, marker: &str) -> bool {
 
 fn fences(source: &str) -> Vec<Fence> {
     use pulldown_cmark::{CodeBlockKind, Event, Tag};
+    let to_fence = |range: Range<usize>| -> Option<Fence> {
+        let start = source[..range.start].rfind('\n').map_or(0, |n| n + 1);
+        let marks = range.start + source[range.start..range.end].bytes().take_while(|b| *b == b' ').count();
+        let opening_text = line_without_ending(source[marks..].split('\n').next().unwrap_or(""));
+        let (marker, _) = opening(opening_text)?;
+        let opening_end = marks + opening_text.len();
+        // The parser may stop short of the line break of the last line.
+        let mut end = range.end.max(opening_end);
+        if !source[..end].ends_with('\n') {
+            end = source[end..].find('\n').map_or(source.len(), |n| end + n + 1);
+        }
+        let prefix: String = source[start..marks].chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect();
+        let body_start = source[opening_end..end].find('\n').map_or(end, |n| opening_end + n + 1);
+        let written = start + line_without_ending(&source[start..end]).len();
+        let last = source[..written].rfind('\n').map_or(0, |n| n + 1);
+        let closing = (last > start && is_closing(uncontained(&source[last..written], &prefix), marker)).then(|| last..end);
+        // Nothing closes it and nothing follows: blank lines at the end
+        // of the note are still its code.
+        if closing.is_none() && source[end..].trim().is_empty() {
+            end = source.len();
+        }
+        let mut body_end = closing.as_ref().map_or(end, |closing| closing.start);
+        // The newline immediately before a closing fence is Markdown
+        // structure, not the code block's editable final newline.
+        if closing.is_some() && body_end > body_start && source[..body_end].ends_with('\n') {
+            body_end -= 1;
+            if source[..body_end].ends_with('\r') {
+                body_end -= 1;
+            }
+        }
+        Some(Fence {
+            bytes: start..end,
+            marks,
+            opening_end,
+            body: body_start.min(body_end)..body_end,
+            closing,
+            marker: marker.to_string(),
+            prefix,
+        })
+    };
+    if let Some(ranges) = super::cached_fenced_code_ranges(source) {
+        return ranges.into_iter().filter_map(to_fence).collect();
+    }
     super::parse(source)
         .into_offset_iter()
         .filter_map(|(event, range)| {
             if !matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))) {
                 return None;
             }
-            let start = source[..range.start].rfind('\n').map_or(0, |n| n + 1);
-            let marks = range.start + source[range.start..range.end].bytes().take_while(|b| *b == b' ').count();
-            let opening_text = line_without_ending(source[marks..].split('\n').next().unwrap_or(""));
-            let (marker, _) = opening(opening_text)?;
-            let opening_end = marks + opening_text.len();
-            // The parser may stop short of the line break of the last line.
-            let mut end = range.end.max(opening_end);
-            if !source[..end].ends_with('\n') {
-                end = source[end..].find('\n').map_or(source.len(), |n| end + n + 1);
-            }
-            let prefix: String = source[start..marks].chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect();
-            let body_start = source[opening_end..end].find('\n').map_or(end, |n| opening_end + n + 1);
-            let written = start + line_without_ending(&source[start..end]).len();
-            let last = source[..written].rfind('\n').map_or(0, |n| n + 1);
-            let closing = (last > start && is_closing(uncontained(&source[last..written], &prefix), marker)).then(|| last..end);
-            // Nothing closes it and nothing follows: blank lines at the end
-            // of the note are still its code.
-            if closing.is_none() && source[end..].trim().is_empty() {
-                end = source.len();
-            }
-            let mut body_end = closing.as_ref().map_or(end, |closing| closing.start);
-            // The newline immediately before a closing fence is Markdown
-            // structure, not the code block's editable final newline.
-            if closing.is_some() && body_end > body_start && source[..body_end].ends_with('\n') {
-                body_end -= 1;
-                if source[..body_end].ends_with('\r') {
-                    body_end -= 1;
-                }
-            }
-            Some(Fence {
-                bytes: start..end,
-                marks,
-                opening_end,
-                body: body_start.min(body_end)..body_end,
-                closing,
-                marker: marker.to_string(),
-                prefix,
-            })
+            to_fence(range)
         })
         .collect()
 }
@@ -578,25 +584,37 @@ fn preceding_block(source: &str, caret: usize) -> Option<Range<usize>> {
     use pulldown_cmark::{CodeBlockKind, Event, Tag};
     // A rule is deleted whole from the line below it, or from its own end
     // when it is the last line.
-    if let Some(rule) = super::markdown_shortcuts::rules(source).into_iter().find(|rule| rule.end == caret) {
+    if let Some(rule) = super::rules_cached(source).into_iter().find(|rule| rule.end == caret) {
         return Some(rule);
     }
-    for (event, range) in super::parse(source).into_offset_iter() {
-        let Some(gap) = source.get(range.end..caret) else { continue };
+    let check_table = |range: &Range<usize>| -> bool {
+        let Some(gap) = source.get(range.end..caret) else { return false };
+        gap.is_empty() || super::table_separator(source, range.end).is_some_and(|r| r.end == caret)
+    };
+    let check_fence = |range: &Range<usize>| -> bool {
+        let Some(gap) = source.get(range.end..caret) else { return false };
         let raw = &source[range.clone()];
+        let Some((first, rest)) = raw.split_once('\n') else { return false };
+        let Some((marker, _)) = opening(first) else { return false };
+        rest.lines().last().is_some_and(|last| is_closing(last, marker))
+            && (gap.is_empty() || (!raw.ends_with('\n') && matches!(gap, "\n" | "\r\n")))
+    };
+    let check_image = |range: &Range<usize>, dest_url: &str| -> bool {
+        if !super::image_edit::is_diagram_link(dest_url) {
+            return false;
+        }
+        let Some(gap) = source.get(range.end..caret) else { return false };
+        gap.is_empty() || (source[..range.start].rsplit('\n').next().unwrap_or("").trim().is_empty()
+            && matches!(gap, "\n" | "\r\n" | "\n\n" | "\r\n\r\n"))
+    };
+    if let Some(found) = super::try_preceding_block_cached(source, caret, &check_table, &check_fence, &check_image) {
+        return found;
+    }
+    for (event, range) in super::parse(source).into_offset_iter() {
         let adjacent = match event {
-            Event::Start(Tag::Table(_)) => gap.is_empty()
-                || super::table_separator(source, range.end).is_some_and(|r| r.end == caret),
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
-                let Some((first, rest)) = raw.split_once('\n') else { continue };
-                let Some((marker, _)) = opening(first) else { continue };
-                rest.lines().last().is_some_and(|last| is_closing(last, marker))
-                    && (gap.is_empty() || (!raw.ends_with('\n') && matches!(gap, "\n" | "\r\n")))
-            }
-            Event::Start(Tag::Image { dest_url, .. }) if super::image_edit::is_diagram_link(&dest_url) => {
-                gap.is_empty() || (source[..range.start].rsplit('\n').next().unwrap_or("").trim().is_empty()
-                    && matches!(gap, "\n" | "\r\n" | "\n\n" | "\r\n\r\n"))
-            }
+            Event::Start(Tag::Table(_)) => check_table(&range),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => check_fence(&range),
+            Event::Start(Tag::Image { dest_url, .. }) => check_image(&range, &dest_url),
             _ => false,
         };
         if adjacent { return Some(range.start..caret); }
@@ -926,7 +944,7 @@ fn key_edit(source: &str, caret: usize, command: Command) -> Option<Edit> {
     if let Some(digits) = prefix.number.clone() {
         // A numbered line is an item only in a list that starts with `1.`,
         // and the item after it continues the count the list shows.
-        let ordinal = super::markdown_shortcuts::blocks(source).into_iter().find(|block| block.bytes.start == start)?.ordinal?;
+        let ordinal = super::block_lines(source).into_iter().find(|block| block.bytes.start == start)?.ordinal?;
         let written = (line[digits.clone()].parse::<u64>().ok()? + 1).to_string();
         prefix.next.replace_range(digits.start..digits.start + written.len(), &(ordinal + 1).to_string());
     }

@@ -220,11 +220,12 @@ impl MarkdownEditor {
             self.ivars().slash.set(written.then_some(at));
         }
         let Some(at) = self.ivars().slash.get() else { return };
-        let source = self.string().to_string();
+        let model = self.document_model();
+        let source = &*model.source;
         let query = self.slash_query();
         // Nothing else is written on the line: a rule takes all of it.
         let line_empty = query.as_ref().is_some_and(|query| {
-            let slash = byte_for_utf16(&source, at);
+            let slash = model.offsets.byte_for_utf16(at);
             let start = source[..slash].rfind('\n').map_or(0, |n| n + 1);
             let after = (slash + 1 + query.len()).min(source.len());
             let end = source[after..].find('\n').map_or(source.len(), |n| after + n);
@@ -375,9 +376,11 @@ impl MarkdownEditor {
             && self.isEditable() && !self.raw() && editor_focused(self)
             && self.ivars().selected_blocks.borrow().1.is_empty();
         let Some(window) = self.window().filter(|_| shown) else { return put_away(existing) };
-        let source = self.string().to_string();
-        let bytes = byte_for_utf16(&source, selection.location)..byte_for_utf16(&source, selection.location + selection.length);
-        let fixed = spans(&source).iter().any(|span| matches!(span.treatment, Treatment::CodeBlock | Treatment::Table) && span.bytes.start < bytes.end && bytes.start < span.bytes.end);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let bytes = model.offsets.byte_for_utf16(selection.location)..model.offsets.byte_for_utf16(selection.location + selection.length);
+        let fixed = spans(source).iter().any(|span| matches!(span.treatment, Treatment::CodeBlock | Treatment::Table) && span.bytes.start < bytes.end && bytes.start < span.bytes.end);
         if fixed || source[bytes].trim().is_empty() {
             return put_away(existing);
         }

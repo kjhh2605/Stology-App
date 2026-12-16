@@ -453,7 +453,7 @@ pub(super) unsafe fn delete_selected_image(text: &MarkdownEditor) -> bool {
     if !text.isEditable() || marked { return false; }
     for child in text.subviews() {
         if let Some(image) = child.downcast_ref::<InlineImage>() {
-            if image.ivars().link.bytes.start == anchor {
+            if image.ivars().link.borrow().bytes.start == anchor {
                 image.replace("");
                 return true;
             }
@@ -519,12 +519,12 @@ unsafe fn drop_anchors(text: &NSTextView, link: &markdown::ImageLink) -> (usize,
 pub(super) struct ImageState {
     pub selected: Cell<bool>,
     pub text: Weak<NSTextView>,
-    pub link: markdown::ImageLink,
-    pub fingerprint: u64,
-    pub base: Option<PathBuf>,
-    pub range: NSRange,
+    pub link: RefCell<markdown::ImageLink>,
+    pub fingerprint: Cell<u64>,
+    pub base: RefCell<Option<PathBuf>>,
+    pub range: Cell<NSRange>,
     /// The widest this image may be drawn in its column.
-    pub limit: f64,
+    pub limit: Cell<f64>,
     /// This image's block and the boundaries it can move to, set when a drag starts.
     pub(super) targets: RefCell<(usize, Vec<DropAnchor>)>,
     pub(super) preview: RefCell<Option<Retained<NSTextView>>>,
@@ -578,10 +578,10 @@ define_class!(
             let Some(text)=self.ivars().text.load() else {return;};
             if !text.isEditable() {return;}
             if event.clickCount()==2 && self.open_diagram(){return;}
-            select_image(&text, Some(self.ivars().link.bytes.start));
+            select_image(&text, Some(self.ivars().link.borrow().bytes.start));
             let p=self.convertPoint_fromView(event.locationInWindow(),None);
             let resize=resize_handle(p,self.bounds().size);
-            if resize.is_none() { *self.ivars().targets.borrow_mut() = drop_anchors(&text, &self.ivars().link); }
+            if resize.is_none() { *self.ivars().targets.borrow_mut() = drop_anchors(&text, &self.ivars().link.borrow()); }
             self.ivars().drag.set(Some((text.convertPoint_fromView(event.locationInWindow(),None),self.content_frame(),resize)));
             INTERACTING.with(|v|v.set(true));
             if let Some(handle)=resize {resize_cursor(handle).set();} else {NSCursor::closedHandCursor().set();}
@@ -597,7 +597,7 @@ define_class!(
             if let Some(handle)=resize {
                 // The Markdown paragraph stays vertically anchored while its size changes.
                 frame=resized_frame(original,handle,delta.x-start.x,delta.y-start.y,max_width);
-                let limit=self.ivars().limit.max(32.0);
+                let limit=self.ivars().limit.get().max(32.0);
                 if frame.size.width>limit {
                     let height=frame.size.height*limit/frame.size.width;
                     if handle.left() { frame.origin.x+=frame.size.width-limit; }
@@ -629,9 +629,9 @@ define_class!(
             }
             else if let Some(text)=self.ivars().text.load() {
                 // Put the caret in the block after the image, not its concealed syntax.
-                let source=text.string().to_string();
+                let source = super::current_source(&text);
                 let note=note_structure(&source);
-                let after=note_blocks::block_at(&note,self.ivars().link.bytes.start).map_or(source.len(),|i|note[i].bytes.end);
+                let after=note_blocks::block_at(&note,self.ivars().link.borrow().bytes.start).map_or(source.len(),|i|note[i].bytes.end);
                 text.setSelectedRange(NSRange::new(source[..after].encode_utf16().count(),0));
                 if let Some(window)=text.window(){window.makeFirstResponder(Some(&text));}
             }
@@ -657,8 +657,11 @@ define_class!(
         #[unsafe(method(placeImage:))]
         fn place(&self,item:&NSMenuItem) {unsafe {
             let placement=[Placement::Full,Placement::Left,Placement::Right][item.tag().clamp(0,2) as usize];
-            let link=&self.ivars().link;
-            self.replace(&placed(link,link.width.unwrap_or(self.content_frame().size.width),placement));
+            let placed_str = {
+                let link = self.ivars().link.borrow();
+                placed(&link, link.width.unwrap_or(self.content_frame().size.width), placement)
+            };
+            self.replace(&placed_str);
         }}
 
     }
@@ -674,7 +677,7 @@ impl InlineImage {
             item.setImage(super::menu_symbol(symbol).as_deref());
             item.setTarget(Some(self));menu.addItem(&item);
         };
-        let current=placement(&self.ivars().link);
+        let current=placement(&self.ivars().link.borrow());
         for (tag,(title,value)) in [("한 줄 전체",Placement::Full),("왼쪽에 배치",Placement::Left),("오른쪽에 배치",Placement::Right)].into_iter().enumerate() {
             add(title,super::placement_symbol(value),sel!(placeImage:));
             if let Some(item)=menu.itemAtIndex(tag as isize) {
@@ -689,12 +692,22 @@ impl InlineImage {
     pub(super) fn content_frame(&self)->NSRect{
         if self.ivars().selected.get(){NSInsetRect(self.frame(),SELECTION_MARGIN,SELECTION_MARGIN)}else{self.frame()}
     }
-    fn set_content_frame(&self,frame:NSRect){
+    pub(super) fn set_content_frame(&self,frame:NSRect){
         self.setFrame(if self.ivars().selected.get(){NSInsetRect(frame,-SELECTION_MARGIN,-SELECTION_MARGIN)}else{frame});
+    }
+    pub(super) fn set_content_origin(&self, origin: NSPoint) {
+        let target = if self.ivars().selected.get() {
+            NSPoint::new(origin.x - SELECTION_MARGIN, origin.y - SELECTION_MARGIN)
+        } else {
+            origin
+        };
+        if self.frame().origin != target {
+            self.setFrameOrigin(target);
+        }
     }
     pub(super) fn sync_selection(&self) {
         let selected=self.ivars().text.load().is_some_and(|text|text.isEditable() &&
-            text.downcast_ref::<MarkdownEditor>().is_some_and(|editor|editor.ivars().selected_image.get()==Some(self.ivars().link.bytes.start)));
+            text.downcast_ref::<MarkdownEditor>().is_some_and(|editor|editor.ivars().selected_image.get()==Some(self.ivars().link.borrow().bytes.start)));
         if selected!=self.ivars().selected.get() {
             let content=self.content_frame();
             self.ivars().selected.set(selected);
@@ -703,13 +716,13 @@ impl InlineImage {
             if let Some(w)=self.window(){w.invalidateCursorRectsForView(self);}
         }
     }
-    pub(super) fn diagram_link(&self)->Option<&str>{
-        let dest=&self.ivars().link.destination;
-        is_diagram_link(dest).then_some(dest.as_str())
+    pub(super) fn diagram_link(&self)->Option<String>{
+        let link = self.ivars().link.borrow();
+        is_diagram_link(&link.destination).then(|| link.destination.clone())
     }
     fn open_diagram(&self)->bool{
         let Some(id)=self.diagram_link() else{return false};
-        if let Some(open)=DIAGRAM_OPEN.with(Cell::get){open(id);return true}
+        if let Some(open)=DIAGRAM_OPEN.with(Cell::get){open(&id);return true}
         false
     }
     fn target(&self, original: NSRect, frame: NSRect) -> Option<DropAnchor> {
@@ -751,7 +764,7 @@ impl InlineImage {
         if let Some(editor) = view.downcast_ref::<MarkdownEditor>() {
             editor.ivars().selected_image.set(Some(selected));
         }
-        render_markdown(view, self.ivars().base.as_deref(), None);
+        render_markdown(view, self.ivars().base.borrow().as_deref(), None);
         if let Some(editor) = view.downcast_ref::<MarkdownEditor>() {
             let line = self.target(original, frame).and_then(|_|
                 layout_fragment_rect(view, source[..selected].encode_utf16().count()));
@@ -764,13 +777,13 @@ impl InlineImage {
     /// its top; resizing only stores the new width.
     unsafe fn layout_edit(&self, source: &str, original: NSRect, frame: NSRect, moving: bool)
         -> Option<(String, usize)> {
-        if fingerprint(source) != self.ivars().fingerprint { return None; }
+        if fingerprint(source) != self.ivars().fingerprint.get() { return None; }
         let text = self.ivars().text.load()?;
-        let link = &self.ivars().link;
-        let current = placement(link);
+        let link = self.ivars().link.borrow();
+        let current = placement(&link);
         if !moving {
             let mut result = source.to_owned();
-            result.replace_range(link.bytes.clone(), &placed(link, frame.size.width, current));
+            result.replace_range(link.bytes.clone(), &placed(&link, frame.size.width, current));
             return (result != source).then_some((result, link.bytes.start));
         }
         let note = note_structure(source);
@@ -793,7 +806,7 @@ impl InlineImage {
     }
     unsafe fn commit_layout(&self, original: NSRect, frame: NSRect, moving: bool) -> bool {
         let Some(text) = self.ivars().text.load() else { return false };
-        let source = text.string().to_string();
+        let source = super::current_source(&text);
         let Some((result, selected)) = self.layout_edit(&source, original, frame, moving) else { return false };
         let (span, replacement) = note_blocks::edit_span(&source, &result);
         self.replace_range(replacement, utf16_range(&source, span));
@@ -801,7 +814,7 @@ impl InlineImage {
         true
     }
     unsafe fn replace(&self, replacement: &str) {
-        self.replace_range(replacement, self.ivars().range);
+        self.replace_range(replacement, self.ivars().range.get());
     }
     unsafe fn replace_range(&self, replacement: &str, old: NSRange) {
         let _keep = Retained::retain(self as *const Self as *mut Self);
@@ -812,7 +825,7 @@ impl InlineImage {
             return;
         }
         let marked: bool = msg_send![&*text, hasMarkedText];
-        if marked || fingerprint(&text.string().to_string()) != self.ivars().fingerprint {
+        if marked || fingerprint(&super::current_source(&text)) != self.ivars().fingerprint.get() {
             return;
         }
         let selection: NSRange = msg_send![&*text, selectedRange];
@@ -836,7 +849,7 @@ impl InlineImage {
             selection
         };
         text.setSelectedRange(restored);
-        style_with_base(&text, self.ivars().base.as_deref());
+        style_with_base(&text, self.ivars().base.borrow().as_deref());
         if let Some(window) = text.window() {
             window.makeFirstResponder(Some(&text));
         }
