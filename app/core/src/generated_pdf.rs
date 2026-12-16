@@ -234,7 +234,7 @@ fn finish(root: &Path, c: &Connection, intent: &Value) -> Result<Option<Value>> 
     if !already_published {
         let source = storage::document(c, storage::required(intent, "source_id")?);
         let source_valid = source.as_ref().is_ok_and(|s| {
-            s.kind == "pptx"
+            matches!(s.kind.as_str(), "pptx" | "ppt")
                 && s.hash == intent["source_hash"].as_str().unwrap_or("")
                 && s.version == intent["source_version"].as_i64().unwrap_or(-1)
                 && s.path.as_deref() == intent["source_path"].as_str()
@@ -296,10 +296,10 @@ pub(crate) fn recover(root: &Path, c: &Connection) -> Result<()> {
 
 fn candidate(root: &Path, c: &Connection, source: &Doc) -> Result<(PathBuf, String, String)> {
     let source_path = storage::file_path(root, c, source)?;
-    let dir = source_path.parent().context("PPTX 폴더가 없습니다")?;
+    let dir = source_path.parent().context("발표 자료 폴더가 없습니다")?;
     let stem = source_path
         .file_stem()
-        .context("PPTX 이름이 없습니다")?
+        .context("발표 자료 이름이 없습니다")?
         .to_string_lossy();
     let parent = Path::new(source.path.as_deref().unwrap())
         .parent()
@@ -328,8 +328,8 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
     // link. This also updates the PPTX hash after an external modification.
     let source_value = storage::handle(root, &json!({"op":"source.get","id":source_id}))?;
     anyhow::ensure!(
-        source_value["kind"] == "pptx",
-        "PPTX 자료에서만 필기 PDF를 만들 수 있습니다"
+        matches!(source_value["kind"].as_str(), Some("pptx" | "ppt")),
+        "발표 자료 자료에서만 필기 PDF를 만들 수 있습니다"
     );
     let mut c = storage::connect(root)?;
     if op == "pdf.generated.get" {
@@ -349,7 +349,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
     let source = storage::document(&c, source_id)?;
     anyhow::ensure!(
         source.hash == expected_hash,
-        "PPTX가 변환 중 변경되었습니다. 다시 필기를 시작해 주세요"
+        "발표 자료가 변환 중 변경되었습니다. 다시 필기를 시작해 주세요"
     );
     let original = storage::file_path(root, &c, &source)?;
     let source_identity = fingerprint(&original)?;
@@ -357,11 +357,11 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
     // detects rename, replacement, truncation, and ordinary external edits.
     anyhow::ensure!(
         storage::digest(&storage::read_bytes(&original)?) == expected_hash,
-        "PPTX가 변환 중 변경되었습니다"
+        "발표 자료가 변환 중 변경되었습니다"
     );
     anyhow::ensure!(
         matches(&original, &source_identity),
-        "PPTX가 변환 중 변경되었습니다"
+        "발표 자료가 변환 중 변경되었습니다"
     );
     let input = Path::new(storage::required(request, "pdf_path")?);
     let bytes = storage::read_bytes(input)?;
@@ -390,7 +390,7 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
                 && latest.path == source.path
                 && latest.hash == source.hash
                 && matches(&original, &source_identity),
-            "PPTX가 변환 중 이동·수정·삭제되었습니다. 다시 열어 주세요"
+            "발표 자료가 변환 중 이동·수정·삭제되었습니다. 다시 열어 주세요"
         );
         let (_target, relative, title) = candidate(root, &tx, &latest)?;
         let id = Uuid::new_v4().to_string();

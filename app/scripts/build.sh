@@ -33,7 +33,7 @@ mkdir -p "$APP/Contents/Resources/fonts"
 cp "$ROOT/assets/fonts/"*.otf "$APP/Contents/Resources/fonts/"
 cp "$ROOT/core/target/release/stology-core" "$APP/Contents/MacOS/"
 cp "$ROOT/ui/target/release/stology-local" "$APP/Contents/MacOS/"
-xcrun swiftc -O -target arm64-apple-macosx14.0 "$ROOT/native/Extraction.swift" -o "$APP/Contents/MacOS/stology-extract" -framework PDFKit -framework Vision -framework AppKit -framework ImageIO
+xcrun swiftc -O -target arm64-apple-macosx14.0 "$ROOT/native/Extraction.swift" -o "$APP/Contents/MacOS/stology-extract" -framework PDFKit -framework Vision -framework AppKit -framework ImageIO -framework WebKit
 cp -R "$ROOT/core/ai" "$APP/Contents/Resources/"
 python3 "$ROOT/scripts/third-party.py"
 mkdir -p "$APP/Contents/Resources/Licenses"

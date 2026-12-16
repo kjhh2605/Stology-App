@@ -1,5 +1,9 @@
-//! Optional, non-bundled LibreOffice fallback for systems whose Quick Look only
-//! displays a PPTX icon. Work is off the AppKit thread; originals never change.
+//! Renders a presentation to an internal PDF for the app's own PDF view. Quick
+//! Look's embedded viewer flips one slide at a time in another process: the wheel
+//! does not scroll through the deck and its scroller fades out mid-drag.
+//! An installed, non-bundled LibreOffice is preferred; otherwise the extraction
+//! helper converts macOS's Quick Look output. Work is off the AppKit thread;
+//! originals never change.
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -40,6 +44,7 @@ unsafe extern "C" {
 // Bump when the renderer environment changes; previews made with older font
 // discovery rules must never be reused merely because the PPTX bytes match.
 const RENDERER_CONFIG_VERSION: &str = "libreoffice-pdf-v2-private-macos-fontconfig";
+const QUICK_LOOK_CONFIG_VERSION: &str = "quicklook-pdf-v1";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE: u64 = 128 * 1024 * 1024;
 const MAX_PDF: u64 = 64 * 1024 * 1024;
@@ -70,7 +75,7 @@ impl Handle {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("PPTX 미리보기 변환 작업이 종료되었습니다.".into()))
+                Some(Err("발표 자료 미리보기 변환 작업이 종료되었습니다.".into()))
             }
         };
         if result.is_some() {
@@ -96,6 +101,37 @@ impl Drop for Handle {
     }
 }
 
+enum Renderer {
+    LibreOffice(PathBuf),
+    QuickLook(PathBuf),
+}
+impl Renderer {
+    fn find() -> Option<Self> {
+        executable().map(Self::LibreOffice).or_else(|| helper().map(Self::QuickLook))
+    }
+    fn binary(&self) -> &Path {
+        let (Self::LibreOffice(path) | Self::QuickLook(path)) = self;
+        path
+    }
+    /// Subject of "…로 렌더링".
+    fn name(&self) -> &'static str {
+        match self {
+            Self::LibreOffice(_) => "설치된 LibreOffice",
+            Self::QuickLook(_) => "macOS 미리보기",
+        }
+    }
+}
+fn helper() -> Option<PathBuf> {
+    std::env::var_os("STOLOGY_EXTRACTOR")
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("stology-extract")))
+        .filter(|p| p.is_file())
+}
+/// What a preview is rendered with, or `None` when only Quick Look's own viewer is left.
+pub fn renderer_name() -> Option<&'static str> {
+    Renderer::find().map(|r| r.name())
+}
+/// Whether LibreOffice is installed, which PDF annotation copies require.
 pub fn available() -> bool {
     executable().is_some()
 }
@@ -108,7 +144,7 @@ pub fn start(path: &str) -> Handle {
         let result = convert(&path, &state);
         // The view may have gone away between conversion and result delivery.
         let result = if state.cancelled.load(Ordering::Acquire) {
-            Err("PPTX 미리보기를 취소했습니다.".into())
+            Err("발표 자료 미리보기를 취소했습니다.".into())
         } else {
             result
         };
@@ -159,9 +195,9 @@ fn cache_directory() -> Result<PathBuf, String> {
 }
 fn check_cancel(shared: &Shared, started: Instant) -> Result<(), String> {
     if shared.cancelled.load(Ordering::Acquire) {
-        Err("PPTX 미리보기를 취소했습니다.".into())
+        Err("발표 자료 미리보기를 취소했습니다.".into())
     } else if started.elapsed() >= TIMEOUT {
-        Err("PPTX 변환이 60초 안에 끝나지 않았습니다. PDF로 내보낸 자료를 열어 주세요.".into())
+        Err("발표 자료 변환이 60초 안에 끝나지 않았습니다. PDF로 내보낸 자료를 열어 주세요.".into())
     } else {
         Ok(())
     }
@@ -400,32 +436,43 @@ fn font_configuration(directories: &[PathBuf], cache: &Path) -> String {
     xml.push_str(&format!("<cachedir>{}</cachedir><alias><family>sans-serif</family><prefer><family>Arial Unicode MS</family></prefer></alias></fontconfig>",xml_text(&cache.to_string_lossy())));
     xml
 }
+/// The format name shown to the user for a slide file.
+pub fn label(path: &str) -> &'static str {
+    if path.to_lowercase().ends_with(".ppt") { "PPT" } else { "PPTX" }
+}
+pub fn is_slides(path: &str) -> bool {
+    let path = path.to_lowercase();
+    path.ends_with(".pptx") || path.ends_with(".ppt")
+}
 fn convert(source: &Path, shared: &Shared) -> ConversionResult {
     let started = Instant::now();
     check_cancel(shared, started)?;
-    if !source
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
-    {
-        return Err("PPTX 파일만 원본 미리보기로 변환할 수 있습니다.".into());
+    let path = source.to_string_lossy();
+    if !is_slides(&path) {
+        return Err("PPT·PPTX 파일만 원본 미리보기로 변환할 수 있습니다.".into());
     }
-    let mut input = File::open(source).map_err(|e| format!("PPTX 원본을 읽지 못했습니다: {e}"))?;
+    let mut input = File::open(source).map_err(|e| format!("발표 자료 원본을 읽지 못했습니다: {e}"))?;
     let metadata = input
         .metadata()
-        .map_err(|e| format!("PPTX 파일 정보 오류: {e}"))?;
+        .map_err(|e| format!("발표 자료 파일 정보 오류: {e}"))?;
     if !metadata.is_file() || metadata.len() == 0 {
-        return Err("비어 있거나 일반 파일이 아닌 PPTX입니다.".into());
+        return Err("비어 있거나 일반 파일이 아닌 발표 자료입니다.".into());
     }
     if metadata.len() > MAX_SOURCE {
-        return Err("128MB를 넘는 PPTX는 PDF로 내보낸 뒤 열어 주세요.".into());
+        return Err("128MB를 넘는 발표 자료는 PDF로 내보낸 뒤 열어 주세요.".into());
     }
+    let renderer = Renderer::find().ok_or("발표 자료를 변환할 도구를 찾을 수 없습니다. PDF로 내보낸 자료를 열어 주세요.")?;
     let cache = cache_directory()?;
     prune_cache(&cache, None);
     let temporary = conversion_directory(&cache, shared, started)?;
-    let snapshot = temporary.path().join("input.pptx");
-    let mut copy = File::create(&snapshot).map_err(|e| format!("PPTX 입력 사본 오류: {e}"))?;
+    // Keep the extension: LibreOffice picks its import filter with it.
+    let snapshot = temporary.path().join(if label(&path) == "PPT" { "input.ppt" } else { "input.pptx" });
+    let mut copy = File::create(&snapshot).map_err(|e| format!("발표 자료 입력 사본 오류: {e}"))?;
     let mut digest = Sha256::new();
-    digest.update(RENDERER_CONFIG_VERSION.as_bytes());
+    digest.update(match renderer {
+        Renderer::LibreOffice(_) => RENDERER_CONFIG_VERSION,
+        Renderer::QuickLook(_) => QUICK_LOOK_CONFIG_VERSION,
+    });
     digest.update([0]);
     let font_directories = font_directories();
     for directory in &font_directories {
@@ -438,7 +485,7 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
         check_cancel(shared, started)?;
         let read = input
             .read(&mut buffer)
-            .map_err(|e| format!("PPTX 원본 읽기 오류: {e}"))?;
+            .map_err(|e| format!("발표 자료 원본 읽기 오류: {e}"))?;
         if read == 0 {
             break;
         }
@@ -448,10 +495,10 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
         }
         digest.update(&buffer[..read]);
         copy.write_all(&buffer[..read])
-            .map_err(|e| format!("PPTX 입력 사본 쓰기 오류: {e}"))?;
+            .map_err(|e| format!("발표 자료 입력 사본 쓰기 오류: {e}"))?;
     }
     copy.sync_all()
-        .map_err(|e| format!("PPTX 입력 사본 동기화 오류: {e}"))?;
+        .map_err(|e| format!("발표 자료 입력 사본 동기화 오류: {e}"))?;
     drop(copy);
     let hash = format!("{:x}", digest.finalize());
     let name: String = source
@@ -477,42 +524,48 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
                 .map_err(|e| format!("손상된 미리보기 캐시를 정리하지 못했습니다: {e}"))?;
         }
     }
-    let binary=executable().ok_or("LibreOffice가 설치되어 있지 않습니다. PPTX를 PDF로 내보내거나 시스템 미리보기를 사용해 주세요.")?;
-    let profile = temporary.path().join("profile");
-    let user = profile.join("user");
-    fs::create_dir_all(&user).map_err(|e| format!("변환 전용 설정 디렉터리 오류: {e}"))?;
-    fs::write(user.join("registrymodifications.xcu"),r#"<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item><item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="FirstRun" oor:op="fuse"><value>false</value></prop></item></oor:items>"#).map_err(|e|format!("변환 전용 설정 쓰기 오류: {e}"))?;
-    // LibreOffice's macOS headless font discovery can omit Korean fallback
-    // fonts. This private config references installed fonts without installing,
-    // copying or changing any font or the user's application configuration.
-    let font_cache = temporary.path().join("font-cache");
-    fs::create_dir(&font_cache).map_err(|e| format!("변환 폰트 캐시 디렉터리 오류: {e}"))?;
-    let font_config = temporary.path().join("fonts.conf");
-    fs::write(
-        &font_config,
-        font_configuration(&font_directories, &font_cache),
-    )
-    .map_err(|e| format!("변환 폰트 설정 오류: {e}"))?;
     let output = temporary.path().join("output");
     fs::create_dir(&output).map_err(|e| format!("미리보기 출력 디렉터리 오류: {e}"))?;
-    let mut command = Command::new(binary);
+    let mut command = Command::new(renderer.binary());
+    if let Renderer::LibreOffice(_) = renderer {
+        let profile = temporary.path().join("profile");
+        let user = profile.join("user");
+        fs::create_dir_all(&user).map_err(|e| format!("변환 전용 설정 디렉터리 오류: {e}"))?;
+        fs::write(user.join("registrymodifications.xcu"),r#"<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item><item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="FirstRun" oor:op="fuse"><value>false</value></prop></item></oor:items>"#).map_err(|e|format!("변환 전용 설정 쓰기 오류: {e}"))?;
+        // LibreOffice's macOS headless font discovery can omit Korean fallback
+        // fonts. This private config references installed fonts without installing,
+        // copying or changing any font or the user's application configuration.
+        let font_cache = temporary.path().join("font-cache");
+        fs::create_dir(&font_cache).map_err(|e| format!("변환 폰트 캐시 디렉터리 오류: {e}"))?;
+        let font_config = temporary.path().join("fonts.conf");
+        fs::write(
+            &font_config,
+            font_configuration(&font_directories, &font_cache),
+        )
+        .map_err(|e| format!("변환 폰트 설정 오류: {e}"))?;
+        command
+            .arg(format!("-env:UserInstallation={}", file_url(&profile)))
+            .args([
+                "--headless",
+                "--nologo",
+                "--nodefault",
+                "--norestore",
+                "--nolockcheck",
+                "--convert-to",
+                "pdf:impress_pdf_Export",
+                "--outdir",
+            ])
+            .arg(&output)
+            .arg(&snapshot)
+            .current_dir(temporary.path())
+            .env("FONTCONFIG_FILE", &font_config)
+            .env_remove("FONTCONFIG_PATH");
+    } else {
+        let work = temporary.path().join("quicklook");
+        fs::create_dir(&work).map_err(|e| format!("변환 작업 디렉터리 오류: {e}"))?;
+        command.arg("--slides").arg(&snapshot).arg(&work).arg(output.join("input.pdf"));
+    }
     command
-        .arg(format!("-env:UserInstallation={}", file_url(&profile)))
-        .args([
-            "--headless",
-            "--nologo",
-            "--nodefault",
-            "--norestore",
-            "--nolockcheck",
-            "--convert-to",
-            "pdf:impress_pdf_Export",
-            "--outdir",
-        ])
-        .arg(&output)
-        .arg(&snapshot)
-        .current_dir(temporary.path())
-        .env("FONTCONFIG_FILE", &font_config)
-        .env_remove("FONTCONFIG_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -557,12 +610,13 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
     check_cancel(shared, started)?;
     if !status.success() {
         return Err(format!(
-            "LibreOffice가 PPTX를 변환하지 못했습니다 ({status}). 원본을 PDF로 내보내 주세요."
+            "{}에서 발표 자료를 변환하지 못했습니다 ({status}). 원본을 PDF로 내보내 주세요.",
+            renderer.name()
         ));
     }
     let pdf = output.join("input.pdf");
     if !valid_pdf(&pdf) {
-        return Err("LibreOffice가 유효한 PDF를 만들지 못했습니다. 손상·암호화·지원되지 않는 PPTX인지 확인하거나 PDF로 내보내 주세요.".into());
+        return Err("유효한 PDF를 만들지 못했습니다. 손상·암호화·지원되지 않는 발표 자료인지 확인하거나 PDF로 내보내 주세요.".into());
     }
     File::open(&pdf)
         .and_then(|f| f.sync_all())

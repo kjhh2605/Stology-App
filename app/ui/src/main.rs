@@ -660,6 +660,8 @@ struct State {
     preview: Option<Retained<NSView>>,
     preview_pending: Option<(pptx_preview::Handle, String)>,
     preview_rendered: bool,
+    /// Name of the tool the open slide preview was rendered with.
+    slides_renderer: &'static str,
     preview_editable: bool,
     annotation_conversion: Option<(pptx_preview::Handle, Value, bool)>,
     annotation_publish: Option<mpsc::Receiver<Result<Value, String>>>,
@@ -1010,7 +1012,7 @@ unsafe fn find_scroll(v: &NSView) -> Option<Retained<NSScrollView>> {
 }
 fn organize_entries(tree: &Value) -> impl Iterator<Item = &Value> {
     tree["entries"].as_array().into_iter().flatten().filter(|e| {
-        e["missing"] != true && matches!(e["kind"].as_str(), Some("md" | "pdf" | "pptx" | "png" | "jpg" | "jpeg" | "heic"))
+        e["missing"] != true && matches!(e["kind"].as_str(), Some("md" | "pdf" | "pptx" | "ppt" | "png" | "jpg" | "jpeg" | "heic"))
     })
 }
 
@@ -2801,12 +2803,12 @@ impl State {
         }
         if self.preview_rendered && self.map.is_none() {
             self.subtitle.setStringValue(&NSString::from_str(
-                "PPTX 미리보기 · 설치된 LibreOffice로 렌더링 · 원본 보관됨",
+                &format!("{} 미리보기 · {}로 렌더링 · 원본 보관됨", self.slides_label(), self.slides_renderer),
             ));
         }
         if self.preview_pending.is_some() && self.map.is_none() {
             self.subtitle.setStringValue(&NSString::from_str(
-                "PPTX 미리보기 준비 중 · 설치된 LibreOffice로 렌더링",
+                &format!("{} 미리보기 준비 중 · {}로 렌더링", self.slides_label(), self.slides_renderer),
             ));
         }
         if self.map.is_none() {
@@ -3125,9 +3127,17 @@ impl State {
             let _: () = msg_send![&u, removeAllActions];
         }
     }
+    /// "PPT" or "PPTX", after the open document or evidence file.
+    fn slides_label(&self) -> &'static str {
+        let path = self.preview_pending.as_ref().map(|(_, path)| path.clone())
+            .or_else(|| self.document.as_ref().map(|d| strv(d, "path")))
+            .unwrap_or_default();
+        pptx_preview::label(&path)
+    }
     unsafe fn start_pptx_preview(&mut self, path: &str) {
+        self.slides_renderer = pptx_preview::renderer_name().unwrap_or_default();
         let placeholder = view(self.editor_scroll.frame());
-        let label=text_label("PPTX 미리보기를 준비하고 있습니다.\n\n이 Mac에 설치된 LibreOffice로 슬라이드를 렌더링합니다.\n원본은 그대로 보관되며 앱에 LibreOffice를 포함하지 않습니다.\n다른 자료를 선택하면 준비를 취소합니다.",rect(28.,placeholder.frame().size.height-200.,placeholder.frame().size.width-56.,160.),14.,false);
+        let label=text_label(&format!("{} 미리보기를 준비하고 있습니다.\n\n{}로 슬라이드를 렌더링합니다.\n원본은 그대로 보관됩니다.\n다른 자료를 선택하면 준비를 취소합니다.", pptx_preview::label(path), self.slides_renderer),rect(28.,placeholder.frame().size.height-200.,placeholder.frame().size.width-56.,160.),14.,false);
         label.setMaximumNumberOfLines(9);
         label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         placeholder.addSubview(&label);
@@ -3135,7 +3145,7 @@ impl State {
         self.center.addSubview(&placeholder);
         self.preview = Some(placeholder);
         self.preview_pending = Some((pptx_preview::start(path), path.to_string()));
-        self.set_status("PPTX 렌더링 중 · 원본 보존");
+        self.set_status(&format!("{} 렌더링 중 · 원본 보존", pptx_preview::label(path)));
     }
     unsafe fn hide_preview(&mut self) {
         if let Some((p, _)) = self.preview_pending.take() {
@@ -3394,8 +3404,8 @@ impl State {
                 self.document = Some(doc.clone());
                 self.set_status("이 Mac에 보관된 자료");
                 let kind = strv(&doc, "kind");
-                if kind == "pptx" {
-                    self.set_status("PPTX · 아이콘만 표시되면 시스템 미리보기 미지원입니다. PDF로 변환해 가져오세요.");
+                if matches!(kind.as_str(), "pptx" | "ppt") {
+                    self.set_status(&format!("{} · 아이콘만 표시되면 시스템 미리보기 미지원입니다. PDF로 변환해 가져오세요.", kind.to_uppercase()));
                 }
                 if kind == "md" || kind == "draft" || doc["body"].is_string() {
                     let body = strv(&doc, "body");
@@ -3416,7 +3426,7 @@ impl State {
                     self.clear_undo();
                     editor::style(&self.text);
                     let path = strv(&doc, "absolute_path");
-                    if kind == "pptx" && pptx_preview::available() {
+                    if matches!(kind.as_str(), "pptx" | "ppt") && pptx_preview::renderer_name().is_some() {
                         self.start_pptx_preview(&path);
                     } else {
                         let preview = if kind == "pdf" {
@@ -4504,7 +4514,7 @@ impl State {
         self.refresh_right();
     }
     unsafe fn annotate_pptx(&mut self, doc: Value, force_new: bool) {
-        if doc["kind"] != "pptx" || self.workspace.as_deref() != doc["workspace_id"].as_str() {
+        if !matches!(doc["kind"].as_str(), Some("pptx" | "ppt")) || self.workspace.as_deref() != doc["workspace_id"].as_str() {
             return;
         }
         if self.annotation_conversion.is_some() || self.annotation_publish.is_some() {
@@ -4525,13 +4535,13 @@ impl State {
             }
         } else if !confirm_action(
             "새 PDF로 변환",
-            "현재 PPTX로 새 PDF를 만듭니다. 기존 필기 PDF는 그대로 남습니다.",
+            "현재 발표 자료로 새 PDF를 만듭니다. 기존 필기 PDF는 그대로 남습니다.",
             "새 PDF 만들기",
         ) {
             return;
         }
         if !pptx_preview::available() {
-            self.fail("PPTX 필기에는 설치된 LibreOffice가 필요합니다. PowerPoint에서 PDF로 내보낸 뒤 가져와 주세요.");
+            self.fail("발표 자료 필기에는 설치된 LibreOffice가 필요합니다. PowerPoint에서 PDF로 내보낸 뒤 가져와 주세요.");
             return;
         }
         match rpc(json!({"op":"note.read","id":doc["id"]})) {
@@ -4541,7 +4551,7 @@ impl State {
                     current,
                     force_new,
                 ));
-                self.set_status("필기용 PDF를 준비합니다… · 원본 PPTX는 유지됩니다");
+                self.set_status(&format!("필기용 PDF를 준비합니다… · 원본 {}는 유지됩니다", strv(&doc, "kind").to_uppercase()));
             }
             Err(e) => self.fail(&e),
         }
@@ -4604,7 +4614,7 @@ impl State {
         panel.setAllowsMultipleSelection(false);
         panel.setTitle(Some(&NSString::from_str("보관할 자료 선택")));
         panel.setMessage(Some(&NSString::from_str(
-            "PDF, Markdown, PNG, JPEG, HEIC, PPTX · 기존 노트를 선택하면 중복 보관하지 않습니다.",
+            "PDF, Markdown, PNG, JPEG, HEIC, PPT, PPTX · 기존 노트를 선택하면 중복 보관하지 않습니다.",
         )));
         let folderbox = view(rect(0., 0., 440., 54.));
         folderbox.addSubview(&text_label(
@@ -5414,7 +5424,7 @@ impl State {
                     return;
                 }
             }
-        } else if path.to_lowercase().ends_with(".pptx") && pptx_preview::available() {
+        } else if pptx_preview::is_slides(&path) && pptx_preview::renderer_name().is_some() {
             self.start_pptx_preview(&path);
         } else {
             match editor::preview(
@@ -6160,6 +6170,7 @@ impl State {
             .and_then(|(p, _)| p.try_result());
         if let Some(result) = preview_result {
             let (_, original) = self.preview_pending.take().unwrap();
+            let label = pptx_preview::label(&original);
             if let Some(old) = self.preview.take() {
                 editor::close_preview(&old);
                 old.removeFromSuperview();
@@ -6168,12 +6179,12 @@ impl State {
                 Ok(pdf) => (
                     pdf,
                     true,
-                    "PPTX 미리보기 · 설치된 LibreOffice로 렌더링".to_string(),
+                    format!("{label} 미리보기 · {}로 렌더링", self.slides_renderer),
                 ),
                 Err(e) => (
                     original,
                     false,
-                    format!("PPTX 렌더링 실패: {e} · 시스템 미리보기 사용, PDF 입력 권장"),
+                    format!("{label} 렌더링 실패: {e} · 시스템 미리보기 사용, PDF 입력 권장"),
                 ),
             };
             match editor::preview(&path, self.editor_scroll.frame(), None) {
@@ -6186,7 +6197,7 @@ impl State {
                 Err(e) => {
                     let p = preview_notice(
                         self.editor_scroll.frame(),
-                        &format!("PPTX 미리보기를 표시할 수 없습니다.\n{e}\nPDF로 변환해 가져오세요."),
+                        &format!("{label} 미리보기를 표시할 수 없습니다.\n{e}\nPDF로 변환해 가져오세요."),
                         20.,
                         150.,
                         120.,
@@ -7105,6 +7116,7 @@ fn main() {
             preview: None,
             preview_pending: None,
             preview_rendered: false,
+            slides_renderer: "",
             preview_editable: false,
             annotation_conversion: None,
             annotation_publish: None,

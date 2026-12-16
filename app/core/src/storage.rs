@@ -1701,8 +1701,8 @@ pub fn handle(root: &Path, request: &Value) -> Result<Value> {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !["md", "pdf", "png", "jpg", "jpeg", "heic", "pptx"].contains(&ext.as_str()) {
-                bail!("지원하지 않는 형식입니다. PDF, MD, PNG/JPEG/HEIC, PPTX를 선택해 주세요");
+            if !["md", "pdf", "png", "jpg", "jpeg", "heic", "pptx", "ppt"].contains(&ext.as_str()) {
+                bail!("지원하지 않는 형식입니다. PDF, MD, PNG/JPEG/HEIC, PPT/PPTX를 선택해 주세요");
             }
             let bytes = read_bytes(input)?;
             if ext == "md" {

@@ -316,7 +316,8 @@ fn extract_with_helper_mode(root: &Path, path: &Path, native_helper: Option<&Pat
         "pdf" => "pdf",
         "png" | "jpg" | "jpeg" | "heic" => "image",
         "pptx" => "pptx",
-        _ => bail!("지원하지 않는 형식: {ext}. PDF, MD, PNG/JPEG/HEIC, PPTX를 사용하세요."),
+        "ppt" => "ppt",
+        _ => bail!("지원하지 않는 형식: {ext}. PDF, MD, PNG/JPEG/HEIC, PPT/PPTX를 사용하세요."),
     };
     let cache_root = cache_path(root, &hash)?;
     let cache = extraction_cache_path(root, &hash, kind)?;
@@ -383,8 +384,14 @@ fn extract_with_helper_mode(root: &Path, path: &Path, native_helper: Option<&Pat
                 warnings: vec![],
             }
         }
-        "pptx" => {
-            let mut e = extract_pptx(&snapshot, &cache, &hash)?;
+        "pptx" | "ppt" => {
+            // A PPTX saved under the old extension is still a PPTX inside.
+            let mut e = if kind == "ppt" && crate::ppt::is_binary(&snapshot)? {
+                extract_ppt(&snapshot, &cache, &hash)?
+            } else {
+                extract_pptx(&snapshot, &cache, &hash)?
+            };
+            e.kind = kind.into();
             if text_only {
                 for unit in &mut e.units {
                     unit.images.clear();
@@ -652,6 +659,39 @@ fn extract_pptx(path: &Path, cache: &Path, hash: &str) -> Result<Extraction> {
     Ok(Extraction {
         input_hash: hash.into(),
         kind: "pptx".into(),
+        units,
+        warnings,
+    })
+}
+fn extract_ppt(path: &Path, cache: &Path, hash: &str) -> Result<Extraction> {
+    let mut warnings = vec!["복잡한 도형 배치는 완전히 해석하지 않습니다. 시각 구조가 중요하면 PDF로 가져오세요.".to_owned()];
+    let mut units = Vec::new();
+    for (index, slide) in (1u32..).zip(crate::ppt::read(path, 100)?) {
+        let mut images = Vec::new();
+        for (n, image) in slide.images.into_iter().enumerate() {
+            let Some((ext, mime, bytes)) = image.data else {
+                warnings.push(format!("슬라이드 {index}의 내장 이미지 일부는 분석하지 못했습니다. PDF 변환을 사용하세요."));
+                continue;
+            };
+            let output = cache.join(format!("slide-{index:04}-ppt{}.{ext}", n + 1));
+            fs::write(&output, bytes)?;
+            images.push(SourceImage {
+                path: output.to_string_lossy().into(),
+                mime: mime.into(),
+            });
+        }
+        units.push(Unit {
+            locator: Locator {
+                kind: "slide".into(),
+                index,
+            },
+            text: slide.text,
+            images,
+        });
+    }
+    Ok(Extraction {
+        input_hash: hash.into(),
+        kind: "ppt".into(),
         units,
         warnings,
     })
@@ -1678,6 +1718,30 @@ mod tests {
         assert!(e.units[1].text.contains("마지막 슬라이드"));
         assert_eq!(e.units[0].images.len(), 1);
         assert!(Path::new(&e.units[0].images[0].path).exists());
+    }
+    #[test]
+    fn binary_ppt_is_imported_and_extracted_like_pptx() {
+        let t = tempfile::tempdir().unwrap();
+        let input = t.path().join("옛 강의.PPT");
+        crate::ppt::tests::fixture(&input, 0);
+        let w = crate::storage::handle(t.path(), &json!({"op":"workspace.create","name":"과학"})).unwrap();
+        let doc = crate::storage::handle(
+            t.path(),
+            &json!({"op":"material.import","workspace_id":w["id"],"path":input}),
+        )
+        .unwrap();
+        assert_eq!(doc["kind"], "ppt");
+        let path = PathBuf::from(doc["absolute_path"].as_str().unwrap());
+        let e = extract(t.path(), &path).unwrap();
+        assert_eq!((e.kind.as_str(), e.units.len()), ("ppt", 2));
+        assert_eq!(e.units[0].locator, Locator { kind: "slide".into(), index: 1 });
+        assert!(e.units[0].text.contains("발표자 설명"));
+        assert!(Path::new(&e.units[0].images[0].path).exists());
+        assert!(extract_text_only(t.path(), &path).unwrap().units[0].images.is_empty());
+        // Neither an OLE container nor a ZIP.
+        let bad = t.path().join("bad.ppt");
+        fs::write(&bad, "not a deck").unwrap();
+        assert!(extract(t.path(), &bad).is_err());
     }
     #[test]
     fn graph_reads_and_stale_checks_do_not_create_new_originals() {

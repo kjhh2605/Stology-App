@@ -115,7 +115,11 @@ fn estimate(path: &Path, kind: &str, routing: &Value) -> Result<(usize, usize)> 
             let chars = fs::read_to_string(path)?.chars().count();
             (1, chars.div_ceil(max_chars).max(1))
         }
-        "pptx" => {
+        "ppt" if crate::ppt::is_binary(path)? => {
+            let slides = crate::ppt::slide_count(path)?;
+            (slides, slides.div_ceil(max_pages).max(1))
+        }
+        "pptx" | "ppt" => {
             let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
             let slides = (0..zip.len()).filter(|i| zip.by_index(*i).is_ok_and(|f| f.name().starts_with("ppt/slides/slide") && f.name().ends_with(".xml"))).count();
             (slides, slides.div_ceil(max_pages).max(1))
@@ -236,7 +240,7 @@ pub(crate) fn start(root: &Path, req: &Value) -> Result<Value> {
     let single = plan["single"] == true;
     anyhow::ensure!(
         plan["targets"].as_u64().unwrap_or(0) > 0 || (!single && plan["organised"].as_u64().unwrap_or(0) > 0),
-        "정리할 자료가 없습니다. 과목에 PDF·노트·이미지·PPTX 자료를 먼저 넣어 주세요."
+        "정리할 자료가 없습니다. 과목에 PDF·노트·이미지·PPT/PPTX 자료를 먼저 넣어 주세요."
     );
     let provider = plan["provider"].as_str().unwrap_or("");
     anyhow::ensure!(providers::bin(root, provider).is_some(), "{provider} 공식 CLI가 없습니다. 설정에서 먼저 연결해 주세요.");

@@ -8006,7 +8006,7 @@ pub unsafe fn preview(
             view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             Retained::into_super(Retained::into_super(view))
         }
-        "pptx" => {
+        "pptx" | "ppt" => {
             let allocated: Allocated<NSView> = msg_send![class!(QLPreviewView), alloc];
             let view: Retained<NSView> = msg_send![allocated, initWithFrame: frame, style: 0isize];
             let _: () = msg_send![&*view, setAutostarts: true];

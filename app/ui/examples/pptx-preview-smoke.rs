@@ -1,5 +1,6 @@
-//! Optional installed-LibreOffice integration check; no installation performed.
-//! cargo run --manifest-path app/ui/Cargo.toml --example pptx-preview-smoke -- <file.pptx>
+//! Slide preview conversion check with LibreOffice when installed, otherwise macOS
+//! Quick Look through the extraction helper (set STOLOGY_EXTRACTOR to a built one).
+//! cargo run --manifest-path app/ui/Cargo.toml --example pptx-preview-smoke -- <file.ppt|file.pptx>
 #[path = "../src/pptx_preview.rs"]
 mod pptx_preview;
 use std::{
@@ -20,12 +21,11 @@ fn wait(handle: &pptx_preview::Handle) -> Result<String, String> {
     }
 }
 fn main() {
-    assert!(
-        pptx_preview::available(),
-        "LibreOffice is not installed; integration test not run"
-    );
+    let renderer = pptx_preview::renderer_name()
+        .expect("neither LibreOffice nor STOLOGY_EXTRACTOR is available; integration test not run");
+    println!("Renderer: {renderer}; LibreOffice installed: {}", pptx_preview::available());
     let mut arguments = std::env::args().skip(1);
-    let input = arguments.next().expect("provide a PPTX fixture path");
+    let input = arguments.next().expect("provide a PPT or PPTX fixture path");
     // Optional artifact destination for independent rendered-slide inspection.
     let output_pdf = arguments.next();
     let original = std::fs::read(&input).unwrap();
@@ -33,7 +33,7 @@ fn main() {
     std::env::set_var("STOLOGY_DATA_DIR", data.path());
     let start = Instant::now();
     let handle = pptx_preview::start(&input);
-    let pdf = wait(&handle).expect("actual LibreOffice conversion");
+    let pdf = wait(&handle).expect("actual conversion");
     let elapsed = start.elapsed();
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
     assert!(std::path::Path::new(&pdf).starts_with(data.path().join("preview-cache")));
@@ -84,7 +84,7 @@ fn main() {
             "temporary profile remains"
         );
     }
-    println!("PASS: installed LibreOffice converted PPTX to internal PDF in {:.2}s; cache reuse/corruption repair; original unchanged; cancel/reap/temp-profile cleanup.",elapsed.as_secs_f64());
+    println!("PASS: converted slides to internal PDF in {:.2}s; cache reuse/corruption repair; original unchanged; cancel/reap/temp-profile cleanup.",elapsed.as_secs_f64());
     println!(
         "NOT TESTED: pixel fidelity of converted slides; embedded animations or complex SmartArt."
     );

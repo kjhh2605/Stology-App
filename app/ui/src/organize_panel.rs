@@ -314,7 +314,7 @@ impl Panel {
             } else if p["organised"].as_u64().unwrap_or(0) > 0 {
                 "새로 읽을 자료는 없어요 · 개념 맞추기와 잇기만 다시 해요".into()
             } else {
-                "정리할 자료가 없어요. 과목에 PDF·노트·이미지·PPTX 자료를 먼저 넣어 주세요.".into()
+                "정리할 자료가 없어요. 과목에 PDF·노트·이미지·PPT/PPTX 자료를 먼저 넣어 주세요.".into()
             }
         } else if self.loading {
             "불러오는 중…".into()

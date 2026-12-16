@@ -88,7 +88,7 @@ fn link_address(typed: &str) -> Option<String> {
         let labels: Vec<&str> = host.split('.').collect();
         // A file name has the shape of a domain; these endings are files.
         let file = labels.len() == 2 && host.len() == text.len()
-            && ["md", "txt", "pdf", "png", "jpg", "jpeg", "gif", "svg", "html", "htm", "csv", "json", "zip", "docx", "pptx", "xlsx", "hwp"]
+            && ["md", "txt", "pdf", "png", "jpg", "jpeg", "gif", "svg", "html", "htm", "csv", "json", "zip", "docx", "ppt", "pptx", "xlsx", "hwp"]
                 .contains(&labels[1].to_ascii_lowercase().as_str());
         labels.len() >= 2
             && !file

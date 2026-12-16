@@ -10,6 +10,7 @@ pub mod ontology;
 pub mod organize;
 pub mod pdf_recovery;
 mod generated_pdf;
+mod ppt;
 pub mod providers;
 pub mod screen;
 pub mod skills;

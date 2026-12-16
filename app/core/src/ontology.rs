@@ -744,7 +744,7 @@ pub(crate) fn material_states(c: &Connection, root: &Path, w: &str) -> Result<Ve
     }
     let mut out = Vec::new();
     for entry in tree["entries"].as_array().into_iter().flatten() {
-        if entry["missing"] == true || !["md", "pdf", "png", "jpeg", "heic", "pptx"].contains(&entry["kind"].as_str().unwrap_or("")) {
+        if entry["missing"] == true || !["md", "pdf", "png", "jpeg", "heic", "pptx", "ppt"].contains(&entry["kind"].as_str().unwrap_or("")) {
             continue;
         }
         let id = entry["id"].as_str().unwrap_or("");

@@ -26,6 +26,7 @@ Mermaid 11.12.2 (MIT)를 내장한다. 고정 출처·체크섬은 [런타임 �
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | 84654ace6be4444da3ff102a0a0af3b38c4df4fb | https://github.com/fitzgen/bumpalo | 없음 |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 | 9b301879f9c53ea2403d474187668fc1a46f3a1c | https://github.com/fitzgen/bumpalo | 없음 |
 | cc | 1.11.2 | MIT OR Apache-2.0 | f053f4ca6be6bdf37b7c4ae657981e0ec2fba879 | https://github.com/rust-lang/cc-rs | 없음 |
+| cfb | 0.17.0 | MIT | 53c89df54a466422fb87e37c30186b14f1eb3247 | https://github.com/mdsteele/rust-cfb | 없음 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | 8b0a2b0fc1fa3b3741b9e72895f390cf499fe36f | https://github.com/rust-lang/cfg-if | 없음 |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | 170338250e836976a211e64728ec956e45e78a39 | https://github.com/chronotope/chrono | 없음 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | 652bab0a62d87df8a974ffad2ad9f7be218a8b56 | https://github.com/servo/core-foundation-rs | 없음 |
@@ -128,6 +129,7 @@ Mermaid 11.12.2 (MIT)를 내장한다. 고정 출처·체크섬은 [런타임 �
 | wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 | c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro | 없음 |
 | wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 | c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2 | https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support | 없음 |
 | wasm-bindgen-shared | 0.2.130 | MIT OR Apache-2.0 | c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared | 없음 |
+| web-time | 1.1.0 | MIT OR Apache-2.0 | 2d200ded30bbcab66f6a4bfa277ac546685728db | https://github.com/daxpedda/web-time | 없음 |
 | winapi-util | 0.1.11 | Unlicense OR MIT | 803874c57dc1f10ecd42f7c86d9de72f53818432 | https://github.com/BurntSushi/winapi-util | 없음 |
 | windows-core | 0.62.2 | MIT OR Apache-2.0 | 32c3144490c016fe496a0aed769bce60987a2e9d | https://github.com/microsoft/windows-rs | 없음 |
 | windows-implement | 0.60.2 | MIT OR Apache-2.0 | 32c3144490c016fe496a0aed769bce60987a2e9d | https://github.com/microsoft/windows-rs | 없음 |

@@ -3,9 +3,12 @@ import Foundation
 import ImageIO
 import PDFKit
 import Vision
+import WebKit
 
 // An isolated system-framework worker. It never writes beside the source file.
 // Usage: stology-extract [--text-only] <source path> <dedicated cache directory>
+//        stology-extract --pages <PDF>
+//        stology-extract --slides <PPT or PPTX> <dedicated work directory> <output PDF>
 // stdout is one JSON object; all failures go to stderr with a nonzero exit code.
 struct ExtractionFailure: Error, CustomStringConvertible {
     let description: String
@@ -394,6 +397,117 @@ func extract(source: URL, output: URL, textOnly: Bool) throws -> [String: Any] {
     return ["kind": "image", "units": units]
 }
 
+/// Turns a presentation into a PDF with one page per slide. Quick Look lays the
+/// slides out as HTML; its own viewer shows them one at a time in another
+/// process, so the app displays this PDF in its scrolling PDF view instead.
+final class SlideRenderer: NSObject, WKNavigationDelegate {
+    private let web: WKWebView
+    private let output: URL
+    private var failure: Error?
+    private var finished = false
+
+    private init(output: URL) {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        // Document content never runs scripts; only the geometry query below does.
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        web = WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
+        self.output = output
+        super.init()
+        web.navigationDelegate = self
+    }
+
+    static func render(source: URL, work: URL, output: URL) throws {
+        // Plain posix_spawn keeps qlmanage in this process group, so cancelling
+        // the conversion stops both. Foundation's Process may start a new group.
+        var arguments = ["/usr/bin/qlmanage", "-o", work.path, "-p", source.path].map { strdup($0) } + [nil]
+        defer { arguments.forEach { free($0) } }
+        var child: pid_t = 0
+        guard posix_spawn(&child, "/usr/bin/qlmanage", nil, nil, &arguments, environ) == 0 else {
+            throw ExtractionFailure("macOS 변환 도구를 실행하지 못했습니다.")
+        }
+        while waitpid(child, nil, 0) == -1 && errno == EINTR {}
+        let folder = work.appendingPathComponent(source.lastPathComponent + ".qlpreview", isDirectory: true)
+        let page = folder.appendingPathComponent("Preview.html")
+        guard FileManager.default.fileExists(atPath: page.path) else {
+            throw ExtractionFailure("macOS가 이 발표 자료를 변환하지 못했습니다.")
+        }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let renderer = SlideRenderer(output: output)
+        // A slide can link remote pictures. Opening it must not contact anyone.
+        let offline = #"""
+        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^file:"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}}]
+        """#
+        guard let rules = WKContentRuleListStore(url: work) else {
+            throw ExtractionFailure("발표 자료 변환을 준비할 수 없습니다.")
+        }
+        rules.compileContentRuleList(forIdentifier: "offline", encodedContentRuleList: offline) { list, error in
+            guard let list else {
+                renderer.finish(error ?? ExtractionFailure("발표 자료 변환을 준비할 수 없습니다."))
+                return
+            }
+            renderer.web.configuration.userContentController.add(list)
+            renderer.web.loadFileURL(page, allowingReadAccessTo: folder)
+        }
+        while !renderer.finished {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        }
+        if let failure = renderer.failure { throw failure }
+    }
+
+    private func finish(_ error: Error? = nil) {
+        failure = error
+        finished = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in
+            do {
+                try await writePages()
+                finish()
+            } catch {
+                finish(error)
+            }
+        }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(error) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(error) }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(ExtractionFailure("발표 자료 변환이 중단되었습니다."))
+    }
+
+    @MainActor private func writePages() async throws {
+        // Drop the gap and shadow Quick Look draws around each slide.
+        let query = """
+        const style = document.createElement('style');
+        style.textContent = 'body{margin:0!important;background:#fff!important}'
+            + 'div.slide{margin:0!important;box-shadow:none!important;-webkit-box-shadow:none!important}'
+            + 'div.loading-slide{display:none!important}';
+        document.head.appendChild(style);
+        return Array.from(document.querySelectorAll('div.slide')).map(slide => {
+            const r = slide.getBoundingClientRect();
+            return [r.left + scrollX, r.top + scrollY, r.width, r.height];
+        });
+        """
+        let value = try await web.callAsyncJavaScript(query, arguments: [:], contentWorld: .defaultClient)
+        let slides = (value as? [[Double]] ?? []).filter { $0.count == 4 && $0[2] >= 1 && $0[3] >= 1 }
+        guard !slides.isEmpty else { throw ExtractionFailure("표시할 슬라이드가 없습니다.") }
+        let result = PDFDocument()
+        for slide in slides {
+            let configuration = WKPDFConfiguration()
+            configuration.rect = CGRect(x: slide[0], y: slide[1], width: slide[2], height: slide[3])
+            let data = try await web.pdf(configuration: configuration)
+            guard let page = PDFDocument(data: data)?.page(at: 0) else {
+                throw ExtractionFailure("슬라이드를 PDF로 만들지 못했습니다.")
+            }
+            result.insert(page, at: result.pageCount)
+        }
+        guard result.write(to: output) else { throw ExtractionFailure("변환 PDF를 저장하지 못했습니다.") }
+    }
+}
+
 do {
     let args = CommandLine.arguments
     // `--pages <PDF>` only counts pages, so a run can be planned before extraction.
@@ -402,6 +516,13 @@ do {
             throw ExtractionFailure("PDF를 열 수 없습니다.")
         }
         print(document.pageCount)
+        exit(0)
+    }
+    if args.count == 5, args[1] == "--slides" {
+        try SlideRenderer.render(
+            source: URL(fileURLWithPath: args[2]),
+            work: URL(fileURLWithPath: args[3], isDirectory: true),
+            output: URL(fileURLWithPath: args[4]))
         exit(0)
     }
     let textOnly: Bool

@@ -167,10 +167,13 @@ unsafe fn analysis_indicator(mark: &Mark) -> Retained<NSView> {
     view
 }
 const ANALYSIS_INDICATOR: &str = "analysis-indicator";
+fn is_slides(document: &Value) -> bool {
+    matches!(document["kind"].as_str(), Some("pptx" | "ppt"))
+}
 fn supports_analysis(document: &Value) -> bool {
     matches!(
         document["kind"].as_str(),
-        Some("md" | "pdf" | "pptx" | "png" | "jpg" | "jpeg" | "heic")
+        Some("md" | "pdf" | "pptx" | "ppt" | "png" | "jpg" | "jpeg" | "heic")
     )
 }
 fn analysis_enabled(document: &Value, busy: bool) -> bool {
@@ -708,14 +711,14 @@ define_class!(
         #[unsafe(method(annotateDocument:))]
         fn annotate(&self, _sender: Option<&AnyObject>) {
             EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Open(_))));
-            if let Some(d) = self.ivars().context_document.borrow().clone().filter(|d| d["kind"] == "pptx" && d["missing"] != true) {
+            if let Some(d) = self.ivars().context_document.borrow().clone().filter(|d| is_slides(d) && d["missing"] != true) {
                 enqueue(Event::Annotate(d));
             }
         }
         #[unsafe(method(reconvertDocument:))]
         fn reconvert(&self, _sender: Option<&AnyObject>) {
             EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Open(_))));
-            if let Some(d) = self.ivars().context_document.borrow().clone().filter(|d| d["kind"] == "pptx" && d["missing"] != true) {
+            if let Some(d) = self.ivars().context_document.borrow().clone().filter(|d| is_slides(d) && d["missing"] != true) {
                 enqueue(Event::Reconvert(d));
             }
         }
@@ -968,7 +971,7 @@ impl DocumentTree {
                 reread.setEnabled(reread_enabled(&d, self.ivars().analysis_busy.get()));
                 menu.addItem(&reread);
             }
-            if d["kind"] == "pptx" {
+            if is_slides(&d) {
                 let annotate = NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm()),
                     &NSString::from_str("PDF로 필기"),
@@ -1485,7 +1488,7 @@ mod tests {
 
     #[test]
     fn analysis_menu_gates_all_supported_files_consistently() {
-        for kind in ["md", "pdf", "pptx", "png", "jpg", "jpeg", "heic"] {
+        for kind in ["md", "pdf", "pptx", "ppt", "png", "jpg", "jpeg", "heic"] {
             let mut document = json!({"kind":kind, "analysis_state":"unanalysed"});
             assert!(analysis_enabled(&document, false), "{kind}");
             assert!(!analysis_enabled(&document, true), "busy {kind}");
@@ -1500,7 +1503,7 @@ mod tests {
             assert!(!analysis_enabled(&document, false), "missing {kind}");
         }
         assert!(!analysis_enabled(&json!({"kind":"draft"}), false));
-        assert!(!analysis_enabled(&json!({"kind":"ppt"}), false));
+        assert!(!analysis_enabled(&json!({"kind":"key"}), false));
     }
 
     #[test]
