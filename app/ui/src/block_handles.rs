@@ -104,7 +104,7 @@ impl MarkdownEditor {
         // Lay out only the visible viewport (+ margin) rather than the entire document.
         let laid_out_range = if let Some(manager) = self.textLayoutManager() {
             if let Some(content) = manager.textContentManager() {
-                ensure_viewport_layout(self, &manager, &content, &[])
+                ensure_viewport_layout(self, &manager, &content, &[], &[])
             } else {
                 None
             }

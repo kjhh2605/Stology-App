@@ -4584,16 +4584,35 @@ unsafe fn visible_container_bounds(text: &NSTextView) -> NSRect {
     }
 }
 
+/// Lines touched one after another are laid out together, up to about this
+/// many characters: asking for each line costs more than laying it out.
+const TOUCHED_RUN: usize = 1024;
+
 /// Lay out only the visible viewport bounds (+ margin) and any `extra_ranges`
 /// (edited / selection / terminal / side-column ranges). Returns the laid-out
 /// UTF-16 range `(start, end)` covered by the viewport bounds.
+///
+/// `touched` are the runs of lines, in order, whose layout a pass has just thrown
+/// away. One above the viewport has no height until it is laid out again, and
+/// everything below it would be placed too high: what is drawn over the text
+/// would stay there once TextKit gives the line its height back.
 unsafe fn ensure_viewport_layout(
     text: &NSTextView,
     manager: &NSTextLayoutManager,
     content: &NSTextContentManager,
+    touched: &[NSRange],
     extra_ranges: &[NSRange],
 ) -> Option<(usize, usize)> {
     let bounds = visible_container_bounds(text);
+    let bottom = text.textContainerOrigin().y + bounds.origin.y + bounds.size.height;
+    for &run in touched {
+        ensure_utf16_range_layout(manager, content, run);
+        // Lines from here on are below what is seen, and stay for later.
+        let last = (run.location + run.length).saturating_sub(1);
+        if laid_out_fragment_rect(text, last).is_some_and(|frame| frame.origin.y > bottom) {
+            break;
+        }
+    }
     manager.ensureLayoutForBounds(bounds);
     let doc = content.documentRange();
     let doc_len = content.offsetFromLocation_toLocation(&doc.location(), &doc.endLocation()).max(0) as usize;
@@ -5164,8 +5183,10 @@ unsafe fn render_key(text: &NSTextView, source: &str) -> RenderKey {
 /// Copy the styled attributes onto the note, touching only the lines whose
 /// attributes differ. TextKit lays out again whatever a storage edit covers,
 /// even when the values are the same, so an untouched line keeps its layout.
-unsafe fn apply_styles(live: &NSTextStorage, styled: &objc2_foundation::NSMutableAttributedString, source: &str) {
-    apply_styles_in_range(live, styled, source, 0..source.len(), 0);
+/// Returns the runs of lines that were touched, in order: they have no layout
+/// now.
+unsafe fn apply_styles(live: &NSTextStorage, styled: &objc2_foundation::NSMutableAttributedString, source: &str) -> Vec<NSRange> {
+    apply_styles_in_range(live, styled, source, 0..source.len(), 0)
 }
 
 unsafe fn apply_styles_in_range(
@@ -5174,9 +5195,10 @@ unsafe fn apply_styles_in_range(
     source: &str,
     byte_range: Range<usize>,
     base_utf16: usize,
-) {
+) -> Vec<NSRange> {
+    let mut touched: Vec<NSRange> = Vec::new();
     if base_utf16 == 0 && live.length() != styled.length() {
-        return;
+        return touched;
     }
     let (end_room, parting) = (end_room_key(), parting_key());
     let keys = [
@@ -5216,6 +5238,19 @@ unsafe fn apply_styles_in_range(
         offset += line.len();
         let mut same = matches(styled, base_utf16, range);
         if !same {
+            // A paragraph has one style, that of its first character: the
+            // note's storage spreads it over the line by itself. A style set
+            // on a part of a line, as on the link of an image and not on the
+            // line break after it, would differ from the note on every pass.
+            let own = NSRange::new(range.location - base_utf16, range.length);
+            let mut reach = NSRange::new(0, 0);
+            let first: Option<Retained<AnyObject>> = msg_send![styled, attribute:NSParagraphStyleAttributeName, atIndex:own.location, longestEffectiveRange:&mut reach, inRange:own];
+            if let Some(first) = first.filter(|_| reach.length < own.length) {
+                styled.addAttribute_value_range(NSParagraphStyleAttributeName, &first, own);
+                same = matches(styled, base_utf16, range);
+            }
+        }
+        if !same {
             // The note's storage substitutes fonts for characters its font
             // lacks, some time after an edit. A line it has already fixed is
             // unchanged too; what gets applied stays the unfixed style.
@@ -5235,6 +5270,10 @@ unsafe fn apply_styles_in_range(
             live.beginEditing();
         }
         RESTYLED_LINES.with(|lines| lines.set(lines.get() + 1));
+        match touched.last_mut() {
+            Some(run) if run.location + run.length == range.location && run.length < TOUCHED_RUN => run.length += range.length,
+            _ => touched.push(range),
+        }
         // Clear old presentation, including links and the negative spacing
         // on hidden heading markers that have become ordinary text.
         for key in keys {
@@ -5253,6 +5292,7 @@ unsafe fn apply_styles_in_range(
     if editing {
         live.endEditing();
     }
+    touched
 }
 
 /// A drag changes only the presentation. Keep all source ranges anchored to the
@@ -6162,6 +6202,7 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
     });
 
     let mut terminal = None;
+    let mut touched: Vec<NSRange> = Vec::new();
     let quote_gaps = markdown_shortcuts::quote_gaps(source, blocks);
     if !skip_storage_restyle {
         // Style a detached copy; only the lines that come out different are
@@ -6502,11 +6543,11 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
         settle_end_blank(&storage, &string, &body_paragraph(), caret_below);
     }
     if !composing {
-        if localized_range.is_some() {
-            apply_styles_in_range(&live, &storage, source, active_range.clone(), 0);
+        touched = if localized_range.is_some() {
+            apply_styles_in_range(&live, &storage, source, active_range.clone(), 0)
         } else {
-            apply_styles(&live, &storage, source);
-        }
+            apply_styles(&live, &storage, source)
+        };
     }
     // Later corrections depend on the laid-out note and go straight to it.
     if !composing {
@@ -6540,7 +6581,7 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
     }
     let vp_range: Option<(usize, usize)> = if let Some(manager) = text.textLayoutManager() {
         if let Some(content) = manager.textContentManager() {
-            let mut vp = ensure_viewport_layout(text, &manager, &content, &extra_ranges);
+            let mut vp = ensure_viewport_layout(text, &manager, &content, &touched, &extra_ranges);
             if let Some((anchor, spacing, separator)) = terminal.filter(|_| !composing) {
                 // The caret line hangs below the hidden separator. Take what
                 // it stands lower than a typed line would out of the room, so
@@ -6602,7 +6643,7 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
             }
             if !held_open.is_empty() {
                 let held_ranges: Vec<NSRange> = held_open.iter().map(|(r, _)| offsets.utf16_range(r.clone())).collect();
-                vp = ensure_viewport_layout(text, &manager, &content, &held_ranges);
+                vp = ensure_viewport_layout(text, &manager, &content, &held_ranges, &held_ranges);
             }
             vp
         } else {

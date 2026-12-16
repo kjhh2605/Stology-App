@@ -1,5 +1,6 @@
 //! Track 4 regression checks for viewport scroll observer, InlineImage disk
-//! replacement/deletion, and selected InlineImage reuse.
+//! replacement/deletion, selected InlineImage reuse, and the place of images
+//! above the line being written at the end of a note.
 //!
 //! Run:
 //!   cargo run --locked --manifest-path app/ui/Cargo.toml --example track4-regressions-smoke
@@ -189,6 +190,84 @@ unsafe fn check_selected_image_reuse(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+unsafe fn spin(seconds: f64) {
+    objc2_foundation::NSRunLoop::currentRunLoop()
+        .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(seconds));
+}
+
+unsafe fn image_frames(text: &NSTextView) -> Vec<[i64; 4]> {
+    let mut frames: Vec<_> = inline_images(text)
+        .iter()
+        .map(|v| v.frame())
+        .map(|f| [f.origin.y, f.origin.x, f.size.width, f.size.height].map(|n| n.round() as i64))
+        .collect();
+    frames.sort();
+    frames
+}
+
+/// Typing on the last line of a note, with images scrolled off above it,
+/// leaves every image, the height of the note and the scroll where they were,
+/// and restyles no more than the lines around the caret.
+unsafe fn check_images_stay_while_typing_at_end(dir: &Path) -> Result<(), String> {
+    for (name, width, height) in [("a", 1344, 630), ("b", 622, 610), ("c", 560, 606), ("d", 618, 268)] {
+        std::fs::write(dir.join(format!("{name}.png")), make_png(width, height, [40, 44, 52, 255])).unwrap();
+    }
+    let blocks = "### 문제 상황\n본문\n### 대안\n\
+        ![이미지](<a.png> \"stology:width=672;x=0.000;wrap=0\")\n\n\
+        ![이미지](<b.png> \"stology:width=311;x=0.000;wrap=1\")\n\n\
+        ![이미지](<c.png> \"stology:width=280;x=1.000;wrap=1\")\n\n\
+        비용 비교\n![이미지](<d.png> \"stology:width=309;x=0.000;wrap=0\")\n\n\n\n---\n### 정책\n* 항목";
+    let in_sentence = "머리\n\n앞 ![이미지](<a.png> \"stology:width=672\") 뒤\n\n\
+        ![이미지](<d.png> \"stology:width=309;x=0.000;wrap=0\")\n\n하나\n\n둘\n\n셋\n\n넷\n\n다섯\n\n여섯\n\n끝";
+    // Text beside an image: its last line holds room open on every pass.
+    let beside = "![이미지](<a.png> \"stology:width=311;x=0.000;wrap=1\")\n\n옆 글\n\n\
+        ![이미지](<b.png> \"stology:width=311;x=0.000;wrap=1\")\n\n옆 글\n\n\
+        ![이미지](<d.png> \"stology:width=309;x=0.000;wrap=0\")\n\n하나\n\n둘\n\n셋\n\n끝";
+    let none = objc2_foundation::NSRange::new(objc2_foundation::NSNotFound as usize, 0);
+    for (name, doc, most) in [("blocks", blocks, Some(4)), ("in_sentence", in_sentence, Some(4)), ("beside", beside, None)] {
+        for height in [740.0, 600.0, 400.0] {
+            for composing in [false, true] {
+                let at = format!("{name} {height} composing={composing}");
+                let (_w, scroll, text) = make_window_editor(780.0, height);
+                text.setString(&NSString::from_str(doc));
+                editor::style_with_base(&text, Some(dir));
+                spin(0.05);
+                let end = objc2_foundation::NSRange::new(text.string().length(), 0);
+                text.setSelectedRange(end);
+                text.scrollRangeToVisible(end);
+                spin(0.05);
+                editor::style_if_changed(&text, Some(dir));
+                let seen = |text: &NSTextView| (text.frame().size.height.round(), scroll.contentView().bounds().origin.y.round());
+                let (frames, place) = (image_frames(&text), seen(&text));
+                if frames.is_empty() {
+                    return Err(format!("{at}: no image drawn before typing"));
+                }
+                for n in 1..=3 {
+                    if composing {
+                        for part in ["ㅎ", "하", "한"] {
+                            let _: () = msg_send![&*text, setMarkedText: &*NSString::from_str(part), selectedRange: objc2_foundation::NSRange::new(1, 0), replacementRange: none];
+                        }
+                    }
+                    let _ = editor::take_restyled_lines();
+                    let typed = NSString::from_str(if composing { "한" } else { "a" });
+                    let _: () = msg_send![&*text, insertText: &*typed, replacementRange: none];
+                    let lines = editor::take_restyled_lines();
+                    spin(0.05);
+                    editor::style_if_changed(&text, Some(dir));
+                    let now = (image_frames(&text), seen(&text));
+                    if now != (frames.clone(), place) {
+                        return Err(format!("{at}: key {n} moved the note: {frames:?} {place:?} -> {now:?}"));
+                    }
+                    if most.is_some_and(|most| lines > most) {
+                        return Err(format!("{at}: key {n} restyled {lines} lines"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     unsafe {
         let mtm = MainThreadMarker::new().unwrap();
@@ -203,6 +282,7 @@ fn main() {
             ("scroll_observer_fires", check_scroll_observer_fires(temp_dir.path())),
             ("image_file_replace_and_delete", check_image_file_replace_and_delete(temp_dir.path())),
             ("selected_image_reuse", check_selected_image_reuse(temp_dir.path())),
+            ("images_stay_while_typing_at_end", check_images_stay_while_typing_at_end(temp_dir.path())),
         ];
         let mut failed = 0usize;
         for (name, res) in checks {
