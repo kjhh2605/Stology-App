@@ -29,10 +29,10 @@ pub fn set_relayout_hook(hook: fn()) {
 }
 
 fn notify_relayout() {
-    if let Ok(guard) = RELAYOUT_HOOK.lock() {
-        if let Some(hook) = *guard {
-            hook();
-        }
+    // Copy the hook out first: it may re-enter and ask for another relayout.
+    let hook = RELAYOUT_HOOK.lock().ok().and_then(|guard| *guard);
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

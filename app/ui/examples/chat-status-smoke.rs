@@ -24,7 +24,32 @@ mod chat_rich_text {
         pub unsafe fn new() -> Self {
             Self { view: view(NSRect::ZERO), ready: false, height: 0. }
         }
-        pub unsafe fn update(&mut self, _: &str, _: bool) -> bool {
+        pub unsafe fn update_with(&mut self, _: &str, _: bool, _: Option<(&mut DiagramRenderer, Option<&NSView>)>, _: f64) -> bool {
+            false
+        }
+        pub unsafe fn poll_diagrams(&mut self, _: &mut DiagramRenderer, _: Option<&NSView>) -> bool {
+            false
+        }
+        pub fn intrinsic_width(&self) -> f64 {
+            0.
+        }
+        pub unsafe fn relayout_for_width(&mut self, _: f64) -> bool {
+            false
+        }
+        pub fn apply_theme(&mut self, _: Option<(&mut DiagramRenderer, Option<&NSView>)>) {}
+    }
+    pub struct DiagramRenderer;
+    impl DiagramRenderer {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn has_web_view(&self) -> bool {
+            false
+        }
+        pub fn mermaid_loaded(&self) -> bool {
+            false
+        }
+        pub fn take_ready(&self) -> bool {
             false
         }
         pub fn apply_theme(&self) {}
