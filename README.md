@@ -30,7 +30,7 @@
 | Markdown          | 편집, 분석                       |
 | PDF               | 필기, 분석                       |
 | PNG · JPEG · HEIC | 미리보기, 분석                     |
-| PPT · PPTX        | 미리보기, 분석                     |
+| PPT · PPTX        | 미리보기, PDF로 바꿔 필기, 분석         |
 
 ## 라이선스
 

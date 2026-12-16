@@ -43,7 +43,7 @@ Apple Silicon Mac, Xcode Command Line Tools, Rust/Cargo와 Stology 팀의 Develo
 
 기본 데이터는 `~/Library/Application Support/Stology Local/`에 있다. `workspaces/<과목 ID>/files/`에 실제 MD·원본, `storage.sqlite`에 문서 메타데이터·초안, `versions/`에 분석용 불변 원본을 보관한다. 그래프와 작업 기록은 같은 앱 전용 저장소의 별도 내부 데이터다. 원본과 SQLite를 함께 보존하려면 앱과 분석을 종료한 뒤 저장소 전체를 백업한다. 내보내기 UI가 있다는 뜻은 아니다.
 
-PPT·PPTX는 내부 캐시 PDF로 변환해 PDF와 같은 화면에서 스크롤하며 본다. LibreOffice가 이미 설치되어 있으면 그것으로, 없으면 macOS Quick Look 변환 결과로 만든다. LibreOffice는 앱에 포함하거나 자동 설치하지 않는다. 변환이 실패하면 시스템 미리보기로 열고 PDF 내보내기 입력을 안내한다. 원본은 보존한다.
+PPT·PPTX는 내부 캐시 PDF로 변환해 PDF와 같은 화면에서 스크롤하며 본다. macOS Quick Look 변환 결과를 앱의 추출 헬퍼가 PDF로 만들며 다른 프로그램을 설치할 필요가 없다. `PDF로 필기`도 같은 변환을 쓴다. 숨긴 슬라이드는 PDF에 넣지 않는다. 변환이 실패하면 시스템 미리보기로 열고 PDF 내보내기 입력을 안내한다. 원본은 보존한다.
 
 개발·QA에서는 `STOLOGY_DATA_DIR` 환경변수로 데이터 위치를 분리할 수 있다. 삭제 시험에 개인 원본을 쓰지 않는다. 삭제 대상은 확인 후 휴지통으로 이동한다. 분석된 MD를 편집해도 과거 근거 버전은 따로 보존하며 재분석은 명시적으로 요청한다.
 

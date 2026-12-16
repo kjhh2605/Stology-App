@@ -661,7 +661,6 @@ struct State {
     preview_pending: Option<(pptx_preview::Handle, String)>,
     preview_rendered: bool,
     /// Name of the tool the open slide preview was rendered with.
-    slides_renderer: &'static str,
     preview_editable: bool,
     annotation_conversion: Option<(pptx_preview::Handle, Value, bool)>,
     annotation_publish: Option<mpsc::Receiver<Result<Value, String>>>,
@@ -2803,12 +2802,12 @@ impl State {
         }
         if self.preview_rendered && self.map.is_none() {
             self.subtitle.setStringValue(&NSString::from_str(
-                &format!("{} 미리보기 · {}로 렌더링 · 원본 보관됨", self.slides_label(), self.slides_renderer),
+                &format!("{} 변환 미리보기 · 원본 보관됨", self.slides_label()),
             ));
         }
         if self.preview_pending.is_some() && self.map.is_none() {
             self.subtitle.setStringValue(&NSString::from_str(
-                &format!("{} 미리보기 준비 중 · {}로 렌더링", self.slides_label(), self.slides_renderer),
+                &format!("{} 변환 미리보기 준비 중", self.slides_label()),
             ));
         }
         if self.map.is_none() {
@@ -3135,9 +3134,8 @@ impl State {
         pptx_preview::label(&path)
     }
     unsafe fn start_pptx_preview(&mut self, path: &str) {
-        self.slides_renderer = pptx_preview::renderer_name().unwrap_or_default();
         let placeholder = view(self.editor_scroll.frame());
-        let label=text_label(&format!("{} 미리보기를 준비하고 있습니다.\n\n{}로 슬라이드를 렌더링합니다.\n원본은 그대로 보관됩니다.\n다른 자료를 선택하면 준비를 취소합니다.", pptx_preview::label(path), self.slides_renderer),rect(28.,placeholder.frame().size.height-200.,placeholder.frame().size.width-56.,160.),14.,false);
+        let label=text_label(&format!("{} 미리보기를 준비하고 있습니다.\n\n슬라이드를 PDF로 변환해 보여 줍니다.\n원본은 그대로 보관됩니다.\n다른 자료를 선택하면 준비를 취소합니다.", pptx_preview::label(path)),rect(28.,placeholder.frame().size.height-200.,placeholder.frame().size.width-56.,160.),14.,false);
         label.setMaximumNumberOfLines(9);
         label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         placeholder.addSubview(&label);
@@ -3145,7 +3143,7 @@ impl State {
         self.center.addSubview(&placeholder);
         self.preview = Some(placeholder);
         self.preview_pending = Some((pptx_preview::start(path), path.to_string()));
-        self.set_status(&format!("{} 렌더링 중 · 원본 보존", pptx_preview::label(path)));
+        self.set_status(&format!("{} 변환 중 · 원본 보존", pptx_preview::label(path)));
     }
     unsafe fn hide_preview(&mut self) {
         if let Some((p, _)) = self.preview_pending.take() {
@@ -3426,7 +3424,7 @@ impl State {
                     self.clear_undo();
                     editor::style(&self.text);
                     let path = strv(&doc, "absolute_path");
-                    if matches!(kind.as_str(), "pptx" | "ppt") && pptx_preview::renderer_name().is_some() {
+                    if matches!(kind.as_str(), "pptx" | "ppt") && pptx_preview::available() {
                         self.start_pptx_preview(&path);
                     } else {
                         let preview = if kind == "pdf" {
@@ -4541,7 +4539,7 @@ impl State {
             return;
         }
         if !pptx_preview::available() {
-            self.fail("발표 자료 필기에는 설치된 LibreOffice가 필요합니다. PowerPoint에서 PDF로 내보낸 뒤 가져와 주세요.");
+            self.fail("발표 자료 변환 도구를 찾을 수 없습니다. 앱을 다시 설치하거나 PDF로 내보낸 뒤 가져와 주세요.");
             return;
         }
         match rpc(json!({"op":"note.read","id":doc["id"]})) {
@@ -5424,7 +5422,7 @@ impl State {
                     return;
                 }
             }
-        } else if pptx_preview::is_slides(&path) && pptx_preview::renderer_name().is_some() {
+        } else if pptx_preview::is_slides(&path) && pptx_preview::available() {
             self.start_pptx_preview(&path);
         } else {
             match editor::preview(
@@ -6179,12 +6177,12 @@ impl State {
                 Ok(pdf) => (
                     pdf,
                     true,
-                    format!("{label} 미리보기 · {}로 렌더링", self.slides_renderer),
+                    format!("{label} 변환 미리보기"),
                 ),
                 Err(e) => (
                     original,
                     false,
-                    format!("{label} 렌더링 실패: {e} · 시스템 미리보기 사용, PDF 입력 권장"),
+                    format!("{label} 변환 실패: {e} · 시스템 미리보기 사용, PDF 입력 권장"),
                 ),
             };
             match editor::preview(&path, self.editor_scroll.frame(), None) {
@@ -7116,7 +7114,6 @@ fn main() {
             preview: None,
             preview_pending: None,
             preview_rendered: false,
-            slides_renderer: "",
             preview_editable: false,
             annotation_conversion: None,
             annotation_publish: None,

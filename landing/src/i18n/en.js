@@ -50,7 +50,7 @@ export default {
         { scene: 'pdf-annotate', t: 'PDF markup', d: 'Highlighter, pen, notes, and boxes. Saved straight into the same PDF.' },
         { scene: 'pptx', t: 'Slides too', d: 'Turn a PPTX deck into a PDF for markup. The original deck stays as it was.' },
       ],
-      note: 'PPTX markup converts slides with LibreOffice installed on your Mac.',
+      note: 'Slides convert to PDF inside the app. No other software needed.',
     },
     {
       id: 'ask', num: '02', label: 'Ask', cat: 'ask',
@@ -195,7 +195,7 @@ export default {
     'p-edit': ['Edit a note', 'Double-click a note to rewrite it. Edits save into the same PDF.', 'PDF'],
     'p-delete': ['Delete many', 'Pick several marks and press Delete. ⌘Z brings them back.', 'PDF'],
     'p-undo': ['Undo markup', '⌘Z undoes markup, ⌘⇧Z redoes it.', 'PDF'],
-    'p-pptx': ['PPTX markup', 'Right-click a deck and choose “PDF로 필기” to make a PDF for markup. The PPTX stays as it was (needs LibreOffice).', 'File right-click'],
+    'p-pptx': ['PPTX markup', 'Right-click a deck and choose “PDF로 필기” to make a PDF for markup. The PPTX stays as it was.', 'File right-click'],
     'p-share': ['Share PDF', '“PDF 공유…” in the File menu saves the latest markup, then shares.', 'File menu'],
     'p-analyze': ['Analyze a file', 'Right-click a file and choose “분석”. The app shows what will be sent, and where, before starting.', 'File right-click'],
     'a-blocks': ['Attach blocks', 'Pick blocks in a note and press ⌘L. Only those blocks join your question.', 'Notes → study helper'],

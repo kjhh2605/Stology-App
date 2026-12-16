@@ -245,7 +245,7 @@ export const UI = Object.freeze({
     preparing: '필기용 PDF를 준비합니다… · 원본 PPTX는 유지됩니다',
     storing: '같은 폴더에 필기용 PDF를 보관합니다…',
     done: '필기용 PDF를 만들었습니다 · 분석은 파일 메뉴에서 요청하세요',
-    status: 'PPTX 미리보기 · 설치된 LibreOffice로 렌더링 · 원본 보관됨',
+    status: 'PPTX 변환 미리보기 · 원본 보관됨',
   },
   share: {
     saving: '최신 필기 저장 후 PDF를 공유합니다…',

@@ -1,5 +1,5 @@
-//! Slide preview conversion check with LibreOffice when installed, otherwise macOS
-//! Quick Look through the extraction helper (set STOLOGY_EXTRACTOR to a built one).
+//! Slide preview conversion check through the extraction helper (set
+//! STOLOGY_EXTRACTOR to a built one).
 //! cargo run --manifest-path app/ui/Cargo.toml --example pptx-preview-smoke -- <file.ppt|file.pptx>
 #[path = "../src/pptx_preview.rs"]
 mod pptx_preview;
@@ -21,9 +21,7 @@ fn wait(handle: &pptx_preview::Handle) -> Result<String, String> {
     }
 }
 fn main() {
-    let renderer = pptx_preview::renderer_name()
-        .expect("neither LibreOffice nor STOLOGY_EXTRACTOR is available; integration test not run");
-    println!("Renderer: {renderer}; LibreOffice installed: {}", pptx_preview::available());
+    assert!(pptx_preview::available(), "STOLOGY_EXTRACTOR is not set; integration test not run");
     let mut arguments = std::env::args().skip(1);
     let input = arguments.next().expect("provide a PPT or PPTX fixture path");
     // Optional artifact destination for independent rendered-slide inspection.

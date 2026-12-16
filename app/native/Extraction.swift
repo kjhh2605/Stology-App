@@ -484,8 +484,26 @@ final class SlideRenderer: NSObject, WKNavigationDelegate {
         const style = document.createElement('style');
         style.textContent = 'body{margin:0!important;background:#fff!important}'
             + 'div.slide{margin:0!important;box-shadow:none!important;-webkit-box-shadow:none!important}'
-            + 'div.loading-slide{display:none!important}';
+            + 'div.loading-slide{display:none!important}'
+            + '*{font-synthesis-weight:none!important}';
         document.head.appendChild(style);
+        // Fonts missing on this Mac (Calibri, Malgun Gothic) would fall back to a
+        // Korean serif face without a bold. WebKit fakes that bold by drawing the
+        // text four times, which repeats it when selected or extracted, so bold
+        // Korean uses a face that has one. Quick Look also writes empty names.
+        const named = element => {
+            for (let e = element; e; e = e.parentElement) {
+                const family = getComputedStyle(e).fontFamily.replace(/^(""|'')(, *)?/, '');
+                if (family) return family;
+            }
+            return 'Arial';
+        };
+        const serif = /batang|바탕|myeongjo|myungjo|명조|gungsuh|궁서|times|georgia|garamond|cambria/i;
+        const fonts = Array.from(document.body.querySelectorAll('*')).map(e => [e, named(e), getComputedStyle(e).fontWeight >= 600]);
+        for (const [element, family, bold] of fonts) {
+            element.style.fontFamily = family + (serif.test(family)
+                ? ', "Times New Roman", ' + (bold ? '"Apple SD Gothic Neo", serif' : 'AppleMyungjo, serif') : ', Arial, "Apple SD Gothic Neo", sans-serif');
+        }
         return Array.from(document.querySelectorAll('div.slide')).map(slide => {
             const r = slide.getBoundingClientRect();
             return [r.left + scrollX, r.top + scrollY, r.width, r.height];

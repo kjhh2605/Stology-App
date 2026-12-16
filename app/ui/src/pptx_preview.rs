@@ -1,9 +1,9 @@
 //! Renders a presentation to an internal PDF for the app's own PDF view. Quick
 //! Look's embedded viewer flips one slide at a time in another process: the wheel
 //! does not scroll through the deck and its scroller fades out mid-drag.
-//! An installed, non-bundled LibreOffice is preferred; otherwise the extraction
-//! helper converts macOS's Quick Look output. Work is off the AppKit thread;
-//! originals never change.
+//! The extraction helper converts macOS's Quick Look output, so nothing else has to
+//! be installed. PDF annotation copies are made the same way. Work is off the
+//! AppKit thread; originals never change.
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -41,12 +41,12 @@ unsafe extern "C" {
     fn CGPDFDocumentRelease(document: *mut std::ffi::c_void);
 }
 
-// Bump when the renderer environment changes; previews made with older font
-// discovery rules must never be reused merely because the PPTX bytes match.
-const RENDERER_CONFIG_VERSION: &str = "libreoffice-pdf-v2-private-macos-fontconfig";
-const QUICK_LOOK_CONFIG_VERSION: &str = "quicklook-pdf-v1";
+// Bump when the conversion changes; older previews must never be reused merely
+// because the slide file's bytes match.
+const RENDERER_CONFIG_VERSION: &str = "quicklook-pdf-v2-font-fallback";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE: u64 = 128 * 1024 * 1024;
+const MAX_RELATIONSHIPS: u64 = 1024 * 1024;
 const MAX_PDF: u64 = 64 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 16;
@@ -101,39 +101,15 @@ impl Drop for Handle {
     }
 }
 
-enum Renderer {
-    LibreOffice(PathBuf),
-    QuickLook(PathBuf),
-}
-impl Renderer {
-    fn find() -> Option<Self> {
-        executable().map(Self::LibreOffice).or_else(|| helper().map(Self::QuickLook))
-    }
-    fn binary(&self) -> &Path {
-        let (Self::LibreOffice(path) | Self::QuickLook(path)) = self;
-        path
-    }
-    /// Subject of "…로 렌더링".
-    fn name(&self) -> &'static str {
-        match self {
-            Self::LibreOffice(_) => "설치된 LibreOffice",
-            Self::QuickLook(_) => "macOS 미리보기",
-        }
-    }
-}
 fn helper() -> Option<PathBuf> {
     std::env::var_os("STOLOGY_EXTRACTOR")
         .map(PathBuf::from)
         .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("stology-extract")))
         .filter(|p| p.is_file())
 }
-/// What a preview is rendered with, or `None` when only Quick Look's own viewer is left.
-pub fn renderer_name() -> Option<&'static str> {
-    Renderer::find().map(|r| r.name())
-}
-/// Whether LibreOffice is installed, which PDF annotation copies require.
+/// Whether slides can be converted, for previews and for PDF annotation copies.
 pub fn available() -> bool {
-    executable().is_some()
+    helper().is_some()
 }
 pub fn start(path: &str) -> Handle {
     let shared = Arc::new(Shared::default());
@@ -156,29 +132,6 @@ pub fn start(path: &str) -> Handle {
         delivered: AtomicBool::new(false),
         worker: Some(worker),
     }
-}
-fn executable() -> Option<PathBuf> {
-    let mut candidates = vec![PathBuf::from(
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-    )];
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates
-            .push(PathBuf::from(home).join("Applications/LibreOffice.app/Contents/MacOS/soffice"));
-    }
-    candidates.extend([
-        PathBuf::from("/opt/homebrew/bin/soffice"),
-        PathBuf::from("/usr/local/bin/soffice"),
-    ]);
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(
-            std::env::split_paths(&path)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join("soffice")),
-        );
-    }
-    candidates
-        .into_iter()
-        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 fn cache_directory() -> Result<PathBuf, String> {
     let root = if let Some(root) = std::env::var_os("STOLOGY_DATA_DIR") {
@@ -209,18 +162,6 @@ fn terminate_group(child: &mut Child) {
         libc::kill(-pid, libc::SIGKILL);
     }
     let _ = child.kill();
-}
-fn file_url(path: &Path) -> String {
-    // Percent-encode bytes rather than passing a raw space/#/% in LO's URL.
-    let mut url = String::from("file://");
-    for byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(byte) {
-            url.push(*byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
 }
 fn valid_pdf(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
@@ -406,35 +347,34 @@ fn scavenge_conversions(cache: &Path) {
         }
     }
 }
-fn xml_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\"', "&quot;")
-        .replace('\'', "&apos;")
-}
-fn font_directories() -> Vec<PathBuf> {
-    let mut paths = vec![
-        PathBuf::from("/System/Library/Fonts"),
-        PathBuf::from("/System/Library/Fonts/Supplemental"),
-        PathBuf::from("/Library/Fonts"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join("Library/Fonts"));
-    }
-    paths.into_iter().filter(|p| p.is_dir()).collect()
-}
-fn font_configuration(directories: &[PathBuf], cache: &Path) -> String {
-    let mut xml=String::from("<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\"><fontconfig>");
-    for directory in directories {
-        xml.push_str(&format!(
-            "<dir>{}</dir>",
-            xml_text(&directory.to_string_lossy())
-        ));
-    }
-    xml.push_str(&format!("<cachedir>{}</cachedir><alias><family>sans-serif</family><prefer><family>Arial Unicode MS</family></prefer></alias></fontconfig>",xml_text(&cache.to_string_lossy())));
-    xml
+/// Copies a PPTX without its slides' links to speaker notes. Notes are never drawn,
+/// but macOS refuses the whole deck when their master is not listed, as in files
+/// written by python-pptx.
+fn without_notes(source: &Path, target: &Path, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    const NOTES: &str = "/relationships/notesSlide\"";
+    let copy = || -> zip::result::ZipResult<Result<(), String>> {
+        let mut input = zip::ZipArchive::new(File::open(source)?)?;
+        let mut output = zip::ZipWriter::new(File::create(target)?);
+        for index in 0..input.len() {
+            if let Err(error) = check() {
+                return Ok(Err(error));
+            }
+            let entry = input.by_index_raw(index)?;
+            let name = entry.name().to_owned();
+            if !name.starts_with("ppt/slides/_rels/") || entry.size() > MAX_RELATIONSHIPS {
+                output.raw_copy_file(entry)?;
+                continue;
+            }
+            drop(entry);
+            let mut links = String::new();
+            input.by_index(index)?.take(MAX_RELATIONSHIPS).read_to_string(&mut links)?;
+            output.start_file(name, zip::write::SimpleFileOptions::default())?;
+            output.write_all(links.replace(NOTES, "/relationships/unused\"").as_bytes())?;
+        }
+        output.finish()?;
+        Ok(Ok(()))
+    };
+    copy().map_err(|e| format!("발표 자료 파일 구조를 읽지 못했습니다: {e}"))?
 }
 /// The format name shown to the user for a slide file.
 pub fn label(path: &str) -> &'static str {
@@ -461,24 +401,16 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
     if metadata.len() > MAX_SOURCE {
         return Err("128MB를 넘는 발표 자료는 PDF로 내보낸 뒤 열어 주세요.".into());
     }
-    let renderer = Renderer::find().ok_or("발표 자료를 변환할 도구를 찾을 수 없습니다. PDF로 내보낸 자료를 열어 주세요.")?;
+    let helper = helper().ok_or("발표 자료를 변환할 도구를 찾을 수 없습니다. PDF로 내보낸 자료를 열어 주세요.")?;
     let cache = cache_directory()?;
     prune_cache(&cache, None);
     let temporary = conversion_directory(&cache, shared, started)?;
-    // Keep the extension: LibreOffice picks its import filter with it.
-    let snapshot = temporary.path().join(if label(&path) == "PPT" { "input.ppt" } else { "input.pptx" });
+    // Quick Look picks its importer by extension.
+    let mut snapshot = temporary.path().join(if label(&path) == "PPT" { "input.ppt" } else { "input.pptx" });
     let mut copy = File::create(&snapshot).map_err(|e| format!("발표 자료 입력 사본 오류: {e}"))?;
     let mut digest = Sha256::new();
-    digest.update(match renderer {
-        Renderer::LibreOffice(_) => RENDERER_CONFIG_VERSION,
-        Renderer::QuickLook(_) => QUICK_LOOK_CONFIG_VERSION,
-    });
+    digest.update(RENDERER_CONFIG_VERSION);
     digest.update([0]);
-    let font_directories = font_directories();
-    for directory in &font_directories {
-        digest.update(directory.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-    }
     let mut buffer = [0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
@@ -526,45 +458,18 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
     }
     let output = temporary.path().join("output");
     fs::create_dir(&output).map_err(|e| format!("미리보기 출력 디렉터리 오류: {e}"))?;
-    let mut command = Command::new(renderer.binary());
-    if let Renderer::LibreOffice(_) = renderer {
-        let profile = temporary.path().join("profile");
-        let user = profile.join("user");
-        fs::create_dir_all(&user).map_err(|e| format!("변환 전용 설정 디렉터리 오류: {e}"))?;
-        fs::write(user.join("registrymodifications.xcu"),r#"<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item><item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="FirstRun" oor:op="fuse"><value>false</value></prop></item></oor:items>"#).map_err(|e|format!("변환 전용 설정 쓰기 오류: {e}"))?;
-        // LibreOffice's macOS headless font discovery can omit Korean fallback
-        // fonts. This private config references installed fonts without installing,
-        // copying or changing any font or the user's application configuration.
-        let font_cache = temporary.path().join("font-cache");
-        fs::create_dir(&font_cache).map_err(|e| format!("변환 폰트 캐시 디렉터리 오류: {e}"))?;
-        let font_config = temporary.path().join("fonts.conf");
-        fs::write(
-            &font_config,
-            font_configuration(&font_directories, &font_cache),
-        )
-        .map_err(|e| format!("변환 폰트 설정 오류: {e}"))?;
-        command
-            .arg(format!("-env:UserInstallation={}", file_url(&profile)))
-            .args([
-                "--headless",
-                "--nologo",
-                "--nodefault",
-                "--norestore",
-                "--nolockcheck",
-                "--convert-to",
-                "pdf:impress_pdf_Export",
-                "--outdir",
-            ])
-            .arg(&output)
-            .arg(&snapshot)
-            .current_dir(temporary.path())
-            .env("FONTCONFIG_FILE", &font_config)
-            .env_remove("FONTCONFIG_PATH");
-    } else {
-        let work = temporary.path().join("quicklook");
-        fs::create_dir(&work).map_err(|e| format!("변환 작업 디렉터리 오류: {e}"))?;
-        command.arg("--slides").arg(&snapshot).arg(&work).arg(output.join("input.pdf"));
+    let mut magic = [0; 4];
+    let zipped = File::open(&snapshot).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PK\x03\x04";
+    if zipped {
+        let cleaned = temporary.path().join("slides.pptx");
+        without_notes(&snapshot, &cleaned, || check_cancel(shared, started))?;
+        snapshot = cleaned;
     }
+    let work = temporary.path().join("quicklook");
+    fs::create_dir(&work).map_err(|e| format!("변환 작업 디렉터리 오류: {e}"))?;
+    let pdf = output.join("slides.pdf");
+    let mut command = Command::new(helper);
+    command.arg("--slides").arg(&snapshot).arg(&work).arg(&pdf);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -576,7 +481,7 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
         *slot = Some(
             command
                 .spawn()
-                .map_err(|e| format!("LibreOffice를 실행하지 못했습니다: {e}"))?,
+                .map_err(|e| format!("발표 자료 변환을 시작하지 못했습니다: {e}"))?,
         );
     }
     let status = loop {
@@ -609,12 +514,8 @@ fn convert(source: &Path, shared: &Shared) -> ConversionResult {
     };
     check_cancel(shared, started)?;
     if !status.success() {
-        return Err(format!(
-            "{}에서 발표 자료를 변환하지 못했습니다 ({status}). 원본을 PDF로 내보내 주세요.",
-            renderer.name()
-        ));
+        return Err("macOS에서 이 발표 자료를 변환하지 못했습니다. PowerPoint나 Keynote에서 PDF로 내보낸 뒤 가져와 주세요.".into());
     }
-    let pdf = output.join("input.pdf");
     if !valid_pdf(&pdf) {
         return Err("유효한 PDF를 만들지 못했습니다. 손상·암호화·지원되지 않는 발표 자료인지 확인하거나 PDF로 내보내 주세요.".into());
     }
@@ -678,13 +579,6 @@ fn prune_cache(cache: &Path, keep: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn profile_url_encodes_spaces_and_fragment() {
-        assert_eq!(
-            file_url(Path::new("/tmp/a b/#c%")),
-            "file:///tmp/a%20b/%23c%25"
-        );
-    }
     #[test]
     fn cancellation_before_spawn_is_observed() {
         let state = Shared::default();
@@ -807,20 +701,33 @@ mod tests {
         }
     }
     #[test]
-    fn private_fontconfig_escapes_paths_and_changes_cache_namespace() {
-        let config = font_configuration(
-            &[PathBuf::from("/Users/test & user/Library/Fonts")],
-            Path::new("/tmp/private <cache>"),
-        );
-        assert!(config.contains("test &amp; user"));
-        assert!(config.contains("private &lt;cache&gt;"));
-        assert!(config.contains("Arial Unicode MS"));
-        assert!(!config.contains("<include"));
-        let old = Sha256::digest(b"fixture");
-        let mut configured = Sha256::new();
-        configured.update(RENDERER_CONFIG_VERSION.as_bytes());
-        configured.update([0]);
-        configured.update(b"fixture");
-        assert_ne!(old, configured.finalize());
+    fn conversion_copy_drops_only_note_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("a.pptx"), dir.path().join("b.pptx"));
+        let links = r#"<Relationships><Relationship Id="rId1" Type="http://x/relationships/slideLayout" Target="../slideLayouts/slideLayout2.xml"/><Relationship Id="rId2" Type="http://x/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#;
+        let mut zip = zip::ZipWriter::new(File::create(&source).unwrap());
+        for (name, body) in [
+            ("ppt/slides/slide1.xml", "본문"),
+            ("ppt/slides/_rels/slide1.xml.rels", links),
+            ("ppt/notesSlides/notesSlide1.xml", "노트"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        without_notes(&source, &target, || Ok(())).unwrap();
+        let mut copy = zip::ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let mut read = |name: &str| {
+            let mut text = String::new();
+            copy.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+            text
+        };
+        assert_eq!(read("ppt/slides/slide1.xml"), "본문");
+        let copied = read("ppt/slides/_rels/slide1.xml.rels");
+        assert!(copied.contains("relationships/slideLayout\""));
+        assert!(!copied.contains("relationships/notesSlide\""));
+        assert!(without_notes(&source, &target, || Err("취소".into())).is_err());
+        fs::write(&source, b"PK\x03\x04broken").unwrap();
+        assert!(without_notes(&source, &target, || Ok(())).is_err());
     }
 }
