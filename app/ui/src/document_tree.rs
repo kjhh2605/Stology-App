@@ -28,6 +28,8 @@ pub enum Event {
     ToggleFolder(String, bool),
     Rename(Value),
     Delete(Value),
+    /// 여러 개 고른 자료를 한 번에 휴지통으로 옮긴다. 폴더는 들어가지 않는다.
+    DeleteMany(Vec<Value>),
     CommitRename(Value, String),
     Move(Value, String),
     CopyFiles(Vec<String>, String),
@@ -208,6 +210,23 @@ pub(crate) fn file_extension(document: &Value) -> String {
         .or_else(|| document["kind"].as_str().filter(|kind| !kind.is_empty()))
         .unwrap_or("FILE")
         .to_uppercase()
+}
+/// The item carries the materials it was built for; later menu validation or a
+/// click on a row must not change them.
+fn carried_documents(sender: &NSMenuItem) -> Vec<Value> {
+    sender.representedObject()
+        .and_then(|o| o.downcast::<NSString>().ok())
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s.to_string()).ok())
+        .unwrap_or_default()
+}
+/// Files a bulk delete removes: only the rows picked themselves. A picked folder
+/// never pulls in its files, and a missing original has nothing left to move.
+fn deletable_documents(picked: &[&Node]) -> Vec<Value> {
+    picked.iter()
+        .filter_map(|n| n.document.as_ref())
+        .filter(|d| d["missing"] != true)
+        .cloned()
+        .collect()
 }
 unsafe fn key(item: &AnyObject) -> String {
     let s: Retained<NSString> = msg_send![item, description];
@@ -677,6 +696,12 @@ define_class!(
         fn delete_document(&self, _sender: Option<&AnyObject>) {
             if let Some(doc) = self.ivars().context_document.borrow().clone() { enqueue(Event::Delete(doc)); }
         }
+        #[unsafe(method(deleteDocuments:))]
+        fn delete_documents(&self, sender: &NSMenuItem) {
+            EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Open(_))));
+            let docs = carried_documents(sender);
+            if !docs.is_empty() { enqueue(Event::DeleteMany(docs)); }
+        }
         #[unsafe(method(renameDocument:))]
         fn rename(&self, _sender: Option<&AnyObject>) {
             // A context action targets the clicked file without opening it.
@@ -693,12 +718,7 @@ define_class!(
         #[unsafe(method(interviewDocuments:))]
         fn interview(&self, sender: &NSMenuItem) {
             EVENTS.with(|q| q.borrow_mut().retain(|e| !matches!(e, Event::Open(_))));
-            // The item carries the materials it was built for; later menu
-            // validation or a click on a row must not change them.
-            let docs = sender.representedObject()
-                .and_then(|o| o.downcast::<NSString>().ok())
-                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s.to_string()).ok())
-                .unwrap_or_default();
+            let docs = carried_documents(sender);
             if !docs.is_empty() { enqueue(Event::Interview(docs)); }
         }
         #[unsafe(method(rereadDocument:))]
@@ -874,7 +894,7 @@ impl DocumentTree {
         item
     }
     /// The menu for several selected rows: only actions that take many materials.
-    unsafe fn populate_selection_menu(&self, menu: &NSMenu) {
+    pub(crate) unsafe fn populate_selection_menu(&self, menu: &NSMenu) {
         menu.removeAllItems();
         let outline = &self.ivars().outline;
         let rows = outline.selectedRowIndexes();
@@ -892,6 +912,17 @@ impl DocumentTree {
         let item = self.interview_item(&format!("말로 설명하기 ({count}개)"), &docs);
         item.setEnabled(count > 0);
         menu.addItem(&item);
+        let doomed = deletable_documents(&picked);
+        if !doomed.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm()));
+            let title = NSString::from_str(&format!("삭제 ({}개)", doomed.len()));
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm()), &title, Some(sel!(deleteDocuments:)), &NSString::from_str(""));
+            item.setTarget(Some(self));
+            item.setRepresentedObject(Some(&NSString::from_str(&serde_json::to_string(&doomed).unwrap_or_default())));
+            style_delete_item(&item, &title);
+            menu.addItem(&item);
+        }
         crate::menu_icons::inline(menu);
     }
     /// Resolve the context target once, so menu actions never use editor selection.
@@ -1504,6 +1535,19 @@ mod tests {
         }
         assert!(!analysis_enabled(&json!({"kind":"draft"}), false));
         assert!(!analysis_enabled(&json!({"kind":"key"}), false));
+    }
+
+    #[test]
+    fn bulk_delete_takes_only_the_picked_files() {
+        let node = |path: &str, document: Option<Value>| Node { key: NSString::from_str(path), path: path.into(), document };
+        let folder = node("1주차", None);
+        let first = node("1주차/a.md", Some(json!({"id":"a"})));
+        let second = node("b.pdf", Some(json!({"id":"b","missing":false})));
+        let missing = node("c.pdf", Some(json!({"id":"c","missing":true})));
+        let ids = |picked: &[&Node]| deletable_documents(picked).iter().map(|d| strv(d, "id")).collect::<Vec<_>>();
+        assert_eq!(ids(&[&folder, &second, &missing]), ["b"]);
+        assert_eq!(ids(&[&folder, &first, &second]), ["a", "b"]);
+        assert!(ids(&[&folder, &missing]).is_empty());
     }
 
     #[test]

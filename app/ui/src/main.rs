@@ -1069,6 +1069,16 @@ mod draft_list_tests {
     use super::*;
 
     #[test]
+    fn bulk_delete_prompt_lists_five_names_and_counts_the_rest() {
+        let docs: Vec<Value> = (1..=7).map(|i| json!({"title":format!("노트{i}")})).collect();
+        let (title, message) = bulk_delete_prompt(&docs);
+        assert_eq!(title, "자료 7개 삭제");
+        assert!(message.contains("• 노트5\n외 2개\n"), "{message}");
+        assert!(!message.contains("노트6"));
+        assert!(!bulk_delete_prompt(&docs[..5]).1.contains("외 "));
+    }
+
+    #[test]
     fn separates_personal_and_all_unregistered_ai_drafts() {
         let personal = json!({"drafts": [
             {"id": "personal", "kind": "draft", "title": "직접 작성", "updated_label": "방금"}
@@ -1237,6 +1247,16 @@ unsafe fn alert(title: &str, message: &str) {
     a.setInformativeText(&NSString::from_str(message));
     a.addButtonWithTitle(&NSString::from_str("확인"));
     a.runModal();
+}
+/// 일괄 삭제 확인 창의 제목과 설명. 이름은 다섯 개까지만 보여 준다.
+fn bulk_delete_prompt(docs: &[Value]) -> (String, String) {
+    const SHOWN: usize = 5;
+    let mut names: Vec<String> = docs.iter().take(SHOWN).map(|d| format!("• {}", strv(d, "title"))).collect();
+    if docs.len() > SHOWN { names.push(format!("외 {}개", docs.len() - SHOWN)); }
+    (
+        format!("자료 {}개 삭제", docs.len()),
+        format!("{}\n\n고른 자료를 휴지통으로 이동합니다. 폴더는 그대로 둡니다. 이 자료들만의 지도 근거도 제거됩니다.", names.join("\n")),
+    )
 }
 unsafe fn confirm(title: &str, message: &str) -> bool {
     confirm_action(title, message, "휴지통으로 이동")
@@ -3555,6 +3575,7 @@ impl State {
                 document_tree::Event::Annotate(doc) => self.annotate_pptx(doc, false),
                 document_tree::Event::Reconvert(doc) => self.annotate_pptx(doc, true),
                 document_tree::Event::Delete(doc) => self.delete_document(doc),
+                document_tree::Event::DeleteMany(docs) => self.delete_documents(docs),
                 document_tree::Event::Rename(doc) => self.begin_tree_rename(doc),
                 document_tree::Event::CommitRename(doc, title) => {
                     self.relocate_document(doc, None, Some(title))
@@ -4210,18 +4231,54 @@ impl State {
         ) {
             return;
         }
-        let op = if strv(&doc, "kind") == "draft" {
+        match self.trash_document(&doc) {
+            Ok(()) => self.refresh_right(),
+            Err(e) => self.fail(&e),
+        }
+    }
+    /// 확인을 마친 항목 하나를 휴지통으로 옮긴다. 열려 있던 문서면 편집기를 비운다.
+    unsafe fn trash_document(&mut self, doc: &Value) -> Result<(), String> {
+        let op = if strv(doc, "kind") == "draft" {
             "draft.delete"
         } else {
             "material.delete"
         };
-        match rpc(json!({"op":op,"id":doc["id"],"expected_version":doc["version"]})) {
-            Ok(_) => {
-                pdf_session::forget(&strv(&doc, "id"));
-                if current { self.dirty = false; self.show_blank(); }
-                self.refresh_right();
+        rpc(json!({"op":op,"id":doc["id"],"expected_version":doc["version"]}))?;
+        pdf_session::forget(&strv(doc, "id"));
+        if self.document.as_ref().is_some_and(|open| open["id"] == doc["id"]) {
+            self.dirty = false;
+            self.show_blank();
+        }
+        Ok(())
+    }
+    /// 자료 트리에서 고른 여러 자료를 한 번 확인하고 휴지통으로 옮긴다.
+    /// 일부가 실패해도 나머지는 계속하며, 옮기지 못한 자료는 이유와 함께 알린다.
+    unsafe fn delete_documents(&mut self, docs: Vec<Value>) {
+        let mut docs: Vec<Value> = docs.into_iter().filter(|d| d["workspace_id"].as_str() == self.workspace.as_deref()).collect();
+        if docs.len() < 2 {
+            if let Some(doc) = docs.pop() { self.delete_document(doc); }
+            return;
+        }
+        let open = self.document.as_ref().map(|d| d["id"].clone());
+        if let Some(doc) = docs.iter_mut().find(|d| Some(&d["id"]) == open.as_ref()) {
+            if !self.flush() { return; }
+            if let Some(open) = &self.document { doc["version"] = open["version"].clone(); }
+        }
+        let (title, message) = bulk_delete_prompt(&docs);
+        if !confirm(&title, &message) { return; }
+        let mut errors = Vec::new();
+        for doc in &docs {
+            if let Err(e) = self.trash_document(doc) {
+                errors.push(format!("{}: {e}", strv(doc, "title")));
             }
-            Err(e) => self.fail(&e),
+        }
+        let moved = docs.len() - errors.len();
+        if moved > 0 { self.refresh_right(); }
+        let summary = format!("자료 {moved}개를 휴지통으로 옮겼습니다");
+        if errors.is_empty() {
+            self.set_status(&summary);
+        } else {
+            self.fail(&format!("{summary}\n옮기지 못한 자료 {}개\n{}", errors.len(), errors.join("\n")));
         }
     }
     unsafe fn connect(&mut self) {
