@@ -27,11 +27,14 @@ with tempfile.TemporaryDirectory(prefix="stology-pdf-extraction-") as cache:
         assert marker not in old["text"], "source unexpectedly contains memo"
         assert marker in new["text"], f"memo omitted on page {index + 1}"
         assert "Body content remains" in new["text"], "body text lost"
-        old_image = Path(old["images"][0]["path"]).read_bytes()
-        new_image = Path(new["images"][0]["path"]).read_bytes()
-        assert hashlib.sha256(old_image).digest() != hashlib.sha256(new_image).digest(), (
-            f"annotation image omitted on page {index + 1}"
-        )
+        # A text-only page has no image; ink and highlights must bring one back.
+        assert new["images"], f"annotation image omitted on page {index + 1}"
+        if old["images"]:
+            old_image = Path(old["images"][0]["path"]).read_bytes()
+            new_image = Path(new["images"][0]["path"]).read_bytes()
+            assert hashlib.sha256(old_image).digest() != hashlib.sha256(new_image).digest(), (
+                f"annotation image omitted on page {index + 1}"
+            )
     print(json.dumps({"extraction": "PASS", "rotations": [0, 90, 180, 270],
-                      "imagesIncludeAnnotations": True, "memoTextIncluded": True,
+                      "annotatedPagesHaveImages": True, "memoTextIncluded": True,
                       "bodyTextPreserved": True}, ensure_ascii=False))
