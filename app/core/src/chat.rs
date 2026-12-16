@@ -102,7 +102,7 @@ fn take_turn(root: &Path, control: &mpsc::Receiver<String>, out: &mut impl Write
 mod sources;
 fn configure_chat(c: &Connection) -> Result<()> {
     c.busy_timeout(Duration::from_secs(2))?;
-    c.execute_batch("PRAGMA synchronous=FULL;")?;
+    c.execute_batch("PRAGMA synchronous=NORMAL;")?;
     Ok(())
 }
 
