@@ -472,6 +472,9 @@ unsafe fn pdf_view(view: &NSView) -> Option<Retained<NSView>> {
 struct State {
     screens: std::collections::HashMap<String, WorkspaceScreen>,
     saved_signature: String,
+    screen_writer: screen_state::ScreenWriter,
+    screen_dirty_since: Option<Instant>,
+    screen_pending_signature: String,
     /// Reapplied once the restored note has been laid out in the window.
     pending_scroll: Option<NSPoint>,
     current_evidence: Option<Value>,
@@ -675,6 +678,52 @@ fn core_exe() -> std::path::PathBuf {
 fn core_interview_limit() -> usize {
     stology_core::interview::MAX_MATERIALS
 }
+fn is_inprocess_op(op: &str) -> bool {
+    op.starts_with("workspace.")
+        || op.starts_with("folder.")
+        || op == "tree"
+        || op.starts_with("draft.")
+        || op.starts_with("note.")
+        || op.starts_with("material.")
+        || op.starts_with("source.")
+        || op == "pdf.recovery.discard"
+        || op.starts_with("pdf.generated.")
+        || op == "app.info"
+        || op.starts_with("screen.")
+        || op == "graph.get"
+        || op == "graph.status"
+        || op == "ontology.status"
+        || op.starts_with("ontology.link.")
+        || op == "ontology.unmerge"
+        || op == "ontology.concept.describe"
+        || op.starts_with("ontology.guidance.")
+        || op == "ontology.cleanup.preview"
+        || op == "ontology.cleanup.delete"
+        || matches!(
+            op,
+            "chat.get"
+                | "chat.open"
+                | "chat.new"
+                | "chat.save"
+                | "chat.draft"
+                | "chat.search"
+                | "chat.preferences"
+                | "chat.sources"
+                | "chat.source_preferences"
+                | "chat.source_document"
+        )
+        || (op.starts_with("distill.") && op != "distill.conversation.preview")
+        || matches!(op, "organize.status" | "organize.dismiss" | "organize.pause")
+        || matches!(
+            op,
+            "analysis.status" | "analysis.active" | "analysis.cancel" | "analysis.cancel_active"
+        )
+        || op.starts_with("provider.job.")
+        || op == "provider.set"
+        || op.starts_with("ai.settings.")
+        || op.starts_with("ai.skills.")
+}
+
 fn rpc(value: Value) -> Result<Value, String> {
     rpc_inner(value, None)
 }
@@ -682,6 +731,15 @@ fn rpc_inner(
     value: Value,
     pid: Option<(Arc<AtomicI32>, Arc<AtomicBool>)>,
 ) -> Result<Value, String> {
+    if pid.is_none()
+        && value
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(is_inprocess_op)
+    {
+        let root = stology_core::data_root().map_err(|e| format!("{e:#}"))?;
+        return stology_core::dispatch_inprocess(&root, &value).map_err(|e| format!("{e:#}"));
+    }
     let mut cmd = Command::new(core_exe());
     cmd.arg("--request")
         .stdin(Stdio::piped())
@@ -5384,6 +5442,8 @@ impl State {
                     return;
                 }
                 if active && !self.flush() { return; }
+                self.screen_writer.flush();
+                self.chat.flush_drafts();
                 match rpc(json!({"op":"workspace.delete","workspace_id":id})) {
                     Ok(_) => {
                         self.screens.remove(&id);
@@ -5826,7 +5886,12 @@ impl State {
             // 그대로 저장한 노트가 자료 목록에 바로 보이도록 목록도 다시 그린다.
             self.suggestions_for = None;
         }
-        if self.suggestions_for != self.workspace || self.last_suggestion_poll.elapsed() > Duration::from_secs(5) {
+        let suggestions_active = self.suggestions_for == self.workspace
+            && (self.suggestions["working"].as_i64().unwrap_or(0) > 0
+                || self.suggestions["running"].as_i64().unwrap_or(0) > 0);
+        if self.suggestions_for != self.workspace
+            || (suggestions_active && self.last_suggestion_poll.elapsed() > Duration::from_secs(2))
+        {
             self.poll_suggestions();
         }
         if let Some(id) = self.chat.learning.take_open() {
@@ -6832,6 +6897,9 @@ fn main() {
             desc_plain: String::new(),
             screens: Default::default(),
             saved_signature: String::new(),
+            screen_writer: screen_state::ScreenWriter::new(),
+            screen_dirty_since: None,
+            screen_pending_signature: String::new(),
             pending_scroll: None,
             current_evidence: None,
             map_preferences: std::collections::HashMap::new(),

@@ -3,6 +3,45 @@
 //! stores the JSON (`screen.save`/`screen.load`); documents are reopened by id.
 use super::*;
 
+enum ScreenWriterMsg {
+    Save(Value),
+    Flush(mpsc::Sender<()>),
+}
+
+pub(crate) struct ScreenWriter {
+    tx: mpsc::Sender<ScreenWriterMsg>,
+}
+
+impl ScreenWriter {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<ScreenWriterMsg>();
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ScreenWriterMsg::Save(req) => {
+                        let _ = rpc(req);
+                    }
+                    ScreenWriterMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+    pub(crate) fn enqueue(&self, req: Value) {
+        let _ = self.tx.send(ScreenWriterMsg::Save(req));
+    }
+    pub(crate) fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(ScreenWriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+const SCREEN_DEBOUNCE: Duration = Duration::from_millis(500);
+
 // Only what reopens a document; bodies are kept by drafts and files.
 fn document_ref(d: &Value) -> Value {
     let mut out = json!({});
@@ -72,8 +111,7 @@ impl State {
         format!("{}|{doc}|{evidence}|{}|{}|{:?}", self.app_state(), self.map.is_some(), self.blank_title, self.open_folders)
     }
 
-    /// Saves the current workspace's screen and the app layout.
-    pub(crate) unsafe fn save_screen(&mut self) {
+    unsafe fn build_save_request(&mut self) -> Value {
         let mut request = json!({"op":"screen.save","app":self.app_state()});
         if let Some((id, screen)) = self.current_screen() {
             let mut saved = screen.to_json();
@@ -85,14 +123,38 @@ impl State {
             request["screen"] = saved;
         }
         self.saved_signature = self.screen_signature();
+        self.screen_pending_signature = self.saved_signature.clone();
+        self.screen_dirty_since = None;
+        request
+    }
+
+    /// Saves the current workspace's screen and the app layout synchronously.
+    pub(crate) unsafe fn save_screen(&mut self) {
+        let request = self.build_save_request();
         // Failing to remember the screen must not block editing or quitting.
-        let _ = rpc(request);
+        self.screen_writer.enqueue(request);
+        self.screen_writer.flush();
     }
 
     pub(crate) unsafe fn save_screen_if_changed(&mut self) {
         let moving = self.sidebar_motion.is_some() || self.left_resizer.is_dragging() || self.right_resizer.is_dragging();
-        if !moving && self.screen_signature() != self.saved_signature {
-            self.save_screen();
+        if moving {
+            return;
+        }
+        let sig = self.screen_signature();
+        if sig == self.saved_signature {
+            self.screen_dirty_since = None;
+            self.screen_pending_signature.clear();
+            return;
+        }
+        if sig != self.screen_pending_signature || self.screen_dirty_since.is_none() {
+            self.screen_pending_signature = sig;
+            self.screen_dirty_since = Some(Instant::now());
+            return;
+        }
+        if self.screen_dirty_since.is_some_and(|since| since.elapsed() >= SCREEN_DEBOUNCE) {
+            let request = self.build_save_request();
+            self.screen_writer.enqueue(request);
         }
     }
 
@@ -146,6 +208,8 @@ impl State {
             self._window.makeFirstResponder(Some(&self.text));
         }
         self.saved_signature = self.screen_signature();
+        self.screen_dirty_since = None;
+        self.screen_pending_signature.clear();
     }
 }
 
