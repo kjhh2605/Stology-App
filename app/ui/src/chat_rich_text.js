@@ -1,6 +1,23 @@
-mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'base',fontFamily:'-apple-system, sans-serif',themeVariables:{primaryColor:'#eeeeff',primaryBorderColor:'#9490c8',primaryTextColor:'#292839',lineColor:'#8b88a8'},suppressErrorRendering:true});
 const answer = document.getElementById('answer');
 let revision = 0;
+let mermaidReady = false;
+window.initMermaid = function(){
+  if (mermaidReady || typeof mermaid === 'undefined') return;
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme: 'base',
+    fontFamily: '-apple-system, sans-serif',
+    themeVariables: {
+      primaryColor: '#eeeeff',
+      primaryBorderColor: '#9490c8',
+      primaryTextColor: '#292839',
+      lineColor: '#8b88a8'
+    },
+    suppressErrorRendering: true
+  });
+  mermaidReady = true;
+};
 function measure(){ document.title = 'stology:' + Math.max(24, Math.ceil(answer.getBoundingClientRect().height)); }
 new ResizeObserver(measure).observe(answer);
 // 복사는 앱에 맡긴다(chat_rich_text.rs). 글은 그대로, 그림은 앱이 화면 그대로 찍어 담는다.
@@ -19,8 +36,9 @@ function copyButton(label, copy){
   });
   return button;
 }
-function addCodeCopy(){
-  for (const block of answer.querySelectorAll('.code')) {
+function addCodeCopy(root){
+  for (const block of root.querySelectorAll('.code')) {
+    if (block.querySelector(':scope > button.copy')) continue;
     const code = block.querySelector('pre code');
     if (code) block.append(copyButton('복사', () => copyToApp({code: code.textContent, info: block.dataset.info || ''})));
   }
@@ -39,29 +57,91 @@ function diagramActions(wrapper, code){
   );
   return actions;
 }
+async function renderDiagrams(current){
+  if (typeof mermaid === 'undefined') return;
+  window.initMermaid();
+  for (const source of Array.from(answer.querySelectorAll('.diagram-source'))) {
+    const code = source.textContent;
+    const wrapper = document.createElement('section'); wrapper.className = 'diagram';
+    const details = document.createElement('details');
+    const summary = document.createElement('summary'); summary.textContent = '차트 원문';
+    details.append(summary, source.cloneNode(true));
+    try {
+      const {svg} = await mermaid.render('chart' + current + 'x' + Math.random().toString(36).slice(2), code);
+      if (current !== revision) return;
+      const drawing = document.createElement('div'); drawing.innerHTML = svg;
+      wrapper.append(drawing, diagramActions(wrapper, code), details); source.replaceWith(wrapper);
+    } catch (_) {
+      if (current !== revision) return;
+      const notice = document.createElement('div'); notice.className = 'notice'; notice.textContent = '차트를 표시하지 못했어요. 원문을 확인해 주세요.';
+      details.open = true; wrapper.append(notice, details); source.replaceWith(wrapper);
+    }
+    measure();
+  }
+}
+window.patchAnswer = async function(committedCount, tailHtml, finished){
+  const current = ++revision;
+  while (answer.children.length > committedCount) {
+    answer.lastElementChild.remove();
+  }
+  if (tailHtml) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = tailHtml;
+    addCodeCopy(tpl.content);
+    answer.appendChild(tpl.content);
+  }
+  measure();
+  if (finished) await renderDiagrams(current);
+};
 window.presentAnswer = async function(html, finished){
   const current = ++revision;
   answer.innerHTML = html;
-  addCodeCopy();
+  addCodeCopy(answer);
   measure();
-  if (!finished) return;
-  for (const source of Array.from(answer.querySelectorAll('.diagram-source'))) {
-    const code = source.textContent;
-    const wrapper = document.createElement('section'); wrapper.className='diagram';
-    const details = document.createElement('details');
-    const summary = document.createElement('summary'); summary.textContent='차트 원문';
-    details.append(summary,source.cloneNode(true));
-    try {
-      const {svg} = await mermaid.render('chart'+current+'x'+Math.random().toString(36).slice(2),code);
-      if (current !== revision) return;
-      const drawing = document.createElement('div'); drawing.innerHTML=svg;
-      wrapper.append(drawing,diagramActions(wrapper,code),details); source.replaceWith(wrapper);
-    } catch (_) {
-      if (current !== revision) return;
-      const notice=document.createElement('div'); notice.className='notice'; notice.textContent='차트를 표시하지 못했어요. 원문을 확인해 주세요.';
-      details.open=true; wrapper.append(notice,details);source.replaceWith(wrapper);
+  if (finished) await renderDiagrams(current);
+};
+window.renderMermaid = async function(id, code, maxWidth){
+  const current = ++revision;
+  window.initMermaid();
+  answer.innerHTML = '';
+  const host = document.createElement('div');
+  host.className = 'diagram-render';
+  host.style.maxWidth = Math.max(200, maxWidth) + 'px';
+  answer.appendChild(host);
+  try {
+    if (typeof mermaid === 'undefined') throw new Error('mermaid unavailable');
+    const {svg} = await mermaid.render('chart' + current + 'x' + id, code);
+    if (current !== revision) return;
+    host.innerHTML = svg;
+    const svgEl = host.querySelector('svg');
+    if (svgEl) {
+      svgEl.style.maxWidth = '100%';
+      svgEl.style.height = 'auto';
+      svgEl.style.display = 'block';
     }
-    measure();
+    void host.getBoundingClientRect();
+    setTimeout(() => {
+      if (current !== revision) return;
+      void host.getBoundingClientRect();
+      setTimeout(() => {
+        if (current !== revision) return;
+        const box = host.getBoundingClientRect();
+        copyToApp({
+          diagram_ready: {
+            id,
+            ok: box.width >= 1 && box.height >= 1,
+            x: Math.max(0, box.left),
+            y: Math.max(0, box.top),
+            width: Math.ceil(box.width),
+            height: Math.ceil(box.height)
+          }
+        });
+      }, 16);
+    }, 0);
+  } catch (_) {
+    if (current !== revision) return;
+    answer.innerHTML = '';
+    copyToApp({diagram_ready: {id, ok: false}});
   }
 };
 // The view itself never navigates. A click on a link in the answer text becomes a

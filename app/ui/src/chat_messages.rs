@@ -1,4 +1,4 @@
-//! Selectable message bubbles; streaming only updates the affected text view.
+//! Selectable message bubbles; streaming only updates the affected bubble.
 use super::*;
 use objc2::DefinedClass;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool { true }
 
-        // Route only contextual clicks here, including clicks inside WebKit answers.
+        // Route only contextual clicks here, including clicks inside rich answers.
         // Ordinary clicks still reach the text so selection and links keep working.
         #[unsafe(method_id(hitTest:))]
         unsafe fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
@@ -191,6 +191,11 @@ struct Bubble {
     state: String,
     /// 이 답의 정리 표시와 진행 상태.
     marks: String,
+    provider: String,
+    cached_max_text: f64,
+    cached_text_width: f64,
+    cached_height: f64,
+    dirty_layout: bool,
 }
 pub struct Messages {
     pub scroll: Retained<NSScrollView>,
@@ -200,6 +205,7 @@ pub struct Messages {
     bubbles: HashMap<String, Bubble>,
     order: Vec<String>,
     width: f64,
+    diagram_renderer: crate::chat_rich_text::DiagramRenderer,
 }
 impl Messages {
     pub unsafe fn new(menu: &NSMenu) -> Self {
@@ -233,7 +239,16 @@ impl Messages {
             bubbles: HashMap::new(),
             order: Vec::new(),
             width: 300.,
+            diagram_renderer: crate::chat_rich_text::DiagramRenderer::new(),
         }
+    }
+    #[allow(dead_code)]
+    pub fn has_diagram_web_view(&self) -> bool {
+        self.diagram_renderer.has_web_view()
+    }
+    #[allow(dead_code)]
+    pub fn mermaid_loaded(&self) -> bool {
+        self.diagram_renderer.mermaid_loaded()
     }
     pub unsafe fn position(&self) -> NSPoint {
         self.scroll.contentView().bounds().origin
@@ -305,10 +320,35 @@ impl Messages {
             self.restore(old);
         }
     }
+    pub unsafe fn poll_diagrams(&mut self) -> bool {
+        let _ = self.diagram_renderer.take_ready();
+        let mut changed = false;
+        for b in self.bubbles.values_mut() {
+            if let Some(rich) = &mut b.rich {
+                if rich.poll_diagrams(&mut self.diagram_renderer, Some(&self.document)) {
+                    b.dirty_layout = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let bounds = self.scroll.contentView().bounds();
+            let near = bounds.origin.y + bounds.size.height >= self.document.frame().size.height - 40.;
+            self.layout();
+            if near {
+                self.bottom();
+            } else {
+                self.restore(bounds.origin);
+            }
+        }
+        changed
+    }
     pub unsafe fn update(&mut self, data: &Value, pending: Option<&Value>, provider: &str, target: &AnyObject) -> bool {
         let bounds = self.scroll.contentView().bounds();
         let near = bounds.origin.y + bounds.size.height >= self.document.frame().size.height - 40.;
-        let mut changed = false;
+        let mut any_changed = false;
+        let diag_ready = self.diagram_renderer.take_ready();
+        let max_text = ((self.width - 14. * 2.) * 0.86 - 13. * 2.).max(60.);
         let mut order = Vec::new();
         {
             let saved = data["turns"].as_array().into_iter().flatten();
@@ -330,7 +370,9 @@ impl Messages {
                     }
                     let state = if user { "".into() } else { strv(t, "state") };
                     let marks = if user { String::new() } else { format!("{}/{}", strv(t, "mark"), strv(t, "distill")) };
-                    if !self.bubbles.contains_key(&key) {
+                    let is_new = !self.bubbles.contains_key(&key);
+                    let mut row_changed = is_new;
+                    if is_new {
                         // shell은 한 줄 전체(말풍선 + 아래 동작 줄)를 담는 투명 상자다.
                         let shell = flipped();
                         let background = bubble_view(user);
@@ -347,6 +389,8 @@ impl Messages {
                         text.setEditable(false);
                         text.setSelectable(true);
                         text.setDrawsBackground(false);
+                        text.setAutomaticLinkDetectionEnabled(false);
+                        text.setAutomaticDataDetectionEnabled(false);
                         theme::disable_writing_tools(&text);
                         text.setFont(Some(&font::regular(13.)));
                         let paragraph = NSMutableParagraphStyle::new();
@@ -415,9 +459,13 @@ impl Messages {
                                 body: String::new(),
                                 state: String::new(),
                                 marks: String::new(),
+                                provider: String::new(),
+                                cached_max_text: -1.0,
+                                cached_text_width: 0.0,
+                                cached_height: 0.0,
+                                dirty_layout: true,
                             },
                         );
-                        changed = true;
                     }
                     let b = self.bubbles.get_mut(&key).unwrap();
                     let follow=if !user && state=="completed"{&t["followup"]}else{&Value::Null};
@@ -437,13 +485,16 @@ impl Messages {
                             b.sources.push(button);
                         }
                         b.followup=follow.clone();
-                        changed=true;
+                        row_changed=true;
                     }
-                    if b.body != body || b.state != state || b.marks != marks || changed {
-                        let selection = NSTextInputClient::selectedRange(&*b.text);
-                        b.text.setString(&NSString::from_str(&body));
-                        if selection.location + selection.length <= b.text.string().length() {
-                            b.text.setSelectedRange(selection);
+                    let content_changed = is_new || b.body != body || b.state != state || b.marks != marks || b.provider != provider;
+                    if content_changed {
+                        if b.user {
+                            let selection = NSTextInputClient::selectedRange(&*b.text);
+                            b.text.setString(&NSString::from_str(&body));
+                            if selection.location + selection.length <= b.text.string().length() {
+                                b.text.setSelectedRange(selection);
+                            }
                         }
                         let role = if user {
                             "나"
@@ -489,17 +540,34 @@ impl Messages {
                         b.body = body;
                         b.state = state;
                         b.marks = marks;
-                        changed = true;
+                        b.provider = provider.to_owned();
+                        row_changed = true;
                     }
                     let waiting = !b.user && b.body.is_empty() && b.state == "running";
                     if let Some(rich) = &mut b.rich {
-                        changed |= rich.update(&b.body, b.state != "running");
+                        if content_changed || is_new {
+                            row_changed |= rich.update_with(
+                                &b.body,
+                                b.state != "running",
+                                Some((&mut self.diagram_renderer, Some(&self.document))),
+                                max_text,
+                            );
+                        } else if diag_ready {
+                            row_changed |= rich.poll_diagrams(&mut self.diagram_renderer, Some(&self.document));
+                        }
                         rich.view.setHidden(waiting || !rich.ready);
                     }
-                    b.text.setHidden(waiting || b.rich.as_ref().is_some_and(|r| r.ready));
+                    if row_changed {
+                        b.dirty_layout = true;
+                    }
+                    b.text.setHidden(!b.user || waiting);
                     b.waiting.update(waiting);
+                    any_changed |= row_changed;
                 }
             }
+        }
+        if self.order != order {
+            any_changed = true;
         }
         self.bubbles.retain(|key, b| {
             if !order.contains(key) {
@@ -510,7 +578,7 @@ impl Messages {
             }
         });
         self.order = order;
-        if changed {
+        if any_changed {
             self.layout();
             if near {
                 self.bottom();
@@ -518,9 +586,9 @@ impl Messages {
                 self.restore(bounds.origin);
             }
         }
-        changed && !near
+        any_changed && !near
     }
-    unsafe fn layout(&self) {
+    unsafe fn layout(&mut self) {
         let w = self.width;
         let mut y = 6.;
         self.empty.setHidden(!self.order.is_empty());
@@ -532,23 +600,42 @@ impl Messages {
         let (pad_x, pad_y) = (13., 9.);
         let max_text = ((w - side * 2.) * 0.86 - pad_x * 2.).max(60.);
         for key in &self.order {
-            let b = &self.bubbles[key];
+            let b = self.bubbles.get_mut(key).unwrap();
             let waiting = !b.user && b.body.is_empty() && b.state == "running";
-            let (text_width, height) =
-                if waiting { (32., 18.) }
-                else if let Some(rich) = b.rich.as_ref().filter(|r| r.ready) { (max_text, rich.height) }
-                else if let (Some(c), Some(l)) = (b.text.textContainer(), b.text.layoutManager()) {
-                    c.setContainerSize(NSSize::new(max_text, f64::MAX));
-                    l.ensureLayoutForTextContainer(&c);
-                    let used = l.usedRectForTextContainer(&c).size;
-                    // 배치된 영역은 컨테이너 폭 전체로 잡히므로, 글의 실제 폭은 따로 잰다.
-                    let ink = b.text.textStorage().map(|storage| storage
-                        .boundingRectWithSize_options(NSSize::new(max_text, f64::MAX), NSStringDrawingOptions::UsesLineFragmentOrigin)
-                        .size.width).unwrap_or(max_text);
-                    (ink.ceil().clamp(18., max_text), used.height.ceil().max(18.))
-                } else {
-                    (max_text, 40.)
-                };
+            let width_changed = (b.cached_max_text - max_text).abs() >= 0.5;
+            let (text_width, height) = if waiting {
+                (32., 18.)
+            } else if !b.dirty_layout && !width_changed && b.cached_height > 0. {
+                (b.cached_text_width, b.cached_height)
+            } else if let Some(rich) = b.rich.as_mut().filter(|r| r.ready) {
+                if width_changed {
+                    rich.relayout_for_width(max_text);
+                }
+                let tw = rich.intrinsic_width().clamp(18., max_text);
+                let h = rich.height.ceil().max(18.);
+                b.cached_max_text = max_text;
+                b.cached_text_width = tw;
+                b.cached_height = h;
+                b.dirty_layout = false;
+                (tw, h)
+            } else if let (Some(c), Some(l)) = (b.text.textContainer(), b.text.layoutManager()) {
+                c.setContainerSize(NSSize::new(max_text, f64::MAX));
+                l.ensureLayoutForTextContainer(&c);
+                let used = l.usedRectForTextContainer(&c).size;
+                // 배치된 영역은 컨테이너 폭 전체로 잡히므로, 글의 실제 폭은 따로 잰다.
+                let ink = b.text.textStorage().map(|storage| storage
+                    .boundingRectWithSize_options(NSSize::new(max_text, f64::MAX), NSStringDrawingOptions::UsesLineFragmentOrigin)
+                    .size.width).unwrap_or(max_text);
+                let tw = ink.ceil().clamp(18., max_text);
+                let h = used.height.ceil().max(18.);
+                b.cached_max_text = max_text;
+                b.cached_text_width = tw;
+                b.cached_height = h;
+                b.dirty_layout = false;
+                (tw, h)
+            } else {
+                (max_text, 40.)
+            };
             let bubble_width = text_width + pad_x * 2.;
             let bubble_height = height + pad_y * 2.;
             // 답변 아래에는 복사·다시 시도와 상태 글자가 놓이는 줄이 있다.
@@ -572,8 +659,11 @@ impl Messages {
             b.shell.setFrame(rect(x, y, row_width, row_height));
             let bubble_x = if b.user { row_width - bubble_width } else { 0. };
             if let Some(c) = &b.context { c.setFrame(rect(row_width - tag_width, 0., tag_width, CONTEXT_HEIGHT - 4.)); }
-            b.background.setFrame(rect(bubble_x, top, bubble_width, bubble_height));
-            b.background.setNeedsDisplay(true);
+            let bg_rect = rect(bubble_x, top, bubble_width, bubble_height);
+            if b.background.frame() != bg_rect {
+                b.background.setFrame(bg_rect);
+                b.background.setNeedsDisplay(true);
+            }
             b.text.setFrame(rect(bubble_x + pad_x, top + pad_y, text_width + 1., height));
             if let Some(rich) = &b.rich { rich.view.setFrame(rect(pad_x, pad_y, text_width, height)); }
             b.waiting.view.setFrame(rect(pad_x, pad_y, 32., 18.));
@@ -605,12 +695,14 @@ impl Messages {
             y.max(self.scroll.contentView().bounds().size.height),
         ));
     }
-    pub unsafe fn refresh_theme(&self) {
+    pub unsafe fn refresh_theme(&mut self) {
         let accent = crate::theme::accent_muted();
-        for bubble in self.bubbles.values() {
+        self.diagram_renderer.apply_theme();
+        for bubble in self.bubbles.values_mut() {
             bubble.background.setNeedsDisplay(true);
-            if let Some(rich) = &bubble.rich {
-                rich.apply_theme();
+            if let Some(rich) = &mut bubble.rich {
+                rich.apply_theme(Some((&mut self.diagram_renderer, Some(&self.document))));
+                bubble.dirty_layout = true;
             }
             if let Some(button) = &bubble.context {
                 button.setContentTintColor(Some(&accent));
@@ -618,5 +710,6 @@ impl Messages {
                 context_title(button, &text);
             }
         }
+        self.layout();
     }
 }

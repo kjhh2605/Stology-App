@@ -17,6 +17,8 @@ const EVENT_RESIZE: i64 = 15;
 const EVENT_HISTORY: i64 = 16;
 const EVENT_HISTORY_RESIZE: i64 = 17;
 const EVENT_HISTORY_RESIZE_END: i64 = 18;
+const EVENT_RELAYOUT: i64 = 22;
+const STREAM_TIMER_HZ: f64 = 60.0;
 const HISTORY_TOP: f64 = 24.;
 const HISTORY_FADE_HEIGHT: f64 = 32.;
 const HISTORY_HANDLE_HEIGHT: f64 = 20.;
@@ -163,8 +165,21 @@ unsafe fn take_images(board: &NSPasteboard, text_first: bool) -> bool {
 define_class!(
  #[unsafe(super(NSObject))] #[thread_kind=MainThreadOnly] struct ChatTarget;
  unsafe impl NSObjectProtocol for ChatTarget {}
- impl ChatTarget {#[unsafe(method(chatAction:))] fn action(&self,sender:&AnyObject){let tag:i64=unsafe{msg_send![sender,tag]};enqueue(tag);}}
+ impl ChatTarget {
+  #[unsafe(method(chatAction:))] fn action(&self,sender:&AnyObject){let tag:i64=unsafe{msg_send![sender,tag]};enqueue(tag);}
+  #[unsafe(method(streamTick:))] fn stream_tick(&self, _timer: &NSTimer) {
+      STATE.with(|state| {
+          let Ok(mut state) = state.try_borrow_mut() else { return; };
+          if let Some(s) = state.as_mut() {
+              unsafe { s.chat.stream_tick(); }
+          }
+      });
+  }
+ }
 );
+fn notify_messages_relayout() {
+    enqueue(EVENT_RELAYOUT);
+}
 define_class!(
  #[unsafe(super(NSTextView))] #[thread_kind=MainThreadOnly] #[ivars=Retained<AnyObject>] struct ChatInput;
  unsafe impl NSObjectProtocol for ChatInput {}
@@ -299,6 +314,7 @@ pub struct Panel {
     positions: HashMap<String, NSPoint>,
     source_jobs: Vec<mpsc::Receiver<(String, Value)>>,
     running: Option<Running>,
+    stream_timer: Option<Retained<NSTimer>>,
     error: String,
     connection: String,
     attachments: Vec<chat_attachments::Attachment>,
@@ -758,6 +774,7 @@ impl Panel {
             positions: HashMap::new(),
             source_jobs: Vec::new(),
             running: None,
+            stream_timer: None,
             error: String::new(),
             connection: "연결 확인 중".into(),
             attachments: Vec::new(),
@@ -781,6 +798,7 @@ impl Panel {
             );
         }
         panel.refresh_models();
+        chat_rich_text::set_relayout_hook(notify_messages_relayout);
         panel
     }
     pub unsafe fn refresh_theme(&mut self) {
@@ -1356,7 +1374,28 @@ impl Panel {
         });
         set_input(&self.input, "");
         self.scroll_to_bottom = true;
+        self.start_stream_timer();
         self.render();
+    }
+    unsafe fn start_stream_timer(&mut self) {
+        if self.stream_timer.is_some() {
+            return;
+        }
+        let timer: Retained<NSTimer> = msg_send![
+            NSTimer::class(),
+            timerWithTimeInterval: (1.0 / STREAM_TIMER_HZ),
+            target: &*self._target,
+            selector: sel!(streamTick:),
+            userInfo: std::ptr::null::<AnyObject>(),
+            repeats: true
+        ];
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        self.stream_timer = Some(timer);
+    }
+    unsafe fn stop_stream_timer(&mut self) {
+        if let Some(timer) = self.stream_timer.take() {
+            timer.invalidate();
+        }
     }
     fn history_content_height(&self) -> f64 {
         if self.matches.is_empty() {
@@ -1765,6 +1804,9 @@ impl Panel {
        let context=self.data["turns"][(n-chat_messages::CONTEXT_TAG as i64) as usize]["context"].clone();
        if context.is_object(){self.reveal=Some(context);}
    },
+   EVENT_RELAYOUT => {
+       self.messages.poll_diagrams();
+   },
    _=>{}}
         }
         self.refresh_history(false);
@@ -1772,12 +1814,56 @@ impl Panel {
             self.history_close_at = None;
             self.history_viewport.setHidden(true);
         }
+        self.handle_stream_events();
+        self.messages.poll_diagrams();
+        self.source_jobs.retain(|job| match job.try_recv() {
+            Ok((id,result)) => {
+                if let Some(turn)=self.data["turns"].as_array_mut().and_then(|all|all.iter_mut().find(|t|t["id"]==id)){
+                    turn["followup"]=result;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Empty)=>true,
+            Err(mpsc::TryRecvError::Disconnected)=>false,
+        });
+        if !self.busy() && self.quiet_since.is_some_and(|at| at.elapsed() >= self.quiet_for) {
+            self.quiet_since = None;
+            if let Some(ws) = self.workspace.clone() {
+                let provider = self.selected.clone();
+                self.judge("distill.flush", &ws, &provider);
+            }
+        }
+        let marked: bool = msg_send![&self.input, hasMarkedText];
+        if !marked {
+            if let Err(e) = self.save_draft() {
+                self.error = format!("초안 저장 실패 · {e}");
+            }
+        }
+        self.tick_learning();
+        self.render();
+        false
+    }
+    pub unsafe fn stream_tick(&mut self) {
+        if self.running.is_none() {
+            self.stop_stream_timer();
+            return;
+        }
+        if self.handle_stream_events() {
+            self.render();
+            self.track_scroll_blur();
+        }
+        if self.running.as_ref().is_none_or(|r| r.terminal) {
+            self.stop_stream_timer();
+        }
+    }
+    unsafe fn handle_stream_events(&mut self) -> bool {
         let mut clear_attachments = false;
         let mut finished = None;
         let mut events = Vec::new();
         if let Some(r) = &self.running {
             events.extend(r.rx.try_iter());
         }
+        let had_events = !events.is_empty();
         for e in events {
             let kind = e["event"].as_str().unwrap_or("");
             if kind == "waiting" {
@@ -1868,16 +1954,6 @@ impl Panel {
                 }
             }
         }
-        self.source_jobs.retain(|job| match job.try_recv() {
-            Ok((id,result)) => {
-                if let Some(turn)=self.data["turns"].as_array_mut().and_then(|all|all.iter_mut().find(|t|t["id"]==id)){
-                    turn["followup"]=result;
-                }
-                false
-            }
-            Err(mpsc::TryRecvError::Empty)=>true,
-            Err(mpsc::TryRecvError::Disconnected)=>false,
-        });
         if clear_attachments && !self.attachments.is_empty() {
             self.attachments.clear();
             self.attachments_changed();
@@ -1891,22 +1967,10 @@ impl Panel {
             self.quiet_since = Some(Instant::now());
             self.judge("distill.scan", &workspace, &provider);
         }
-        if !self.busy() && self.quiet_since.is_some_and(|at| at.elapsed() >= self.quiet_for) {
-            self.quiet_since = None;
-            if let Some(ws) = self.workspace.clone() {
-                let provider = self.selected.clone();
-                self.judge("distill.flush", &ws, &provider);
-            }
+        if self.running.as_ref().is_none_or(|r| r.terminal) {
+            self.stop_stream_timer();
         }
-        let marked: bool = msg_send![&self.input, hasMarkedText];
-        if !marked {
-            if let Err(e) = self.save_draft() {
-                self.error = format!("초안 저장 실패 · {e}");
-            }
-        }
-        self.tick_learning();
-        self.render();
-        false
+        had_events
     }
     pub(super) unsafe fn tick_learning(&mut self) {
         self.learning.context(self.workspace.as_deref(), self.data["id"].as_str());
@@ -2025,10 +2089,18 @@ impl Panel {
             let _ = r.stop.send(());
             return Ok(false);
         }
+        self.stop_stream_timer();
         if self.unsaved.is_some() || self.error.contains("저장 실패") {
             return Err(self.error.clone());
         }
         Ok(true)
+    }
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if let Some(timer) = self.stream_timer.take() {
+            timer.invalidate();
+        }
     }
 }
 

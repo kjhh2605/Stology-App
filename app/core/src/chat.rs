@@ -104,7 +104,7 @@ pub(crate) fn db(root: &Path) -> Result<Connection> {
     fs::create_dir_all(root)?;
     let mut c = Connection::open(root.join("chat.sqlite3"))?;
     c.busy_timeout(Duration::from_secs(2))?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,provider TEXT NOT NULL,session TEXT,draft TEXT NOT NULL DEFAULT '',needs_new INTEGER NOT NULL DEFAULT 0,created TEXT NOT NULL,updated TEXT NOT NULL,UNIQUE(workspace,provider));
 CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,conversation TEXT NOT NULL,run TEXT NOT NULL,user TEXT NOT NULL,answer TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
