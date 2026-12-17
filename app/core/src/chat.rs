@@ -424,7 +424,10 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
         }
         tx.commit()?;
     }
-    let _switch_lock = if matches!(op,"chat.new"|"chat.open") { Some(ExecutionLock::chat_turn(root)?) } else { None };
+    let _switch_lock = if matches!(op,"chat.new"|"chat.open"|"chat.switch") { Some(ExecutionLock::chat_turn(root)?) } else { None };
+    if op == "chat.switch" {
+        return switch_provider(root, &c, r);
+    }
     if op == "chat.open" {
         let (ws, provider) = key(r)?;
         let target = r["id"].as_str().context("대화를 선택하세요")?;
@@ -490,6 +493,71 @@ pub fn handle(root: &Path, r: &Value) -> Result<Value> {
         _ => bail!("지원하지 않는 채팅 요청"),
     }
     read_conversation_state(root, &c, r, &id)
+}
+
+/// The subject keeps one conversation on screen whichever provider answers it.
+/// A CLI session cannot move to another provider, so a conversation with turns is
+/// archived and the new provider starts afresh; an empty one moves over with its
+/// draft. A conversation left current under the new provider is archived too, so
+/// switching never brings back an older conversation.
+fn switch_provider(root: &Path, c: &Connection, r: &Value) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let (ws, from) = key(r)?;
+    let to = r["to"].as_str().context("공급자를 선택하세요")?;
+    anyhow::ensure!(["codex", "claude"].contains(&to), "지원하지 않는 공급자");
+    let next = json!({"workspace_id": ws, "provider": to});
+    recover(c)?;
+    if from == to {
+        let id = conversation(c, &next)?;
+        return read_conversation_state(root, c, &next, &id);
+    }
+    let current = |p: &str| -> Result<Option<(String, bool, String)>> {
+        Ok(c.query_row(
+            "SELECT id,session IS NULL AND NOT EXISTS(SELECT 1 FROM turns WHERE conversation=conversations.id),draft
+             FROM conversations WHERE workspace=?1 AND provider=?2 AND active=1",
+            params![ws, p],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?)
+    };
+    let shown = current(from)?;
+    let hidden = current(to)?;
+    // Archiving carries automatic note targets forward, as a new conversation does.
+    if shown.as_ref().is_some_and(|(_, empty, _)| !empty) {
+        crate::distill::before_clear(root, c, ws, from)?;
+    }
+    if hidden.as_ref().is_some_and(|(_, empty, _)| !empty) {
+        crate::distill::before_clear(root, c, ws, to)?;
+    }
+    let tx = ImmediateTx::begin(c)?;
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Some((id, empty, draft)) = &hidden {
+        if *empty && draft.is_empty() {
+            c.execute("DELETE FROM conversations WHERE id=?1", [id])?;
+        } else {
+            c.execute("UPDATE conversations SET active=0 WHERE id=?1", [id])?;
+        }
+    }
+    let id = match &shown {
+        Some((id, true, _)) => {
+            c.execute("UPDATE conversations SET provider=?1,updated=?2 WHERE id=?3", params![to, now, id])?;
+            id.clone()
+        }
+        _ => {
+            let draft = shown.as_ref().map(|(_, _, d)| d.as_str()).unwrap_or("");
+            if let Some((old, _, _)) = &shown {
+                c.execute("UPDATE conversations SET active=0,draft='' WHERE id=?1", [old])?;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            c.execute(
+                "INSERT INTO conversations(id,workspace,provider,draft,created,updated) VALUES(?1,?2,?3,?4,?5,?5)",
+                params![id, ws, to, draft, now],
+            )?;
+            id
+        }
+    };
+    c.execute("INSERT OR REPLACE INTO preferences VALUES('provider',?1)", [to])?;
+    tx.commit()?;
+    read_conversation_state(root, c, &next, &id)
 }
 
 pub const MAX_IMAGES: usize = 10;
@@ -1896,6 +1964,55 @@ done
         handle(root,&json!({"op":"chat.new","workspace_id":ws,"provider":"codex","disposition":"delete"})).unwrap();
         assert_eq!(search(&ws),json!([]));
         assert!(open(&ws).is_err());
+    }
+    #[test]
+    fn switching_provider_never_brings_back_an_older_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = uuid::Uuid::new_v4().to_string();
+        let switch = |from: &str, to: &str| handle(root, &json!({"op":"chat.switch","workspace_id":ws,"provider":from,"to":to})).unwrap();
+        let turn = |id: &str, text: &str| {
+            db(root).unwrap().execute("INSERT INTO turns(id,conversation,run,user,answer,state,created) VALUES(?1,?2,'run',?3,'답','completed','now')", params![format!("t-{text}"), id, text]).unwrap();
+        };
+        // An older Claude conversation stays current under Claude, as before the fix.
+        let claude = handle(root, &req(&ws, "claude", "chat.get")).unwrap()["id"].as_str().unwrap().to_owned();
+        turn(&claude, "예전 Claude 질문");
+        // A new, empty Codex conversation with a draft is on screen.
+        let codex = handle(root, &req(&ws, "codex", "chat.get")).unwrap()["id"].as_str().unwrap().to_owned();
+        handle(root, &json!({"op":"chat.draft","workspace_id":ws,"provider":"codex","draft":"쓰던 질문"})).unwrap();
+        // Choosing Claude keeps the empty conversation and its draft.
+        let moved = switch("codex", "claude");
+        assert_eq!(moved["id"], codex);
+        assert_eq!(moved["provider"], "claude");
+        assert_eq!(moved["draft"], "쓰던 질문");
+        assert_eq!(moved["turns"], json!([]));
+        assert_eq!(handle(root, &req(&ws, "claude", "chat.get")).unwrap()["id"], codex);
+        assert_eq!(handle(root, &json!({"op":"chat.preferences"})).unwrap()["provider"], "claude");
+        // The older Claude conversation is archived and can still be found.
+        let found = handle(root, &json!({"op":"chat.search","workspace_id":ws,"provider":"claude","query":"예전"})).unwrap();
+        assert_eq!(found[0]["id"], claude);
+        // Going back to Codex does not reopen anything either.
+        assert_eq!(switch("claude", "codex")["id"], codex);
+        assert_eq!(handle(root, &req(&ws, "codex", "chat.get")).unwrap()["id"], codex);
+        // A conversation with turns is archived; the draft goes with the new one.
+        turn(&codex, "Codex 질문");
+        handle(root, &json!({"op":"chat.draft","workspace_id":ws,"provider":"codex","draft":"다음 질문"})).unwrap();
+        let fresh = switch("codex", "claude");
+        assert_ne!(fresh["id"], codex);
+        assert_ne!(fresh["id"], claude);
+        assert_eq!(fresh["turns"], json!([]));
+        assert_eq!(fresh["draft"], "다음 질문");
+        let archived = handle(root, &json!({"op":"chat.search","workspace_id":ws,"provider":"codex","query":"Codex"})).unwrap();
+        assert_eq!(archived[0]["id"], codex);
+        let c = db(root).unwrap();
+        let (active, draft): (bool, String) = c.query_row("SELECT active,draft FROM conversations WHERE id=?1", [&codex], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(!active);
+        assert_eq!(draft, "");
+        // An empty conversation left behind without a draft is not kept.
+        let left = handle(root, &req(&ws, "codex", "chat.get")).unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(switch("claude", "codex")["id"], fresh["id"]);
+        assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)", [&left], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(handle(root, &json!({"op":"chat.switch","workspace_id":ws,"provider":"codex","to":"agy"})).is_err());
     }
     #[test]
     fn a_running_turn_excludes_reset_but_a_run_step_does_not() {

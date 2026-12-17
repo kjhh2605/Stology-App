@@ -1898,6 +1898,51 @@ impl Panel {
         Ok(())
     }
 
+    /// 모델을 바꿔도 보고 있던 대화는 그대로 둔다. 공급자가 바뀌면 CLI 세션을
+    /// 넘길 수 없으므로, 질문이 있는 대화는 확인을 받고 보관한 뒤 새 대화로 시작한다.
+    unsafe fn choose_model(&mut self, provider: String, model: String) -> Result<(), String> {
+        let changed_provider = provider != self.selected;
+        if changed_provider && self.workspace.is_some() {
+            if self.unsaved.is_some() {
+                return Err("저장하지 못한 답변을 먼저 다시 저장하세요.".into());
+            }
+            let has_history = self.data["turns"].as_array().is_some_and(|t| !t.is_empty()) || !self.data["session_id"].is_null();
+            if has_history {
+                let name = |p: &str| if p == "claude" { "Claude" } else { "Codex" };
+                let title: String = self.data["turns"][0]["user"].as_str().filter(|s| !s.is_empty()).unwrap_or("이미지 질문").chars().take(50).collect();
+                let alert = NSAlert::new(mtm());
+                alert.setMessageText(&NSString::from_str(&format!("{}로 새 대화를 시작할까요?", name(&provider))));
+                alert.setInformativeText(&NSString::from_str(&format!(
+                    "{}와 나눈 대화는 {}로 이어갈 수 없어요. 「{title}」은 보관되어 대화 검색에서 다시 열 수 있고, 입력 중인 질문은 새 대화로 옮겨요.",
+                    name(&self.selected), name(&provider))));
+                for label in ["보관하고 새 대화", "취소"] { alert.addButtonWithTitle(&NSString::from_str(label)); }
+                if alert.runModal() != 1000 { return Ok(()); }
+            }
+        }
+        self.close_warm_stream();
+        self.save_draft()?;
+        if !changed_provider || self.workspace.is_none() {
+            rpc(json!({"op":"chat.preferences","provider":provider,"model":model}))?;
+            self.selected = provider;
+            self.selected_models.insert(self.selected.clone(), model);
+            return Ok(());
+        }
+        let mut request = self.request("chat.switch");
+        request["to"] = json!(provider);
+        rpc(request)?;
+        // 전환은 끝났으므로 모델 저장이 실패해도 새 공급자의 대화를 보인다.
+        self.quiet_since = None;
+        self.notes_changed = true;
+        self.selected = provider;
+        self.positions.remove(&format!("{:?}/{}", self.workspace, self.selected));
+        let saved = rpc(json!({"op":"chat.preferences","provider":self.selected,"model":model}));
+        if saved.is_ok() {
+            self.selected_models.insert(self.selected.clone(), model);
+        }
+        self.load();
+        saved.map(|_| ())
+    }
+
     unsafe fn reopen_history(&mut self, term: &str, scrolled: f64) {
         self.search.setStringValue(&NSString::from_str(term));
         self.history_query = term.to_owned();
@@ -1956,19 +2001,10 @@ impl Panel {
            if self.model_items.get(index).is_some_and(|m| m["helper"] == true) {
                self.restore_model_selection();
            } else if let Some(item) = self.model_items.get(index).cloned() {
-               self.close_warm_stream();
                let provider = strv(&item,"provider");
                let model = strv(&item,"id");
-               let result = self.save_draft().and_then(|_|rpc(json!({"op":"chat.preferences","provider":provider,"model":model})).map(|_|()));
-               match result {
-                   Ok(())=>{
-                       let changed_provider = provider != self.selected;
-                       self.positions.insert(format!("{:?}/{}",self.workspace,self.selected),self.messages.position());
-                       self.selected=provider;
-                       self.selected_models.insert(self.selected.clone(),model);
-                       self.error.clear();
-                       if changed_provider {self.load();}
-                   },
+               match self.choose_model(provider, model) {
+                   Ok(())=>self.error.clear(),
                    Err(e)=>self.error=e,
                }
                self.restore_model_selection();
