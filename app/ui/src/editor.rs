@@ -242,6 +242,12 @@ pub fn take_restyled_lines() -> usize {
 pub unsafe fn quote_bars(text: &NSTextView) -> Vec<NSRect> {
     text.downcast_ref::<MarkdownEditor>().map_or_else(Vec::new, |editor| editor.ivars().quote_bars.borrow().clone())
 }
+/// The bars drawn for the note's rules, in the text view's coordinates.
+/// Read by the regression examples.
+#[allow(dead_code)]
+pub unsafe fn rule_bars(text: &NSTextView) -> Vec<NSRect> {
+    text.downcast_ref::<MarkdownEditor>().map_or_else(Vec::new, |editor| editor.ivars().rule_bars.borrow().clone())
+}
 /// Code blocks highlighted from scratch since the last call: a key in one
 /// block costs that block. Read by the performance example.
 #[allow(dead_code)]
@@ -3068,6 +3074,8 @@ unsafe extern "C" {}
 // line-fragment padding, aligning text at x=30 with the title label.
 const EDITOR_INSET: f64 = 25.0;
 const LINE_PADDING: f64 = 5.0;
+/// The space under a rule's line. Its bar is drawn in the middle of both.
+const RULE_SPACING: f64 = 8.0;
 // The room above the first line of a note.
 const EDITOR_TOP_INSET: f64 = 18.0;
 
@@ -6394,7 +6402,7 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
         let paragraph = NSMutableParagraphStyle::new();
         paragraph.setMinimumLineHeight(24.0);
         paragraph.setMaximumLineHeight(24.0);
-        paragraph.setParagraphSpacing(8.0);
+        paragraph.setParagraphSpacing(RULE_SPACING);
         storage.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
     }
     // A theme has a dozen inks and a long block thousands of tokens.
@@ -6678,9 +6686,17 @@ unsafe fn render_markdown(text: &NSTextView, base_directory: Option<&Path>, prev
             if !in_vp(loc) {
                 continue;
             }
-            if let Some(frame) = laid_out_fragment_rect(text, loc) {
+            if let Some(fragment) = laid_out_fragment(text, loc) {
+                // The middle of the rule's own line and the space under it.
+                // Its fragment also holds the empty last line of a note that
+                // ends under the rule, so the fragment's middle is not it.
+                let frame = fragment_rect(text, &fragment);
+                let middle = fragment.textLineFragments().firstObject().map_or(frame.size.height / 2.0, |line| {
+                    let line = line.typographicBounds();
+                    line.origin.y + (line.size.height + RULE_SPACING) / 2.0
+                });
                 native.ivars().rule_bars.borrow_mut().push(NSRect::new(
-                    NSPoint::new(EDITOR_INSET + LINE_PADDING, frame.origin.y + frame.size.height / 2.0),
+                    NSPoint::new(EDITOR_INSET + LINE_PADDING, frame.origin.y + middle),
                     NSSize::new((text.bounds().size.width - 2.0 * (EDITOR_INSET + LINE_PADDING)).max(1.0), 1.0),
                 ));
             }

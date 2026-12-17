@@ -1701,6 +1701,29 @@ unsafe fn quote_gap(h: &H) {
     assert!(string(h).starts_with("> 인용\n\n| a | b |\n|---|-"), "a table typed under a quote: {:?}", string(h));
 }
 
+/// R-1. A rule's bar stays where it is while the line under it gets its
+/// first character: an empty last line does not drag it down.
+unsafe fn rule_bar_still(h: &H) {
+    let bar = |h: &H| {
+        spin(0.05);
+        let bars = editor::rule_bars(&h.text);
+        assert_eq!(bars.len(), 1, "{:?}: {bars:?}", string(h));
+        bars[0].origin.y
+    };
+    for typed in [false, true] {
+        let start = "차이가 현재 의사결정에\n\n";
+        show(h, start, u16len(start));
+        if typed { type_keys(h, "---"); } else { insert(h, "---\n"); }
+        let empty = bar(h);
+        mark(h, "ㄷ");
+        let composing = bar(h);
+        commit(h, "다");
+        let written = bar(h);
+        assert!((empty - composing).abs() < 0.5, "typed={typed}: the bar moved from {empty} to {composing} while a syllable was composed under it");
+        assert!((empty - written).abs() < 0.5, "typed={typed}: the bar moved from {empty} to {written} when the line under it got text");
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         PANICS.fetch_add(1, Ordering::SeqCst);
@@ -1732,7 +1755,8 @@ fn main() {
             73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0, 239, 154, 95, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ]).unwrap();
         let h = H { text, window, pictures };
-        let checks: [(&str, unsafe fn(&H)); 26] = [
+        let checks: [(&str, unsafe fn(&H)); 27] = [
+            ("R-1 rule bar under an empty last line", rule_bar_still),
             ("X-1 single tilde", single_tilde),
             ("P-1 restyled lines", restyled_lines),
             ("E-1 Tab over a selection", selection_tab),
