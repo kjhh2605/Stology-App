@@ -104,6 +104,13 @@ pub struct ArrowShape {
 pub struct Element {
     pub id: u32,
     pub kind: Kind,
+    // Version 5. Group IDs have a separate namespace from element IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_frame: bool,
     pub a: Point,
     // A text box starts at `a` and is as wide as `b` says while an arrow is
     // attached to it; otherwise its `b` equals `a`.
@@ -145,6 +152,9 @@ impl Element {
         Self {
             id,
             kind,
+            group: None,
+            locked: false,
+            is_frame: false,
             a: at,
             b: at,
             points: Vec::new(),
@@ -321,7 +331,8 @@ impl Element {
             return midpoint(&self.route(items));
         }
         let (a, b) = self.corners(items);
-        [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]
+        let y = if self.is_frame { (a[1] + self.font_size).min(b[1]) } else { (a[1] + b[1]) / 2. };
+        [(a[0] + b[0]) / 2., y]
     }
     /// `label` is the box the line must leave free for the arrow's text.
     pub fn arrow_shape(&self, items: &[Self], label: Option<(Point, Point)>) -> ArrowShape {
@@ -521,6 +532,7 @@ impl Diagram {
             self.0.len() <= 2000,
             "도형은 2,000개까지 저장할 수 있습니다"
         );
+        let mut groups = std::collections::HashMap::new();
         let mut ids = HashSet::new();
         let holders: HashSet<_> = self
             .0
@@ -529,6 +541,10 @@ impl Diagram {
             .map(|e| e.id)
             .collect();
         for e in &self.0 {
+            ensure!(!e.is_frame || e.kind == Kind::Rect, "잘못된 영역 프레임입니다");
+            if let Some(id) = e.group {
+                ensure!(*groups.entry(id).or_insert(e.locked) == e.locked, "그룹 잠금 상태가 다릅니다");
+            }
             ensure!(ids.insert(e.id) && e.id < u32::MAX, "잘못된 도형 ID입니다");
             ensure!(
                 valid_hex(&e.ink) && (e.fill == "none" || valid_hex(&e.fill)) && valid_hex(e.label_color()) && (8. ..=72.).contains(&e.font_size),
@@ -607,8 +623,10 @@ impl Diagram {
         let ([x, y], [right, bottom]) = self.bounds();
         let (w, h) = (right - x, bottom - y);
         let json = quick_xml::escape::escape(serde_json::to_string(self)?).into_owned();
-        // Files without a version 4 option stay readable by earlier releases.
-        let version = if self.needs_version_4() { 4 } else { 3 };
+        // Emit the oldest format that represents all the options in use.
+        let version = if self.0.iter().any(|e| e.locked || e.group.is_some() || e.is_frame) {
+            5
+        } else if self.needs_version_4() { 4 } else { 3 };
         let mut out = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}"><title>{title}</title><metadata><stology-diagram version="{version}">{json}</stology-diagram></metadata>"#
         );
@@ -724,7 +742,7 @@ impl Diagram {
                             model.is_none()
                                 && tag
                                     .try_get_attribute("version")?
-                                    .is_some_and(|a| matches!(a.value.as_ref(), b"1" | b"2" | b"3" | b"4")),
+                                    .is_some_and(|a| matches!(a.value.as_ref(), b"1" | b"2" | b"3" | b"4" | b"5")),
                             "지원하지 않는 편집 데이터입니다"
                         );
                         let inner = reader.read_text(tag.name())?;
@@ -765,9 +783,31 @@ mod tests {
         assert_eq!(Diagram::read(&svg).unwrap(), (d.clone(), "용어 <A&B>".into()));
         let legacy = svg.replace("<title>용어 &lt;A&amp;B&gt;</title>", "");
         assert_eq!(Diagram::read(&legacy).unwrap(), (d, "제목 없음".into()));
-        assert!(Diagram::read(&svg.replace("version=\"3\"", "version=\"5\"")).is_err());
+        assert!(Diagram::read(&svg.replace("version=\"3\"", "version=\"6\"")).is_err());
         assert!(Diagram::read(svg.trim_end_matches("</svg>")).is_err());
         assert!(Diagram::read("<svg/>").is_err());
+    }
+    #[test]
+    fn frame_and_group_metadata_are_optional_and_validated() {
+        let mut frame = boxed(1, [10., 10.], [180., 180.]);
+        let mut child = boxed(2, [40., 60.], [100., 120.]);
+        let old = Diagram(vec![child.clone()]).svg("기존").unwrap();
+        assert!(old.contains(r#"version="3""#));
+        assert!(!old.contains("is_frame") && !old.contains("locked") && !old.contains("group"));
+        frame.is_frame = true;
+        frame.text = "영역".into();
+        frame.group = Some(3);
+        child.group = Some(3);
+        let mut d = Diagram(vec![frame, child]);
+        let svg = d.svg("영역").unwrap();
+        assert!(svg.contains(r#"version="5""#));
+        assert_eq!(Diagram::read(&svg).unwrap().0, d);
+        assert_eq!(d.0[0].label_point(&d.0), [95., 25.]);
+        d.0[1].locked = true;
+        assert!(d.validate().is_err());
+        d.0[0].locked = true;
+        d.0[0].kind = Kind::Ellipse;
+        assert!(d.validate().is_err());
     }
     fn boxed(id: u32, a: Point, b: Point) -> Element {
         let mut e = Element::new(id, Kind::Rect, a);

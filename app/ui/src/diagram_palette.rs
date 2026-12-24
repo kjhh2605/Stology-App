@@ -55,6 +55,7 @@ impl Target {
 impl Model {
     // None means inapplicable, while the empty string indicates mixed colors.
     fn selected_color(&self, target: Target) -> Option<&str> {
+        if self.has_locked() { return None; }
         let mut values = self
             .selected
             .iter()
@@ -69,6 +70,7 @@ impl Model {
         })
     }
     fn apply_color(&mut self, target: Target, value: &str) {
+        if self.has_locked() { return; }
         let old = self.document.clone();
         for &i in &self.selected {
             let e = &mut self.document.0[i];

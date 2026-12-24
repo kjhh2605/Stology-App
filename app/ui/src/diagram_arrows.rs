@@ -92,7 +92,7 @@ impl Model {
         let mut best: Option<(usize, Option<Side>, bool, f64)> = None;
         for (i, e) in self.document.0.iter().enumerate().rev() {
             let label = e.kind == Kind::Text;
-            if !e.kind.holds_arrows() || (label && e.text.is_empty()) {
+            if e.is_frame || !e.kind.holds_arrows() || (label && e.text.is_empty()) {
                 continue;
             }
             let e = self.holder(i);
@@ -168,6 +168,7 @@ impl Model {
     }
     /// Changes every selected arrow in one undo step.
     fn edit_arrows(&mut self, change: impl Fn(&mut Element)) {
+        if self.has_locked() { return; }
         let old = self.document.clone();
         for &i in &self.selected {
             let e = &mut self.document.0[i];
@@ -215,7 +216,7 @@ const STRAIGHT: isize = 12;
 const ELBOW: isize = 13;
 
 impl Surface {
-    unsafe fn menu_item(&self, menu: &NSMenu, title: &str, action: Sel, tag: isize) -> Retained<NSMenuItem> {
+    pub(super) unsafe fn menu_item(&self, menu: &NSMenu, title: &str, action: Sel, tag: isize) -> Retained<NSMenuItem> {
         let item = NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm()),
             &NSString::from_str(title),
@@ -260,21 +261,7 @@ impl Surface {
     }
     /// The context menu of the arrow at `p`, which becomes the selection
     /// unless it is already part of it. Other elements have no menu.
-    pub(super) unsafe fn arrow_menu(&self, p: Point) -> Option<Retained<NSMenu>> {
-        let mut m = self.ivars().model.borrow_mut();
-        let i = m.hit(p, false)?;
-        let arrow = m.document.0[i].clone();
-        if arrow.kind != Kind::Arrow {
-            return None;
-        }
-        if !m.selected.contains(&i) {
-            m.selected = vec![i];
-        }
-        drop(m);
-        self.refresh();
-        let menu = NSMenu::new(mtm());
-        menu.setAllowsContextMenuPlugIns(false);
-        menu.setAutoenablesItems(false);
+    pub(super) unsafe fn arrow_items(&self, menu: &NSMenu, arrow: &Element) {
         let (line, line_symbol, line_tag) = if arrow.dashed {
             ("실선으로 전환", "minus", SOLID)
         } else {
@@ -293,8 +280,7 @@ impl Surface {
             item.setImage(direction.image().as_deref());
             item.setState((Direction::of(&arrow) == Some(direction)) as _);
         }
-        editor::menu_icons::inline(&menu);
-        Some(menu)
+
     }
     pub(super) fn edit_arrow(&self, tag: isize) {
         self.ivars().model.borrow_mut().edit_arrows(|e| match tag {

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 const TYPE: &str = "app.stology.local.diagram-selection-v1";
 impl Model {
-    fn selection(&self) -> Diagram {
+    pub(super) fn selection(&self) -> Diagram {
         let ids: HashSet<_> = self
             .selected
             .iter()
@@ -33,7 +33,7 @@ impl Model {
         group
     }
 
-    fn insert_selection(&mut self, mut group: Diagram, step: usize) -> bool {
+    pub(super) fn insert_selection(&mut self, mut group: Diagram, step: usize) -> bool {
         if group.0.is_empty()
             || group.validate().is_err()
             || self.document.0.len() + group.0.len() > 2000
@@ -43,6 +43,9 @@ impl Model {
         let used: HashSet<_> = self.document.0.iter().map(|e| e.id).collect();
         let free = (1..).filter(|id| !used.contains(id));
         let ids: HashMap<_, _> = group.0.iter().map(|e| e.id).zip(free).collect();
+        let used_groups: HashSet<_> = self.document.0.iter().filter_map(|e| e.group).collect();
+        let mut free_groups = (1..).filter(|id| !used_groups.contains(id));
+        let mut groups = HashMap::new();
         let mut low = [WIDTH, HEIGHT];
         let mut room = [WIDTH, HEIGHT];
         for e in &group.0 {
@@ -63,6 +66,11 @@ impl Model {
         });
         for e in &mut group.0 {
             e.id = ids[&e.id];
+            e.group = e.group.map(|id| {
+                *groups
+                    .entry(id)
+                    .or_insert_with(|| free_groups.next().unwrap())
+            });
             e.from = e.from.map(|id| ids[&id]);
             e.to = e.to.map(|id| ids[&id]);
             for p in e.points.iter_mut().chain([&mut e.a, &mut e.b]) {
@@ -88,42 +96,20 @@ impl Model {
 }
 
 impl Surface {
-    pub(super) fn clipboard_shortcut(&self, event: &NSEvent) -> bool {
-        let flags = event.modifierFlags();
-        if !flags.contains(NSEventModifierFlags::Command)
-            || flags.intersects(
-                NSEventModifierFlags::Control
-                    | NSEventModifierFlags::Option
-                    | NSEventModifierFlags::Shift,
-            )
-            || !matches!(event.keyCode(), 8 | 9)
-            || self.ivars().field.borrow().is_some()
-            || !self
-                .window()
-                .and_then(|w| w.firstResponder())
-                .is_some_and(|r| std::ptr::eq(&*r, (self as *const Self).cast()))
-        {
-            return false;
-        }
-        if event.keyCode() == 8 {
-            self.copy_selection();
-        } else {
-            self.paste_selection();
-        }
-        true
-    }
-
-    pub(super) fn copy_selection(&self) {
+    pub(super) fn copy_selection(&self) -> bool {
         let group = self.ivars().model.borrow().selection();
         if group.0.is_empty() {
-            return;
+            return false;
         }
         let Ok(json) = serde_json::to_string(&group) else {
-            return;
+            return false;
         };
+        if json.len() > stology_core::diagram_svg::LIMIT {
+            return false;
+        }
         let board = NSPasteboard::generalPasteboard();
         board.clearContents();
-        board.setString_forType(&NSString::from_str(&json), &NSString::from_str(TYPE));
+        board.setString_forType(&NSString::from_str(&json), &NSString::from_str(TYPE))
     }
 
     pub(super) fn paste_selection(&self) {
@@ -221,5 +207,123 @@ mod tests {
         assert!(!m.insert_selection(Diagram(vec![before.0[2].clone()]), 2));
         assert_eq!(m.document, before);
         assert_eq!(m.undo.len(), 1);
+    }
+
+    #[test]
+    fn stacking_keeps_relative_order_selection_and_links() {
+        use Action::*;
+        let mut m = model();
+        for id in [40, 50] {
+            m.document.0.push(Element::new(id, Kind::Rect, [20., 30.]));
+        }
+        m.selected = vec![0, 2];
+        let ids = |m: &Model| m.document.0.iter().map(|e| e.id).collect::<Vec<_>>();
+        m.arrange(Forward, None);
+        assert_eq!(ids(&m), [20, 10, 40, 30, 50]);
+        assert_eq!(m.selected, [1, 3]);
+        m.arrange(Backward, None);
+        assert_eq!(ids(&m), [10, 20, 30, 40, 50]);
+        m.arrange(Front, None);
+        assert_eq!(ids(&m), [20, 40, 50, 10, 30]);
+        assert!(!m.enabled(Front));
+        assert_eq!(m.document.0[4].from, Some(10));
+        m.arrange(Back, None);
+        assert_eq!(ids(&m), [10, 30, 20, 40, 50]);
+        assert!(!m.enabled(Backward));
+        m.command(7);
+        assert_eq!(ids(&m), [20, 40, 50, 10, 30]);
+        m.command(8);
+        assert_eq!(m.document.0[1].to, Some(20));
+    }
+    #[test]
+    fn group_copy_is_independent_and_locked_frame_roundtrips() {
+        use Action::*;
+        let mut m = model();
+        m.arrange(Group, None);
+        m.select_item(1, false);
+        assert_eq!(m.selected, [0, 1, 2]);
+        m.arrange(Duplicate, None);
+        assert_ne!(m.document.0[3].group, m.document.0[0].group);
+        m.arrange(Ungroup, None);
+        assert!(m.document.0[3..].iter().all(|e| e.group.is_none()));
+        m.arrange(Frame, None);
+        m.arrange(Lock, None);
+        let locked = m.document.clone();
+        let svg = locked.svg("그룹").unwrap();
+        assert!(svg.contains("stology-diagram version=\"5\""));
+        assert_eq!(Diagram::read(&svg).unwrap().0, locked);
+        m.nudge([1., 0.]);
+        m.command(9);
+        assert_eq!(m.document, locked);
+        m.arrange(Unlock, None);
+        m.nudge([10., 10.]);
+        assert_eq!(m.document.0[4].a, [130., 120.]);
+        assert!(m.document.0[3].is_frame);
+        assert_eq!(m.document.0[0], locked.0[0]);
+    }
+    #[test]
+    fn cut_preserves_unselected_arrows_and_delete_respects_their_lock() {
+        for action in [Action::Cut, Action::Delete] {
+            let mut m = model();
+            m.selected = vec![0];
+            m.document.0[2].locked = action == Action::Delete;
+            let original = m.document.clone();
+            let start = original.0[2].ends(&original.0).0;
+            m.arrange(action, None);
+            assert_eq!(m.document.0.len(), 2);
+            assert_eq!((m.document.0[1].from, m.document.0[1].a), (None, start));
+            m.document.validate().unwrap();
+            m.command(7);
+            assert_eq!(m.document, original);
+        }
+    }
+    #[test]
+    fn alignment_distribution_and_matching_ignore_connectors() {
+        use Action::*;
+        let mut m = model();
+        let mut third = Element::new(40, Kind::Rect, [400., 50.]);
+        third.b = [440., 70.];
+        m.document.0.push(third);
+        m.arrange(All, None);
+        m.arrange(Top, None);
+        m.arrange(Size, None);
+        m.arrange(Horizontal, None);
+        assert_eq!(m.bounds(1), ([210., 30.], [290., 90.]));
+        assert_eq!(m.bounds(3), ([400., 30.], [480., 90.]));
+        assert_eq!(m.document.0[2].to, Some(20));
+        m.command(7);
+        assert_eq!(m.bounds(1).0, [180., 30.]);
+    }
+    #[test]
+    fn resize_preserves_aspect_and_uses_a_single_history_entry() {
+        let mut m = model();
+        m.selected = vec![0, 1];
+        m.start([260., 190.]);
+        m.update([500., 210.], false);
+        m.end();
+        assert_eq!(m.bounds(0), ([20., 30.], [180., 150.]));
+        assert_eq!(m.bounds(1).1, [500., 350.]);
+        assert_eq!(m.undo.len(), 1);
+        m.selected = vec![0];
+        m.start([20., 30.]);
+        m.update([100., 30.], true);
+        m.end();
+        assert_eq!(m.bounds(0), ([100., 90.], [180., 150.]));
+        assert_eq!(m.handles().len(), 8);
+    }
+    #[test]
+    fn cycling_and_styles_are_independent_of_order() {
+        let mut m = model();
+        m.selected = vec![0];
+        m.document.0[0].fill = "#E7E5FF".into();
+        let source = m.document.0[0].clone();
+        m.arrange(Action::Duplicate, None);
+        assert_eq!(m.next_hit([70., 70.]), Some(0));
+        m.select_item(0, false);
+        assert_eq!(m.next_hit([70., 70.]), Some(3));
+        m.select_item(1, false);
+        m.arrange(Action::PasteStyle, Some(&source));
+        assert_eq!(m.document.0[1].fill, source.fill);
+        assert_ne!(m.document.0[1].kind, source.kind);
     }
 }

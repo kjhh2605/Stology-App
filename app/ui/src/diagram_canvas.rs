@@ -19,6 +19,11 @@ use stology_core::diagram_svg::Side;
 
 #[path = "diagram_selection.rs"]
 mod diagram_selection;
+#[path = "diagram_arrange.rs"]
+mod diagram_arrange;
+use diagram_arrange::Action;
+#[path = "diagram_menu.rs"]
+mod diagram_menu;
 
 #[path = "diagram_guides.rs"]
 mod diagram_guides;
@@ -49,7 +54,7 @@ const KINDS: [Kind; 6] = [
 enum Motion {
     Create,
     Move { min: Point, max: Point },
-    Resize,
+    Resize([i8;2], (Point,Point)),
     Endpoint(bool),
 }
 struct Gesture {
@@ -100,7 +105,10 @@ impl Model {
         e.corners(&self.document.0)
     }
     fn hit(&self, p: Point, shapes: bool) -> Option<usize> {
-        self.document.0.iter().enumerate().rev().find_map(|(i, e)| {
+        self.hits(p, shapes).next()
+    }
+    fn hits(&self, p:Point, shapes:bool)->impl Iterator<Item=usize> + '_ {
+        self.document.0.iter().enumerate().rev().filter_map(move |(i, e)| {
             if shapes && !e.kind.shape() {
                 return None;
             }
@@ -133,6 +141,11 @@ impl Model {
             hit.then_some(i)
         })
     }
+    fn next_hit(&self,p:Point)->Option<usize>{
+        let hits:Vec<_>=self.hits(p,false).collect();
+        let current=hits.iter().position(|i|self.selected.contains(i)).unwrap_or(0);
+        hits.iter().skip(current+1).copied().find(|i|!self.selected.contains(i)).or_else(||hits.first().copied())
+    }
     fn start(&mut self, p: Point) {
         let selecting = self.tool == 0 || self.tool == AREA_SELECT;
         let hit = selecting.then(|| self.hit(p, false)).flatten();
@@ -144,27 +157,14 @@ impl Model {
         }
         let before = self.document.clone();
         let motion = if selecting {
-            let handle = self
-                .single_selection()
-                .filter(|_| self.tool == 0)
-                .and_then(|i| {
-                    let e = &self.document.0[i];
-                    if e.kind == Kind::Arrow {
-                        let (a, b) = e.ends(&self.document.0);
-                        [a, b]
-                            .iter()
-                            .position(|&q| near(p, q))
-                            .map(|n| Motion::Endpoint(n == 0))
-                    } else {
-                        near(p, self.bounds(i).1).then_some(Motion::Resize)
-                    }
-                });
+            let handle = self.handle_at(p);
             if let Some(handle) = handle {
                 handle
             } else {
                 if !on_selection {
-                    self.selected = hit.into_iter().collect();
+                    if let Some(i)=hit {self.select_item(i,false);} else {self.selected.clear();}
                 }
+                if self.has_locked() { return; }
                 let mut min = [0_f64; 2];
                 let mut max = [WIDTH, HEIGHT];
                 for &i in &self.selected {
@@ -245,6 +245,10 @@ impl Model {
             unsafe { fit_labels(&mut self.document) };
             return;
         }
+        if let Motion::Resize(h,bounds)=g.motion{
+            self.resize(p,h,bounds,constrain);
+            return;
+        }
         let Some(i) = self.single_selection() else {
             return;
         };
@@ -270,7 +274,7 @@ impl Model {
             unsafe { fit_labels(&mut self.document) };
             return;
         }
-        let y = g.at[1];
+
         let e = &mut self.document.0[i];
         match g.motion {
             Motion::Create if e.kind == Kind::Pen => {
@@ -281,29 +285,7 @@ impl Model {
             }
             Motion::Create => e.b = p,
             Motion::Move { .. } | Motion::Endpoint(_) => unreachable!(),
-            Motion::Resize => {
-                let original = &g.before.0[i];
-                let (a, b) = original.corners(&g.before.0);
-                if e.kind == Kind::Text {
-                    e.font_size = (original.font_size + (p[1] - y)).clamp(8., 72.);
-                    unsafe { fit_labels(&mut self.document) };
-                } else {
-                    let end = [
-                        p[0].max(a[0] + 1.).min(WIDTH),
-                        p[1].max(a[1] + 1.).min(HEIGHT),
-                    ];
-                    e.a = a;
-                    e.b = end;
-                    if e.kind == Kind::Pen {
-                        for (q, old) in e.points.iter_mut().zip(&original.points) {
-                            for k in 0..2 {
-                                q[k] = a[k]
-                                    + (old[k] - a[k]) * (end[k] - a[k]) / (b[k] - a[k]).max(1.);
-                            }
-                        }
-                    }
-                }
-            }
+            Motion::Resize(..)=>unreachable!(),
         }
     }
     fn end(&mut self) {
@@ -320,9 +302,10 @@ impl Model {
                     .filter_map(|(i, e)| {
                         let bounds = unsafe { element_bounds(e, &self.document) };
                         let visible = NSIntersectionRect(bounds, region([0., 0.], [WIDTH, HEIGHT]));
-                        NSContainsRect(area, visible).then_some(i)
+                        (!e.locked && NSContainsRect(area, visible)).then_some(i)
                     })
                     .collect();
+                self.complete_groups();
             }
             return;
         }
@@ -385,7 +368,7 @@ impl Model {
             return;
         }
         let old = self.document.clone();
-        if tag == 9 {
+        if tag == 9 && !self.has_locked() {
             let ids: std::collections::HashSet<_> = self
                 .selected
                 .iter()
@@ -397,6 +380,7 @@ impl Model {
     }
     /// Removes elements together with the arrows attached to them.
     fn remove(&mut self, ids: &std::collections::HashSet<u32>) {
+        self.detach_links(ids, false);
         self.document.0.retain(|e| {
             ![Some(e.id), e.from, e.to]
                 .into_iter()
@@ -405,6 +389,17 @@ impl Model {
         });
         unsafe { fit_labels(&mut self.document) };
         self.selected.clear();
+    }
+    // Preserve protected arrows on deletion, and all unselected arrows on cut.
+    fn detach_links(&mut self,ids:&std::collections::HashSet<u32>,cut:bool) {
+        for i in 0..self.document.0.len() {
+            let e=&self.document.0[i];
+            if (!cut && !e.locked) || e.kind!=Kind::Arrow {continue;}
+            let (a,b)=e.ends(&self.document.0);
+            let e=&mut self.document.0[i];
+            if e.from.is_some_and(|id|ids.contains(&id)){(e.from,e.from_side,e.from_at,e.a)=(None,None,None,a);}
+            if e.to.is_some_and(|id|ids.contains(&id)){(e.to,e.to_side,e.to_at,e.b)=(None,None,None,b);}
+        }
     }
 }
 fn near(p: Point, q: Point) -> bool {
@@ -419,6 +414,8 @@ fn distance(p: Point, a: Point, b: Point) -> f64 {
 struct SurfaceState {
     minimap: std::cell::OnceCell<Retained<Minimap>>,
     model: RefCell<Model>,
+    style: RefCell<Option<Element>>,
+    cycle: std::cell::Cell<Option<usize>>,
     paste_sequence: std::cell::Cell<(isize, usize)>,
     pan_anchor: std::cell::Cell<Option<NSPoint>>,
     field: RefCell<Option<(usize, Retained<NSTextField>)>>,
@@ -467,9 +464,20 @@ define_class!(
                 if editing.as_ref().is_some_and(|(edited, ..)| *edited == i) { continue; }
                 let(a,b)=m.bounds(i);
                 let path=NSBezierPath::bezierPathWithRect(NSInsetRect(region(a,b), -1., -1.));crate::theme::accent_medium(1.0).setStroke();let dash=[3.,3.];path.setLineDash_count_phase(dash.as_ptr(),2,0.);path.stroke();
-                if m.selected.len() != 1 || m.tool == AREA_SELECT { continue; }
-                let e=&m.document.0[i];let handles=if e.kind==Kind::Arrow{let(a,b)=e.ends(&m.document.0);vec![a,b]}else{vec![b]};
-                for [x,y] in handles{crate::theme::accent_medium(1.0).setFill();NSBezierPath::fillRect(rect(x-3.5,y-3.5,7.,7.));}
+            }
+            if editing.is_none() {
+                if m.selected.len()>1 {
+                    let (a,b)=m.extent(&m.selected);
+                    crate::theme::accent_medium(0.6).setStroke();
+                    NSBezierPath::bezierPathWithRect(region(a,b)).stroke();
+                }
+                if m.has_locked() {
+                    let (a,_)=m.extent(&m.selected);
+                    if let Some(icon)=editor::menu_symbol("lock.fill"){
+                        icon.drawInRect(rect(a[0],(a[1]-18.).max(0.),14.,14.));
+                    }
+                }
+                for [x,y] in m.handles(){crate::theme::accent_medium(1.0).setFill();NSBezierPath::fillRect(rect(x-3.5,y-3.5,7.,7.));}
             }
             // The text being typed sits where it will stay, in a light frame of its own.
             if let Some((.., frame)) = editing {
@@ -503,18 +511,19 @@ define_class!(
             self.ivars().pan_anchor.set(None);
             self.finish_text(true);self.focus();let p=self.point(event);
             let mut m=self.ivars().model.borrow_mut();
-            if matches!(m.tool, 0 | AREA_SELECT) && event.modifierFlags().contains(NSEventModifierFlags::Shift) {
+            if matches!(m.tool, 0 | AREA_SELECT) && m.handle_at(p).is_none() && event.modifierFlags().contains(NSEventModifierFlags::Shift) {
                 if let Some(i) = m.hit(p, false) {
-                    match m.selected.binary_search(&i) {
-                        Ok(pos) => { m.selected.remove(pos); }
-                        Err(pos) => m.selected.insert(pos, i),
-                    }
+                    m.select_item(i,true);
                     drop(m);
                     self.refresh();
                     return;
                 }
             }
-            if event.clickCount()==2 && m.tool==0 && m.hit(p,false).is_some(){m.selected=m.hit(p,false).into_iter().collect();drop(m);self.edit_text();self.refresh();return}
+            let cycle=m.tool==0 && event.modifierFlags().contains(NSEventModifierFlags::Option);
+            self.ivars().cycle.set(if cycle {m.next_hit(p)} else {None});
+            if !cycle && event.clickCount()==2 && m.tool==0 {
+                if let Some(i)=m.hit(p,false){m.select_item(i,false);drop(m);self.edit_index(i);self.refresh();return}
+            }
             let p = if m.tool == ARROW_TOOL { m.aim_start(p, self.snap_radius(event)) } else { p };
             m.start(p);let text=m.tool==6 && m.drag.is_some();
             if m.tool == 0 && m.selected.is_empty() {
@@ -525,7 +534,7 @@ define_class!(
             }
             if text{m.end();} drop(m);if text{self.edit_text()}self.refresh();
         }}
-        #[unsafe(method(mouseDragged:))]fn dragged(&self,event:&NSEvent){if let Some(anchor) = self.ivars().pan_anchor.get() {
+        #[unsafe(method(mouseDragged:))]fn dragged(&self,event:&NSEvent){self.ivars().cycle.set(None);if let Some(anchor) = self.ivars().pan_anchor.get() {
                 self.pan_to_pointer(anchor, event);
             } else {
                 let p=self.point(event);
@@ -555,15 +564,19 @@ define_class!(
             let mut m = self.ivars().model.borrow_mut();
             if let Some((_,end)) = &mut m.marquee { *end = self.point(event); }
             m.end();
+            if let Some(i)=self.ivars().cycle.take().filter(|&i|i<m.document.0.len()){m.select_item(i,false);}
             drop(m);
             self.refresh();
         }
         #[unsafe(method(openColors:))] fn open_colors(&self,b:&NSButton){unsafe{self.finish_text(true);}self.palette().open(b,&self.ivars().model.borrow());}
-        // Right-clicking an arrow selects it and offers its line, route and direction.
+        // Offer shared object commands alongside arrow-specific settings.
         #[unsafe(method(menuForEvent:))] fn menu(&self,event:&NSEvent)->*mut NSMenu{unsafe{
             self.palette().close();self.finish_text(true);self.focus();
-            self.arrow_menu(self.point(event)).map_or(std::ptr::null_mut(),Retained::autorelease_return)
+            Retained::autorelease_return(self.context_menu(self.point(event)))
         }}
+        #[unsafe(method(diagramAction:))] fn diagram_action(&self,item:&NSMenuItem){self.menu_action(item.tag());}
+        #[unsafe(method(cut:))] fn cut(&self,_:Option<&AnyObject>){self.perform_action(Action::Cut);}
+        #[unsafe(method(selectAll:))] fn select_all(&self,_:Option<&AnyObject>){self.perform_action(Action::All);}
         #[unsafe(method(arrowEdit:))] fn arrow_edit(&self,item:&NSMenuItem){self.edit_arrow(item.tag());}
         #[unsafe(method(arrowKind:))] fn arrow_kind(&self,item:&NSMenuItem){self.choose_arrow_kind(item.tag());}
         #[unsafe(method(arrowKeep:))] fn arrow_keep(&self,_:&NSMenuItem){self.keep_arrow_tool();}
@@ -601,7 +614,7 @@ define_class!(
         #[unsafe(method(redo:))]
         fn redo(&self,_:Option<&AnyObject>){self.run(8);}
         #[unsafe(method(performKeyEquivalent:))]unsafe fn equivalent(&self,event:&NSEvent)->bool{
-            if self.clipboard_shortcut(event) || self.zoom_shortcut(event) {true}
+            if self.zoom_shortcut(event) || self.object_shortcut(event) {true}
             else if self.ivars().field.borrow().is_none() && event.modifierFlags().contains(NSEventModifierFlags::Command) && event.keyCode()==6{
                 self.run(if event.modifierFlags().contains(NSEventModifierFlags::Shift){8}else{7});true
             }else{msg_send![super(self),performKeyEquivalent:event]}
@@ -609,6 +622,10 @@ define_class!(
         #[unsafe(method(keyDown:))]unsafe fn key(&self,event:&NSEvent){
             if event.modifierFlags().intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option) {
                 let _:()=msg_send![super(self),keyDown:event];
+            } else if matches!(event.keyCode(),123..=126){
+                let step=if event.modifierFlags().contains(NSEventModifierFlags::Shift){10.}else{1.};
+                self.ivars().model.borrow_mut().nudge([[-step,0.],[step,0.],[0.,step],[0.,-step]][(event.keyCode()-123) as usize]);
+                self.refresh();
             } else {match event.keyCode(){51|117=>self.run(9),36|76=>self.edit_text(),46=>self.run(AREA_SELECT),53=>{self.run(0);self.ivars().model.borrow_mut().selected.clear();self.refresh();},
                 code=>if let Some(i)=[9,15,31,2,0,35,17].iter().position(|&k|k==code){self.run(i);}else{let _:()=msg_send![super(self),keyDown:event];}
             }}
@@ -679,7 +696,7 @@ impl Surface {
     fn refresh(&self) {
         self.redraw_document();
         let m = self.ivars().model.borrow();
-        let has_selection = !m.selected.is_empty();
+        let has_selection = !m.selected.is_empty() && !m.has_locked();
         self.palette().refresh(&m);
         let lock = self.lock_dot();
         lock.removeFromSuperview();
@@ -708,6 +725,7 @@ impl Surface {
         }
     }
     fn run(&self, tag: usize) {
+        self.ivars().cycle.set(None);
         self.ivars().model.borrow_mut().command(tag);
         self.refresh();
     }
@@ -723,11 +741,14 @@ impl Surface {
     }
     unsafe fn edit_text(&self) {
         let m = self.ivars().model.borrow();
-        let Some(i) = m.single_selection() else {
-            return;
-        };
+        let i=m.single_selection().or_else(||m.selected.iter().copied().find(|&i|m.document.0[i].is_frame));
+        drop(m);
+        if let Some(i)=i{self.edit_index(i);}
+    }
+    unsafe fn edit_index(&self,i:usize){
+        let m=self.ivars().model.borrow();
         let e = &m.document.0[i];
-        if e.kind == Kind::Pen {
+        if e.locked || e.kind == Kind::Pen {
             return;
         }
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm()), NSRect::ZERO);
@@ -839,6 +860,8 @@ impl Canvas {
         let root = view(NSRect::ZERO);
         let allocated = Surface::alloc(mtm()).set_ivars(SurfaceState {
             minimap: Default::default(),
+            style: Default::default(),
+            cycle: Default::default(),
             paste_sequence: Default::default(),
             pan_anchor: Default::default(),
             model: RefCell::new(Model {

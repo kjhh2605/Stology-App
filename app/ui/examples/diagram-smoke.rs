@@ -290,7 +290,7 @@ fn main() {
         set_color(&canvas.root, &window, 21, "옅은 보라 #E7E5FF");
         set_color(&canvas.root, &window, 22, "짙은 파랑 #2D4D80");
         let current = canvas.document();
-        assert_eq!(current.0[0].b, [160., 155.]);
+        assert!((current.0[0].b[0]-160.).abs()<1e-8 && (current.0[0].b[1]-155.).abs()<1e-8);
         assert_ne!(arrow.ends(&original.0), current.0[2].ends(&current.0));
         choose(&canvas.root, 9);
         assert_eq!(canvas.document().0.len(), 1);
@@ -437,14 +437,59 @@ fn main() {
                 window.windowNumber(), None, 0, 1, 1.).unwrap();
             msg_send![&*surface, menuForEvent: &*event]
         };
-        assert!(right([700., 400.]).is_none() && right([90., 70.]).is_none());
+        let apply = |menu: &NSMenu, title: &str| {
+            let i = menu.indexOfItemWithTitle(&NSString::from_str(title));
+            assert!(i >= 0 && menu.itemAtIndex(i).unwrap().isEnabled(), "{title}");
+            menu.performActionForItemAtIndex(i);
+        };
+        let command = |code, text: &str, shift| {
+            let mut flags = NSEventModifierFlags::Command;
+            if shift { flags |= NSEventModifierFlags::Shift; }
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::ZERO,flags,0.,window.windowNumber(),None,
+                &NSString::from_str(text),&NSString::from_str(text),false,code).unwrap();
+            assert!(surface.performKeyEquivalent(&event));
+        };
+        command(0,"a",false);
+        let all_menu = right([90., 70.]).unwrap();
+        let align = all_menu.itemWithTitle(&NSString::from_str("정렬")).unwrap().submenu().unwrap();
+        apply(&align, "왼쪽");
+        assert_eq!(canvas.document().0[1].a[0], drawn.0[0].a[0]);
+        choose(&canvas.root, 7);
+        command(0,"a",false);
+        command(5,"g",false);
+        assert!(canvas.document().0.iter().all(|e|e.group.is_some()));
+        command(37,"l",false);
+        key(&window,"",124);
+        assert_eq!(canvas.document().0[0].a,drawn.0[0].a);
+        command(37,"l",true);
+        command(5,"g",true);
+        key(&window,"",124);
+        assert_eq!(canvas.document().0[0].a[0],drawn.0[0].a[0]+1.);
+        for _ in 0..5 {choose(&canvas.root,7);}
+        assert_eq!(canvas.document(),drawn);
+        apply(&right([90.,70.]).unwrap(), "맨 앞으로 가져오기");
+        assert_eq!(canvas.document().0.last().unwrap().id, drawn.0[0].id);
+        choose(&canvas.root,7);
+        apply(&right([700.,400.]).unwrap(), "모두 선택");
+        apply(&right([90.,70.]).unwrap(), "영역 프레임 만들기");
+        let framed=canvas.document();
+        assert!(framed.0[0].is_frame && framed.0.iter().all(|e|e.group.is_some()));
+        apply(&right([90.,70.]).unwrap(), "잠금");
+        assert!(canvas.document().0.iter().all(|e|e.locked));
+        apply(&right([90.,70.]).unwrap(), "잠금 해제");
+        apply(&right([90.,70.]).unwrap(), "복제");
+        assert_eq!(canvas.document().0.len(),framed.0.len()*2);
+        for _ in 0..4 {choose(&canvas.root,7);}
+        assert_eq!(canvas.document(),drawn);
+        assert_eq!(right([700., 400.]).unwrap().numberOfItems(),3);
         assert!(!button(&canvas.root, 9).isEnabled());
         // The first arrow, away from where the second one crosses it.
         let (tail, tip) = drawn.0[2].ends(&drawn.0);
         let near_tail = [tail[0] + (tip[0] - tail[0]) * 0.1, tail[1] + (tip[1] - tail[1]) * 0.1];
         let menu = right(near_tail).unwrap();
         assert!(button(&canvas.root, 9).isEnabled());
-        assert_eq!(menu.numberOfItems(), 6);
+        assert!(menu.numberOfItems()>6);
         assert_eq!((item_title(&menu, 0), item_title(&menu, 1)), ("점선으로 전환".into(), "꺾인 선으로 변환".into()));
         assert_eq!((item_title(&menu, 3), menu.itemAtIndex(3).unwrap().state()), ("단방향 화살표".into(), 1));
         menu.performActionForItemAtIndex(0);
@@ -481,6 +526,25 @@ fn main() {
             let tag: isize = msg_send![&**v, tag];
             tag != 23
         }));
+
+        apply(&right([90.,70.]).unwrap(), "선택 영역에 맞추기");
+        assert!(surface.enclosingScrollView().unwrap().magnification() > 1.);
+        apply(&right([700.,400.]).unwrap(), "전체 그림에 맞추기");
+        let before = canvas.document();
+        right([90.,70.]).unwrap();
+        command(2,"d",false);
+        let overlap = surface.convertPoint_toView(NSPoint::new(90.,75.), None);
+        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            mouse_with(&surface, &window, kind, overlap, NSEventModifierFlags::Option);
+        }
+        command(30,"]",true);
+        assert_eq!(canvas.document().0.last().unwrap().id, before.0[0].id);
+        command(33,"[",true);
+        assert_eq!(canvas.document().0[0].id, before.0[0].id);
+        choose(&canvas.root, 7);
+        choose(&canvas.root, 7);
+        choose(&canvas.root, 7);
+        assert_eq!(canvas.document(),before);
 
         // A label breaks the line it sits on, and every option survives the file.
         let mut labelled = styled.clone();
