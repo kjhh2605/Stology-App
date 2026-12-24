@@ -105,7 +105,9 @@ fn main() {
         window.setContentView(Some(&scroll));
         window.makeFirstResponder(Some(&text));
         editor::set_image_importer(import);
-        let png = std::fs::read(std::env::var("STOLOGY_IMAGE_FIXTURE").unwrap()).unwrap();
+        let fixture = std::fs::read(std::env::var("STOLOGY_IMAGE_FIXTURE").unwrap()).unwrap();
+        let jpeg = NSString::from_str("public.jpeg");
+        let kind = if fixture.starts_with(&[0xff, 0xd8, 0xff]) { &*jpeg } else { NSPasteboardTypePNG };
         let board = NSPasteboard::generalPasteboard();
         // Preserve the general pasteboard across this native test, including image representations.
         let saved: Vec<_> = board
@@ -115,7 +117,7 @@ fn main() {
             .filter_map(|t| board.dataForType(&t).map(|d| (t, d)))
             .collect();
         board.clearContents();
-        board.setData_forType(Some(&NSData::with_bytes(&png)), NSPasteboardTypePNG);
+        board.setData_forType(Some(&NSData::with_bytes(&fixture)), kind);
         text.setString(&NSString::from_str("앞 문단\n\n뒷 문단"));
         text.setSelectedRange(NSRange::new(6, 0));
         let item = NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -127,11 +129,41 @@ fn main() {
         let enabled: bool = msg_send![&*text,validateUserInterfaceItem:&*item];
         assert!(enabled, "image-only clipboard must enable Cmd+V");
         let _: () = msg_send![&*text,paste:std::ptr::null::<objc2::runtime::AnyObject>()];
+        let click_image = || {
+            let view = image(&text);
+            let point = view.convertPoint_toView(view.bounds().mid(), None);
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 1, 1.).unwrap();
+                if kind == NSEventType::LeftMouseDown { view.mouseDown(&event); } else { view.mouseUp(&event); }
+            }
+        };
+        text.undoManager().unwrap().removeAllActions();
+        let before_copy = text.string().to_string();
+        click_image();
+        let copy_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("복사"),
+            Some(objc2::sel!(copy:)),
+            &NSString::from_str("c"),
+        );
+        board.clearContents();
+        let can_copy: bool = msg_send![&*text,validateUserInterfaceItem:&*copy_item];
+        let _: () = msg_send![&*text,copy:std::ptr::null::<objc2::runtime::AnyObject>()];
+        let copied_image = board.dataForType(kind).map(|d| d.to_vec());
+        let can_paste: bool = msg_send![&*text,validateUserInterfaceItem:&*item];
+        let _: () = msg_send![&*text,paste:std::ptr::null::<objc2::runtime::AnyObject>()];
         board.clearContents();
         for (t, d) in saved {
             board.setData_forType(Some(&d), &t);
         }
+        assert!(can_copy && can_paste);
+        assert_eq!(copied_image.as_deref(), Some(fixture.as_slice()));
+        assert_eq!(text.string().to_string().matches("이미지/test.png").count(), 2);
+        text.undoManager().unwrap().undo();
+        editor::style_with_base(&text, None);
         let pasted = text.string().to_string();
+        assert_eq!(pasted, before_copy);
         assert!(pasted.contains("이미지/test.png"));
         assert!(pasted.contains("앞 문단"));
         assert!(pasted.contains("뒷 문단"));
@@ -147,13 +179,7 @@ fn main() {
         let right = image(&text);
         assert!(right.frame().origin.x > 300.);
         for (key, characters) in [(51, "\u{7f}"), (117, "\u{f728}")] {
-            let view = image(&text);
-            let point = view.convertPoint_toView(view.bounds().mid(), None);
-            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-                    kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 1, 1.).unwrap();
-                if kind == NSEventType::LeftMouseDown { view.mouseDown(&event); } else { view.mouseUp(&event); }
-            }
+            click_image();
             let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                 NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., window.windowNumber(), None,
                 &NSString::from_str(characters), &NSString::from_str(characters), false, key).unwrap();

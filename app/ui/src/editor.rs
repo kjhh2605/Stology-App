@@ -1016,7 +1016,12 @@ define_class!(
         })}
         #[unsafe(method(copy:))]
         fn copy_blocks(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
-            if !self.copy_selected_blocks() { let _: () = msg_send![super(self), copy:sender]; }
+            if self.copy_selected_blocks() { return; }
+            if let Some(image) = image_edit::selected_picture(self) {
+                image_edit::copy_picture(&image);
+                return;
+            }
+            let _: () = msg_send![super(self), copy:sender];
         })}
         #[unsafe(method(cut:))]
         fn cut_blocks(&self, sender: Option<&AnyObject>) { guarded((), || unsafe {
@@ -1669,6 +1674,8 @@ impl MarkdownEditor {
             self.isSelectable()
         } else if action==Some(sel!(paste:)) && image_edit::has_clipboard_image() {
             self.isEditable()
+        } else if action == Some(sel!(copy:)) && image_edit::selected_picture(self).is_some() {
+            true
         } else if (action==Some(sel!(copy:)) || action==Some(sel!(cut:))) && !self.ivars().selected_blocks.borrow().1.is_empty() {
             true
         } else { msg_send![super(self),validateUserInterfaceItem:item] }

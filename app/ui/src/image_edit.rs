@@ -218,6 +218,7 @@ pub unsafe fn has_clipboard_image() -> bool {
     let board = NSPasteboard::generalPasteboard();
     let types = objc2_foundation::NSArray::from_slice(&[
         NSPasteboardTypePNG,
+        &NSString::from_str("public.jpeg"),
         NSPasteboardTypeTIFF,
         &NSString::from_str("public.file-url"),
     ]);
@@ -248,6 +249,8 @@ pub unsafe fn paste(text: &NSTextView) -> bool {
     if encoded.is_none() {
         if let Some(data) = board.dataForType(NSPasteboardTypePNG) {
             encoded = Some((data.to_vec(), "png"));
+        } else if let Some(data) = board.dataForType(&NSString::from_str("public.jpeg")) {
+            encoded = Some((data.to_vec(), "jpg"));
         } else if let Some(data) = board.dataForType(NSPasteboardTypeTIFF) {
             if data.length() > 80 * 1024 * 1024 {
                 show_error("이미지가 너무 큽니다");
@@ -507,19 +510,42 @@ pub(super) fn select_image(text: &NSTextView, anchor: Option<usize>) {
     }
 }
 
+fn selected_view(text: &MarkdownEditor) -> Option<Retained<InlineImage>> {
+    let anchor = text.ivars().selected_image.get()?;
+    text.subviews()
+        .into_iter()
+        .filter_map(|child| child.downcast::<InlineImage>().ok())
+        .find(|image| image.ivars().link.borrow().bytes.start == anchor)
+}
+
+pub(super) fn selected_picture(text: &MarkdownEditor) -> Option<Retained<InlineImage>> {
+    selected_view(text).filter(|image| image.diagram_link().is_none())
+}
+
+pub(super) unsafe fn copy_picture(image: &InlineImage) {
+    // Copy the attachment itself so another note can import it under its own base.
+    let link = image.ivars().link.borrow();
+    let base = image.ivars().base.borrow();
+    let path = base.as_deref().unwrap_or(Path::new("")).join(&link.destination);
+    let Some((bytes, extension)) = picture_file(&path) else {
+        NSBeep();
+        return;
+    };
+    let jpeg = NSString::from_str("public.jpeg");
+    let kind = if extension == "png" { NSPasteboardTypePNG } else { &jpeg };
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    if !board.setData_forType(Some(&NSData::with_bytes(&bytes)), kind) {
+        NSBeep();
+    }
+}
+
 pub(super) unsafe fn delete_selected_image(text: &MarkdownEditor) -> bool {
-    let Some(anchor) = text.ivars().selected_image.get() else { return false };
+    let Some(image) = selected_view(text) else { return false };
     let marked: bool = msg_send![text, hasMarkedText];
     if !text.isEditable() || marked { return false; }
-    for child in text.subviews() {
-        if let Some(image) = child.downcast_ref::<InlineImage>() {
-            if image.ivars().link.borrow().bytes.start == anchor {
-                image.replace("");
-                return true;
-            }
-        }
-    }
-    false
+    image.replace("");
+    true
 }
 
 // The editable view grows temporarily. Markdown and TextKit always use the
@@ -638,6 +664,9 @@ define_class!(
             let Some(text)=self.ivars().text.load() else {return;};
             if !text.isEditable() {return;}
             if event.clickCount()==2 && self.open_diagram(){return;}
+            if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
+                editor.clear_block_selection();
+            }
             select_image(&text, Some(self.ivars().link.borrow().bytes.start));
             let p=self.convertPoint_fromView(event.locationInWindow(),None);
             let resize=resize_handle(p,self.bounds().size);
