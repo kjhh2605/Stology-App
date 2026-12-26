@@ -1,7 +1,7 @@
 // PDF·슬라이드 필기 장면. 강의 PDF 카드(pdf_annotations.rs 도구 막대 순서)를 재현한 프레임에서
 // 포인터가 도구를 고르고 페이지 위에 그린다. 필기는 같은 PDF에 저장되고 상태 줄이 '저장 중 → PDF에 저장됨'으로 바뀐다.
 import { rectIn } from './runtime.js';
-import { buildApp, setHighlight, addAnno, setRect, addNote, addPath, addMarquee, analysisDialog, menubar, sharePopover, richChars } from './frames.js';
+import { buildApp, h, setHighlight, addAnno, setRect, addNote, addPath, addMarquee, menubar, sharePopover, richChars } from './frames.js';
 import { UI } from './ui-labels.js';
 import { typeSpeed, clickOn, focusAt, docMenu, menuPick } from './kit.js';
 
@@ -328,19 +328,21 @@ function share(ctx) {
   return { hold: 2000 };
 }
 
-/** 자료 우클릭 → 분석: 무엇이 어디로 보내지는지 먼저 보여 준다 */
+/** 자료 메뉴에서 분석을 누르면 파일 아이콘 왼쪽에 진행 표시가 뜬다 */
 function analyze(ctx) {
-  const c = pdfApp(ctx), { tl, pdf, app, S } = c;
+  const c = pdfApp(ctx), { tl, app } = c;
   existing(c, ['hl', 'note']);
-  let dlg;
-  let t = menuPick(app, tl, 400, app.panel.row('pdf'), docMenu('pdf'), 'analyze', {
-    onPick: () => { dlg = analysisDialog(app.frame, S.scenes.pdf.file); requestAnimationFrame(() => dlg.show()); },
+  const row = app.panel.row('pdf');
+  focusAt(app, tl, 0, row.closest('.tree'), 36);
+  const t = menuPick(app, tl, 400, row, docMenu('pdf'), 'analyze', {
+    onPick() {
+      const spinner = h('i', 'analysis-spinner');
+      spinner.setAttribute('role', 'status');
+      spinner.setAttribute('aria-label', UI.analyzing);
+      row.prepend(spinner);
+    },
   });
-  t = clickOn(app, tl, t + 1500, () => dlg.start, { dur: 600, hover: on => dlg.start.classList.toggle('press', on) });
-  tl.at(t - 40, () => { dlg.hide(); pdf.setStatus(UI.analysis.starting, true); });
-  tl.at(t + 1100, () => pdf.setStatus(UI.analysis.running, true));
-  app.pointer.hide(tl, t + 600);
-  tl.wait(t, 1300);
+  app.pointer.hide(tl, t + 180);
   return { hold: 2200 };
 }
 

@@ -1,5 +1,5 @@
 // 장면 전체 실행 확인(Aside REPL). 랜딩의 모든 장면을 시계를 빠르게 감아 한 바퀴씩 돌리고 RESULTS: JSON을 출력한다.
-// - 기능 장면(pane 880px)·지식지도(atlas)·첫 화면 투어 다섯 장(window 1120px)을 언어별로 돌린다
+// - 기능 장면(pane 880px)·지식지도(atlas)·첫 화면 투어 여섯 장(window 1120px)을 언어별로 돌린다
 // - 장면마다 오류(예외·거부된 Promise·console.error)와 한 바퀴를 마치지 못한 경우(timeout)를 모은다
 // - reduced가 true면 동작 줄이기(끝 상태를 바로 그림)로도 한 번씩 그린다
 // 증명하는 것: 장면 코드가 오류 없이 끝까지 돈다, 장면 길이(장면 시간 기준). 증명하지 않는 것: 그림이 앱과 같은지,
@@ -32,7 +32,7 @@ await page.evaluate(({ speed, langs, reduced, play }) => {
     const { createPlayer } = await load('/src/scenes/runtime.js');
     const dicts = { ko: (await load('/src/i18n/ko.js')).default, en: (await load('/src/i18n/en.js')).default };
     const ids = [...Object.keys(SCENES), ...Object.keys(LAZY_SCENES)];
-    const TOUR = ['pdf-annotate', 'ask-blocks', 'to-note', 'interview-flow', 'atlas']; // main.js TOUR_SCENES와 같게
+    const TOUR = Object.values((await load('/src/catalog.js')).TOUR_SCENES);
     const host = document.createElement('div');
     host.style.cssText = 'position:fixed;left:0;top:0;z-index:99999;background:#fff';
     document.body.append(host);

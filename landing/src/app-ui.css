@@ -75,7 +75,8 @@
 .tree-row.folder .chev svg{width:9px;height:9px}
 .tree-row.folder.open .chev{transform:none}
 .tree-row.folder>svg{color:#4a4d6e}
-.tree-row.item{padding-left:30px}
+.tree-row.item{position:relative;padding-left:30px}
+.tree-row .analysis-spinner{position:absolute;left:10px}
 .tree-row[data-type=pdf]>svg{color:var(--app-file-pdf)}
 .tree-row[data-type=pptx]>svg{color:var(--app-file-slides)}
 .tree-row .name{overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -178,6 +179,9 @@
 .ln .pre{flex-shrink:0;display:inline-flex;align-items:center}
 .ln .tx{min-width:1px}
 .ln.blocksel{background:rgba(99,101,242,.13)}
+.move-demo .ln.blocksel{z-index:1;background:rgba(99,101,242,.18)}
+.app-frame-wrap.cam .note-demo .key-toast{left:var(--demo-x);top:var(--demo-y);bottom:auto}
+.app-frame-wrap.cam .note-demo .key-toast kbd,.app-frame-wrap.cam .move-demo .doc-flow{font-size:15px}
 .ln.h1{font-size:21px;font-weight:700;line-height:1.4;margin-top:4px;margin-bottom:6px}
 .ln.h2{font-size:16.5px;font-weight:700;line-height:1.45;margin-top:10px;margin-bottom:3px}
 .ln.h3{font-size:14.5px;font-weight:700;line-height:1.5;margin-top:8px;margin-bottom:2px}
@@ -229,6 +233,39 @@
 .dg-mini{position:absolute;right:12px;bottom:10px;width:120px;height:86px;border-radius:9px;background:#f4f4f8;box-shadow:inset 0 0 0 1px #e1e3ee}
 .dg-mini i{position:absolute;left:8px;top:8px;width:40px;height:28px;border:1.2px solid #6a62e0;border-radius:2px;background:rgba(233,231,253,.7);opacity:0;transition:opacity .3s}
 .dg-mini.on i{opacity:1}
+/* 새 캔버스는 선과 글자가 기본 잉크색이고 채우기가 비어 있다. */
+.diagram-demo .dg-editor .doc-title{color:var(--app-faint)}
+.diagram-demo .dgm svg{width:100%;height:100%}
+.diagram-demo .dgm .bx{background:transparent;border-color:#1e1e2a;color:#1e1e2a}
+.app-frame-wrap.cam .diagram-demo .dgm .bx{font-size:13px;line-height:1.2;padding:1px 3px}
+.diagram-demo .dgm .ar{stroke:#1e1e2a}
+.diagram-demo .dg-stage .bx,.diagram-demo .dg-stage .ar{transition:none;transform:none;transform-origin:0 0}
+.diagram-demo .dg-stage .ar{transform-box:fill-box}
+.diagram-demo .dg-stage .bx.sel::after{
+  --point:linear-gradient(#6a62e0,#6a62e0);
+  inset:-6px;width:auto;height:auto;
+  background:var(--point) 0 0,var(--point) 50% 0,var(--point) 100% 0,
+    var(--point) 0 50%,var(--point) 100% 50%,
+    var(--point) 0 100%,var(--point) 50% 100%,var(--point) 100% 100%;
+  background-size:5px 5px;background-repeat:no-repeat;
+}
+.diagram-demo .bx.editing .bt{min-width:34px;padding:2px 3px;border-radius:4px;background:rgba(99,101,242,.07);box-shadow:0 0 0 1px rgba(79,70,229,.75)}
+.diagram-demo .bx.editing .bt::after{content:"";display:inline-block;vertical-align:-.14em;width:1.5px;height:1em;background:var(--app-indigo)}
+.diagram-demo .bx.pin::after{content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:6px;height:6px;background:var(--app-indigo)}
+.diagram-demo .bx.pin[data-edge=left]::after{left:0}
+.diagram-demo .bx.pin[data-edge=right]::after{left:100%}
+.diagram-demo .bx.pin[data-edge=top]::after{top:0}
+.diagram-demo .bx.pin[data-edge=bottom]::after{top:100%}
+.diagram-demo .st-ring{border-color:#1e1e2a}
+.diagram-demo .st-fill{background:linear-gradient(135deg,#fff 45%,#d6455d 46% 54%,#fff 55%)}
+.diagram-demo .dg-style.arrow .st-fill,.diagram-demo .dg-style.arrow .st-fill+small{visibility:hidden}
+.dg-choice .mi::before{content:"";width:9px}
+.dg-choice .mi[data-mi="0"]::before{content:"✓"}
+.dg-choice .mi[data-mi="0"] .sp::before{content:"↗"}
+.dg-choice .mi[data-mi="1"] .sp::before{content:"⤢"}
+.dg-choice .mi[data-mi="2"] .sp::before{content:"╱"}
+.dg-choice .mi[data-mi=keep] .sp{position:relative;width:10px;height:8px;margin:4px 2px 0 1px;border:1px solid;border-radius:2px}
+.dg-choice .mi[data-mi=keep] .sp::before{content:"";position:absolute;left:1px;top:-6px;width:4px;height:5px;border:1px solid;border-radius:4px 4px 0 0}
 .ln.table{display:block;margin:6px -6px 8px;padding:6px}
 .ln.table table{border-collapse:collapse;font-size:11.5px;line-height:1.5}
 .ln.table th,.ln.table td{border:1px solid #e1e3ee;padding:5px 12px;text-align:left;min-width:60px}
@@ -324,11 +361,9 @@
 .app-dialog img{width:46px;height:46px;display:block;margin-bottom:10px}
 .app-dialog h4{font-size:12.5px;font-weight:700;margin-bottom:5px}
 .app-dialog p{font-size:10.5px;line-height:1.55;color:var(--app-ink-soft)}
-.app-dialog .btns{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:14px}
-.app-dialog .btns.col{grid-template-columns:1fr;gap:6px}
+.app-dialog .btns{display:grid;grid-template-columns:1fr;gap:6px;margin-top:14px}
 .app-dialog .btns button{height:26px;border-radius:7px;background:#e3e3ea;font-size:11px;font-weight:600;color:var(--app-ink);transition:background .15s}
 .app-dialog .btns button.hot{background:var(--app-indigo);color:#fff}
-.app-dialog .btns button.press{filter:brightness(.9)}
 .suggest-pop{width:300px;background:rgba(255,255,255,.98);border-radius:14px;box-shadow:0 16px 40px rgba(30,30,70,.2),0 0 0 1px rgba(191,201,227,.7);padding:12px;transform:translateY(6px)}
 .sg-head{display:flex;align-items:center;gap:6px;font-size:12.5px}
 .sg-head small{font-size:10.5px;color:var(--app-muted)}
@@ -353,7 +388,7 @@
 .lc-btns button.hot{background:var(--app-indigo);color:#fff}
 .lc-status{display:none;align-items:center;gap:6px;margin-top:9px;font-size:10px;color:var(--app-selected-ink);font-weight:600}
 .learn-card.busy .lc-status{display:flex}
-.lc-status i,.finish-card .spin{width:12px;height:12px;border-radius:50%;border:2px solid rgba(79,70,229,.2);border-top-color:var(--app-indigo);animation:spin .8s linear infinite;flex-shrink:0}
+.tree-row .analysis-spinner,.lc-status i,.finish-card .spin{width:12px;height:12px;border-radius:50%;border:2px solid rgba(79,70,229,.2);border-top-color:var(--app-indigo);animation:spin .8s linear infinite;flex-shrink:0}
 @keyframes spin{to{transform:rotate(360deg)}}
 .finish-card{width:254px;background:#fff;border-radius:14px;box-shadow:0 16px 40px rgba(30,30,70,.22),0 0 0 1px rgba(191,201,227,.7);padding:12px 14px;transform:translateY(8px)}
 .fc-row{display:flex;gap:10px;align-items:flex-start}
@@ -571,4 +606,4 @@
 .ln.marked{background:rgba(255,235,138,.5)}
 .ln.table tr td{transition:background .3s}
 .ln.table tr.mark td{background:rgba(255,235,138,.6)}
-@media(prefers-reduced-motion:reduce){.caret,.voice-pill .wave i,.msg.ai .writing i,.lc-status i,.finish-card .spin{animation:none}.app-frame *{transition:none!important}}
+@media(prefers-reduced-motion:reduce){.caret,.voice-pill .wave i,.msg.ai .writing i,.tree-row .analysis-spinner,.lc-status i,.finish-card .spin{animation:none}.app-frame *{transition:none!important}}

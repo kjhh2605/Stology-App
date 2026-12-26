@@ -1,7 +1,8 @@
 // 노트 장면. 실제 앱의 문서 카드를 재현한 프레임에서 입력 → 선택 → 키 → 결과를 보여 준다.
 // 키는 app/docs/keyboard-shortcuts.md와 앱 단축키 패널(shortcut_panel.rs)을 따른다.
 import { sweepSelect, clearSelect, markRange, typeChars } from './runtime.js';
-import { buildApp, makeLine, tableBlock, diagramBlock, buildDiagramEditor, buildBrowser, browserResults, readerPage, translatePill, slashMenu, formatBar, linkPopover, h } from './frames.js';
+import { buildApp, makeLine, tableBlock, diagramBlock, buildDiagramEditor, buildBrowser, browserResults, readerPage, translatePill, slashMenu, formatBar, linkPopover, contextMenu, h } from './frames.js';
+import { UI } from './ui-labels.js';
 import { typeSpeed, spot, moveTo, clickOn, focusAt, typeLine, typeLines, colorCode } from './kit.js';
 
 const noteApp = (ctx, blocks, opts = {}) => buildApp(ctx.root, {
@@ -14,20 +15,6 @@ function insertAfter(app, ref, spec) {
   ref.el.after(b.el);
   return b;
 }
-/** 블록을 위로 옮기며 제자리로 미끄러지게(FLIP) */
-function flipMoveUp(el) {
-  const prev = el.previousElementSibling;
-  if (!prev) return;
-  const a = el.offsetTop, b = prev.offsetTop;
-  prev.before(el);
-  const da = a - el.offsetTop, db = b - prev.offsetTop;
-  [[el, da], [prev, db]].forEach(([node, d]) => {
-    node.style.transition = 'none'; node.style.transform = `translateY(${d}px)`;
-    void node.offsetWidth;
-    node.style.transition = 'transform .32s cubic-bezier(.3,.7,.2,1), background .2s'; node.style.transform = '';
-  });
-}
-
 /* ---------- 선택한 글자에 서식 ---------- */
 function inlineFormat(ctx, keys, cls, f = cls, pick = 'word') {
   const { tl, S, lang } = ctx, N = S.scenes.note, F = S.scenes.fmt;
@@ -233,22 +220,70 @@ function table(ctx, { viaSlash = false } = {}) {
   return { hold: 1800 };
 }
 
-/** Esc로 블록 선택, ⌘⇧↑로 옮기기 */
+/** 좁은 화면에서는 입력 영역과 키 표시를 같은 화면 안에 둔다. */
+function focusNoteDemo(app, width, height) {
+  const { x, y, w } = app.R(app.center);
+  const focusWidth = Math.min(w, width);
+  app.cam.focus({ x, y, w: focusWidth, h: height });
+  app.toast.el.style.setProperty('--demo-x', `${x + focusWidth / 2}px`);
+  app.toast.el.style.setProperty('--demo-y', `${y + height - 52}px`);
+}
+
+/** 목록 입력 → Esc로 블록 선택 → ⌘⇧↑로 이동 → Enter로 글 끝에 복귀 */
 function blocks(ctx) {
-  const { tl, S } = ctx, F = S.scenes.fmt;
-  const app = noteApp(ctx, [{ kind: 'h2', text: F.heading }, ...F.moveLines.map(text => ({ kind: 'ul', text }))]);
-  const items = app.doc.lines.slice(1);
-  focusAt(app, tl, 0, app.doc.flow, 20);
-  const last = items[2];
-  tl.at(500, () => last.caretOn());
-  app.toast.key(tl, 1100, ['Esc'], 800);
-  tl.at(1160, () => { last.caretOff(); last.block(true); });
-  app.toast.key(tl, 2200, ['⌘', '⇧', '↑'], 900);
-  tl.at(2260, () => flipMoveUp(last.el));
-  app.toast.key(tl, 3600, ['Esc'], 700);
-  tl.at(3660, () => { last.block(false); last.caretOn(); });
-  tl.at(4400, () => last.caretOff());
-  return { hold: 1500 };
+  const { tl, S, lang, reduced } = ctx, F = S.scenes.fmt;
+  const app = noteApp(ctx, [
+    { kind: 'h2', text: F.heading },
+    ...F.moveLines.map(text => ({ kind: 'ul', text, typed: !reduced })),
+  ], { extraClass: 'note-demo move-demo' });
+  const items = app.doc.lines.slice(1), first = items[0], last = items.at(-1);
+  const prev = items.at(-2), moveKeys = ['⌘', '⇧', '↑'];
+  focusNoteDemo(app, 410, 300);
+  if (reduced) {
+    prev.el.before(last.el);
+    last.block();
+    app.toast.show(moveKeys);
+    app.toast.el.classList.remove('pulse');
+    return;
+  }
+
+  first.setKind('p');
+  const dash = h('span', 'ch', '-');
+  first.tx.prepend(dash);
+  items.slice(1).forEach(l => { l.el.hidden = true; });
+  tl.at(220, () => first.caretOn());
+  tl.at(520, () => dash.classList.add('on'));
+  app.toast.key(tl, 900, ['Space'], 600);
+  tl.at(980, () => { dash.remove(); first.setKind('ul'); });
+  let t = 1230;
+  items.forEach((line, i) => {
+    if (i) {
+      app.toast.key(tl, t, ['Enter'], 550);
+      tl.at(t + 70, () => { items[i - 1].caretOff(); line.el.hidden = false; line.caretOn(); });
+      t += 250;
+    }
+    t = typeChars(tl, t, line.chars, lang === 'ko' ? 53 : 30) + 310;
+  });
+  app.toast.key(tl, t, ['Esc'], 850);
+  tl.at(t + 70, () => { last.caretOff(); last.block(); });
+  t += 1170;
+  app.toast.key(tl, t, moveKeys, 1100);
+  // 실제 줄 높이로 이동 거리를 정하고, 일시정지 때 줄도 같이 멈춘다.
+  let from, to;
+  tl.at(t + 80, () => {
+    from = last.el.offsetTop;
+    to = prev.el.offsetTop;
+    prev.el.before(last.el);
+    from -= last.el.offsetTop;
+    to -= prev.el.offsetTop;
+  });
+  t = tl.during(t + 80, 440, p => {
+    last.el.style.transform = p === 1 ? '' : `translateY(${from * (1 - p)}px)`;
+    prev.el.style.transform = p === 1 ? '' : `translateY(${to * (1 - p)}px)`;
+  });
+  app.toast.key(tl, t + 940, ['Enter'], 760);
+  tl.at(t + 1010, () => { last.block(false); last.caretOn(); });
+  return { hold: 1450 };
 }
 
 /** ⌘D: 낱말 → 문장 → 블록 → 노트 전체 */
@@ -293,62 +328,132 @@ function markdown(ctx) {
 
 /* ---------- 다이어그램(⌘⇧D) ---------- */
 function diagram(ctx) {
-  const { tl, S } = ctx, N = S.scenes.note, D = N.diagram;
-  const app = noteApp(ctx, [...N.blocks.slice(0, 5)]);
+  const { tl, S, lang, reduced } = ctx, N = S.scenes.note, D = N.diagram, L = UI.diagram;
+  const app = noteApp(ctx, N.blocks.slice(0, 5), { extraClass: 'note-demo diagram-demo' });
   const doc = app.doc, last = doc.lines.at(-1);
-  focusAt(app, tl, 0, doc.el, 0);
-  tl.at(400, () => last.caretOn());
-  let t = 1000;
-  app.toast.key(tl, t, ['⌘', '⇧', 'D'], 1000);
-  let ed;
-  tl.at(t + 80, () => { last.caretOff(); ed = buildDiagramEditor(S, { title: N.diagramTitle, width: 420 }); app.show(ed.el); });
-  // 사각형 도구로 첫 상자를 끌어 그리고 이름을 쓴다
-  const E = () => ed;
-  t += 700;
-  t = clickOn(app, tl, t, () => E().toolbar.button('rect'), { dur: 600, onClick: () => E().toolbar.set('rect') });
-  let ghost, box0;
-  const corner = (fx, fy) => () => { box0 = E().fig.tops[0]; const r = app.R(box0); return [r.x + r.w * fx, r.y + r.h * fy]; };
-  t = app.pointer.moveTo(tl, t + 100, corner(0, 0), 500);
-  t = app.pointer.drag(tl, t + 100, corner(0, 0), corner(1, 1), 700, p => {
-    if (!ghost) { ghost = E().ghost(); }
-    const b = E().fig.tops[0];
-    Object.assign(ghost.style, { left: b.offsetLeft + 'px', top: b.offsetTop + 26 + 'px', width: b.offsetWidth * p + 'px', height: b.offsetHeight * p + 'px' });
-  });
-  tl.at(t + 60, () => { ghost?.remove(); ghost = null; const b = E().fig.tops[0]; b.classList.add('on', 'sel'); E().mini.classList.add('on'); });
-  const label = [...D.top[0]];
-  label.forEach((_, i) => tl.at(t + 400 + i * 90, () => E().fig.label(E().fig.tops[0], label.slice(0, i + 1).join(''))));
-  t += 400 + label.length * 90 + 300;
-  // 나머지 상자와 화살표는 빠르게(같은 방법으로 그린다)
-  const total = 11;
-  const steps = [];
-  for (let i = 1; i < total; i++) steps.push(i);
-  steps.forEach((i, k) => {
-    const at = t + k * 230;
-    tl.at(at, () => {
-      const f = E().fig, part = f.parts[i];
-      f.tops.concat(f.bottoms).forEach(b => b.classList.remove('sel'));
-      if (part.classList.contains('bx')) {
-        const idx = f.tops.indexOf(part);
-        const text = idx >= 0 ? D.top[idx] : D.bottom[f.bottoms.indexOf(part)];
-        f.label(part, text); part.classList.add('sel');
-      }
-      f.reveal(i);
-    });
-    app.pointer.moveTo(tl, at - 200, () => { const p = E().fig.parts[i]; const r = app.R(p.tagName === 'path' ? E().fig.el : p); return p.tagName === 'path' ? [r.x + r.w * (.2 + (k % 3) * .3), r.y + r.h * .45] : [r.x + r.w * .7, r.y + r.h * .7]; }, 200);
-  });
-  t += steps.length * 230 + 300;
-  tl.at(t, () => E().fig.tops.concat(E().fig.bottoms).forEach(b => b.classList.remove('sel')));
-  // 완료 → 노트에 그림이 들어간다
-  t = clickOn(app, tl, t + 400, () => E().done, { dur: 700 });
-  let block;
-  tl.at(t, () => {
+  const insert = () => {
     app.show(doc.el);
-    block = diagramBlock(D, { width: 470, shown: true });
+    const block = diagramBlock(D, { width: 470 });
     last.el.after(block.el);
-    doc.scrollTo(Math.max(0, block.el.offsetTop - 120));
+    doc.setFoot(L.saved);
+    app.focus(block.el, 16);
+  };
+  if (reduced) { insert(); return; }
+
+  focusNoteDemo(app, 560, 356);
+  tl.at(260, () => last.caretOn());
+  app.toast.key(tl, 790, ['⌘', '⇧', 'D'], 1000);
+  const ed = buildDiagramEditor(S, { title: L.untitled, width: 444 });
+  const { toolbar, fig } = ed;
+  const palette = ed.el.querySelector('.dg-style');
+  const arrows = [...fig.el.querySelectorAll('.ar')];
+  const clear = () => fig.el.querySelectorAll('.sel, .pin').forEach(el => el.classList.remove('sel', 'pin'));
+  tl.at(890, () => {
+    last.caretOff();
+    palette.hidden = true;
+    toolbar.button('undo').classList.add('off');
+    toolbar.button('trash').classList.add('off');
+    app.show(ed.el);
   });
-  app.pointer.hide(tl, t + 300);
-  return { hold: 2400 };
+
+  // 한 번 선택한 도구로 하나를 그리면 선택 도구로 돌아온다.
+  const finish = (box = null) => {
+    toolbar.set('select');
+    toolbar.button('undo').classList.remove('off');
+    toolbar.button('trash').classList.remove('off');
+    palette.hidden = false;
+    palette.classList.toggle('arrow', !box);
+    ed.mini.classList.add('on');
+    box?.classList.add('sel');
+  };
+  let t = clickOn(app, tl, 1460, toolbar.button('rect'), {
+    dur: 420, onClick: () => toolbar.set('rect'),
+  });
+
+  // 첫 상자는 Enter, 두 번째는 더블클릭으로 이름을 쓴다.
+  function drawBox(box, label, method = 'fast') {
+    const fast = method === 'fast', double = method === 'double';
+    if (method !== 'first') {
+      app.toast.key(tl, t, ['R'], fast ? 420 : 650);
+      tl.at(t + 45, () => toolbar.set('rect'));
+      t += 100;
+    }
+    t = moveTo(app, tl, t, box, { fx: 0, fy: 0, dur: fast ? 230 : 360 });
+    tl.at(t + 60, () => { clear(); box.classList.add('on'); });
+    t = app.pointer.drag(tl, t + 60, spot(app, box, 0, 0), spot(app, box, 1, 1), fast ? 200 : 480,
+      p => { box.style.transform = p === 1 ? '' : `scale(${p})`; });
+    tl.at(t + 20, () => finish(box));
+    if (double) {
+      t = moveTo(app, tl, t + 170, box, { dur: 230 });
+      app.pointer.click(tl, t);
+      app.pointer.click(tl, t + 170);
+      t += 230;
+    } else {
+      t += fast ? 85 : 330;
+      app.toast.key(tl, t, ['Enter'], fast ? 340 : 560);
+    }
+    app.pointer.hide(tl, t + 60);
+    tl.at(t + 60, () => { box.classList.remove('sel'); box.classList.add('editing'); });
+    const letters = [...label], speed = fast ? 230 / letters.length : typeSpeed(lang);
+    t += fast ? 120 : 250;
+    letters.forEach((_, i) => tl.at(t + speed * i, () => fig.label(box, letters.slice(0, i + 1).join(''))));
+    t += speed * letters.length + (fast ? 80 : 210);
+    app.toast.key(tl, t, ['Enter'], fast ? 220 : 490);
+    tl.at(t + 45, () => { box.classList.remove('editing'); box.classList.add('sel'); });
+    t += fast ? 260 : 630;
+  }
+
+  // 화살표 버튼은 종류 메뉴를 연다. 이후 A는 마지막으로 고른 종류를 쓴다.
+  function drawArrow(index, from, to, vertical = false) {
+    const first = index === 0, arrow = arrows[index];
+    if (first) {
+      let menu;
+      const button = toolbar.button('arrow');
+      t = clickOn(app, tl, t, button, { dur: 380, onClick() {
+        const r = app.R(button);
+        menu = contextMenu(app.frame, r.x, r.y + r.h + 4, [
+          ...L.arrowTypes.map((label, id) => ({ id: String(id), label })),
+          '-', { id: 'keep', label: L.keep },
+        ]);
+        menu.el.classList.add('dg-choice');
+        menu.show();
+      } });
+      t = clickOn(app, tl, t + 310, () => menu.item('0'), {
+        dur: 280, hover: on => menu.hot(on ? '0' : null),
+        onClick() { menu.hide(); toolbar.set('arrow'); },
+      });
+    } else {
+      app.toast.key(tl, t, ['A'], 490);
+      tl.at(t + 45, () => toolbar.set('arrow'));
+      t += 100;
+    }
+    const start = vertical ? [0.5, 1] : [1, 0.5], end = vertical ? [0.5, 0] : [0, 0.5];
+    t = moveTo(app, tl, t, from, { fx: start[0], fy: start[1], dur: first ? 420 : 240 });
+    tl.at(t, () => {
+      clear();
+      from.dataset.edge = vertical ? 'bottom' : 'right';
+      to.dataset.edge = vertical ? 'top' : 'left';
+      from.classList.add('pin');
+      arrow.classList.add('on');
+    });
+    t = app.pointer.drag(tl, t, spot(app, from, ...start), spot(app, to, ...end), first ? 500 : 230,
+      p => { arrow.style.transform = p === 1 ? '' : `scale${vertical ? 'Y' : 'X'}(${p})`; });
+    tl.at(t - 85, () => to.classList.add('pin'));
+    tl.at(t + 25, () => finish());
+    t += first ? 420 : 170;
+  }
+
+  drawBox(fig.tops[0], D.top[0], 'first');
+  drawBox(fig.tops[1], D.top[1], 'double');
+  drawArrow(0, fig.tops[0], fig.tops[1]);
+  drawBox(fig.tops[2], D.top[2]);
+  drawArrow(1, fig.tops[1], fig.tops[2]);
+  fig.bottoms.forEach((box, i) => drawBox(box, D.bottom[i]));
+  fig.bottoms.forEach((box, i) => drawArrow(2 + i, fig.tops[i], box, true));
+
+  t = clickOn(app, tl, t + 370, ed.done, { dur: 580, hover: on => ed.done.classList.toggle('hot', on), onClick: insert });
+  app.pointer.hide(tl, t);
+  return { hold: 2200 };
 }
 
 /* ---------- 노트 옆 브라우저 ---------- */

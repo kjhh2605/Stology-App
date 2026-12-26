@@ -424,13 +424,9 @@ export function formatBar(frame, x, y) {
   const el = floating(frame, 'fmt-bar', '<b data-f="b">B</b><i data-f="i">I</i><u data-f="u">U</u><s data-f="s">S</s><code data-f="code">‹›</code><mark data-f="mark">H</mark><span data-f="a">' + icon('link') + '</span>', x, y);
   return { ...toggler(el), hot(f) { el.querySelectorAll('[data-f]').forEach(b => b.classList.toggle('hot', b.dataset.f === f)); } };
 }
-export function analysisDialog(frame, name, provider = UI.chat.provider) {
-  const el = floating(frame, 'app-dialog', `<img src="/mark.png" alt=""><h4>${UI.analysis.title}</h4><p>${esc(UI.analysis.body(name, provider))}</p><div class="btns"><button>${UI.analysis.cancel}</button><button class="hot">${UI.analysis.start}</button></div>`);
-  return { ...toggler(el), start: el.querySelector('.hot') };
-}
 /** 자동 정리 동의 창(chat_panel.rs) */
 export function consentAlert(frame) {
-  const el = floating(frame, 'app-dialog consent', `<img src="/mark.png" alt=""><h4>${UI.consent.title}</h4><p>${UI.consent.body}</p><div class="btns col">${UI.consent.buttons.map((b, i) => `<button data-b="${i}"${i === 0 ? ' class="hot"' : ''}>${b}</button>`).join('')}</div>`);
+  const el = floating(frame, 'app-dialog consent', `<img src="/mark.png" alt=""><h4>${UI.consent.title}</h4><p>${UI.consent.body}</p><div class="btns">${UI.consent.buttons.map((b, i) => `<button data-b="${i}"${i === 0 ? ' class="hot"' : ''}>${b}</button>`).join('')}</div>`);
   return { ...toggler(el), button: i => el.querySelector(`[data-b="${i}"]`) };
 }
 /** 모델 메뉴(composer의 모델 칩) */

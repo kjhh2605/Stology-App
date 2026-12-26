@@ -1,6 +1,10 @@
 // 모든 기능 목록(언어 중립). 이름·설명·위치는 src/i18n/*.js의 items[id]에, 장면은 src/scenes/index.js에 있다.
 // cat: 분류, keys: 단축키(앱 문서 app/docs/keyboard-shortcuts.md의 표기), scene: 미리보기 장면(없으면 설명만),
 // top: '모든 기능'이 접혀 있을 때 먼저 보이는 항목. 순서가 곧 보이는 순서다.
+export const TOUR_SCENES = {
+  write: 'pdf-annotate', phone: 'note-phone', ask: 'ask-blocks',
+  organize: 'to-note', interview: 'interview-flow', map: 'atlas',
+};
 export const CATEGORIES = ['materials', 'notes', 'pdf', 'ask', 'organize', 'interview', 'browser', 'map', 'connect', 'app'];
 
 /** 분류 색(카드의 점, 미리보기 머리) */
@@ -37,8 +41,8 @@ export const ITEMS = [
   { id: 'n-quote', cat: 'notes', keys: ['>', 'Space'], scene: 'quote' },
   { id: 'n-codeblock', cat: 'notes', keys: ['⌘', '⌥', '8'], scene: 'codeblock' },
   { id: 'n-table', cat: 'notes', keys: ['⌘', '⇧', 'A'], scene: 'table' },
-  { id: 'n-diagram', cat: 'notes', keys: ['⌘', '⇧', 'D'], scene: 'diagram', top: true },
-  { id: 'n-image', cat: 'notes' },
+  { id: 'n-diagram', cat: 'notes', keys: ['⌘', '⇧', 'D'], scene: 'diagram' },
+  { id: 'n-image', cat: 'notes', scene: 'note-image', top: true },
   { id: 'n-blocks', cat: 'notes', keys: ['⌘', '⇧', '↑'], scene: 'blocks' },
   { id: 'n-expand', cat: 'notes', keys: ['⌘', 'D'], scene: 'expand' },
   { id: 'n-find', cat: 'notes', keys: ['⌘', 'F'] },

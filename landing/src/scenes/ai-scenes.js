@@ -1,6 +1,7 @@
 // 학습도우미(질문)와 정리 장면. 오른쪽 패널의 AI 탭(chat_panel.rs)과 자료 탭의 ✦ 정리 제안(main.rs)을 재현한다.
 // 답변 글자는 실제 앱처럼 몇 글자씩 흘러 들어오고, 끝나면 관련 자료와 답 아래 버튼이 나타난다.
-import { buildApp, plain, h, modelMenu, effortMenu, suggestPopover, learningCard, consentAlert, voicePill, flash, orbitFigure } from './frames.js';
+import { buildApp, plain, h, formatBar, modelMenu, effortMenu, suggestPopover, learningCard, consentAlert, voicePill, flash, orbitFigure } from './frames.js';
+import { clearSelect } from './runtime.js';
 import { UI } from './ui-labels.js';
 import { typeSpeed, clickOn, focusAt, menuPick } from './kit.js';
 
@@ -91,12 +92,13 @@ function register(app, S, title) {
 }
 
 /* ---------- 질문 ---------- */
-/** 노트에서 문단을 끌어 고르고 ⌘L → 질문에 붙여 묻는다 */
+/** 글자를 드래그하고 Esc로 블록을 고른 뒤 ⌘L로 질문에 붙인다 */
 function askBlocks(ctx) {
   const { tl, S, lang } = ctx, C = S.scenes.chat;
   const app = chatApp(ctx, { mode: 'materials' });
-  const [b2, b3] = [app.doc.lines[2], app.doc.lines[3]];
-  focusAt(app, tl, 0, app.doc.flow, 10);
+  const blocks = app.doc.lines.slice(2, 4), [b2, b3] = blocks;
+  const tag = UI.chat.blocks(S.scenes.note.title, blocks.length);
+  focusAt(app, tl, 0, app.doc.flow, 48);
   let t = 400;
   app.pointer.show(tl, t);
   t = app.pointer.moveTo(tl, t, app.C(b2.tx, 0, .5), 650);
@@ -105,16 +107,34 @@ function askBlocks(ctx) {
     b2.chars.forEach((ch, i) => ch.classList.toggle('sel', i < Math.round(k2 * b2.chars.length)));
     b3.chars.forEach((ch, i) => ch.classList.toggle('sel', i < Math.round(k3 * b3.chars.length)));
   });
-  app.toast.key(tl, t + 400, ['⌘', 'L'], 1000);
-  tl.at(t + 460, () => {
-    [b2, b3].forEach(l => { l.chars.forEach(ch => ch.classList.remove('sel')); l.block(true); });
-    app.panel.switchTo('ai');
-    app.panel.ai.chip(UI.chat.blocks(2));
+  let bar;
+  app.pointer.hide(tl, t + 100);
+  tl.at(t + 60, () => {
+    // 본문을 확대하면 창 아래쪽이 잘리므로 두 키를 본문 바로 밑에 표시한다.
+    if (app.cam.narrow) {
+      const flow = app.R(app.doc.flow);
+      app.toast.el.style.left = flow.x + flow.w / 2 + 'px';
+      app.toast.el.style.bottom = app.frame.offsetHeight - flow.y - flow.h - 52 + 'px';
+    }
+    const r = app.R(b2.tx);
+    bar = formatBar(app.frame, r.x, r.y - 38);
+    bar.show();
   });
-  focusAt(app, tl, t + 500, app.panel.el, 0);
-  app.pointer.hide(tl, t + 500);
-  t = compose(app, tl, t + 1100, C.blockQ, typeSpeed(lang));
-  t = send(app, tl, t + 300, C.blockQ, { tag: UI.chat.blocks(2), onSend: () => [b2, b3].forEach(l => l.block(false)) });
+  app.toast.key(tl, t + 550, ['Esc'], 800);
+  tl.at(t + 610, () => {
+    bar.hide();
+    blocks.forEach(l => { clearSelect(l.chars); l.block(); });
+  });
+  t += 1650;
+  app.toast.key(tl, t, ['⌘', 'L'], 1000);
+  tl.at(t + 60, () => {
+    app.panel.switchTo('ai');
+    app.panel.ai.chip(tag);
+  });
+  focusAt(app, tl, t + 550, app.panel.el, 0);
+  tl.at(t + 1200, () => { app.toast.el.style.left = ''; app.toast.el.style.bottom = ''; });
+  t = compose(app, tl, t + 1350, C.blockQ, typeSpeed(lang));
+  t = send(app, tl, t + 300, C.blockQ, { tag });
   answer(app, tl, t + 200, C.blockA, { sources: C.sources });
   return { hold: 2600 };
 }

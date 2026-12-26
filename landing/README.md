@@ -1,6 +1,6 @@
 # Stology 소개 사이트 (한국어 · 영어)
 
-Stology를 처음 듣는 사람에게 공부를 위한 에이전트 환경(ASE)으로 소개하는 독립 정적 사이트다. 한국어 `/`와 영어 `/en/` 두 페이지를 만든다. 첫 화면에서 핵심 기능 다섯 가지(필기 · 질문 · 정리 · 구술 면접 · 지식지도)를 실제 앱 화면으로 빠르게 보여 주고, 더 알고 싶은 사람은 아래로 내려가 기능별 탭과 '모든 기능' 목록(87개)에서 자세히 찾아보게 한다. 기능 시연은 영상이 아니라 실제 앱 UI를 재현한 브라우저 장면이며, 예시 데이터는 누구나 아는 주제(지구과학 「계절은 왜 생길까」)로 채운다. 제품 범위는 [제품 정책](../app/docs/product-policy.md), 단축키는 [앱 단축키 문서](../app/docs/keyboard-shortcuts.md)를 기준으로 한다.
+Stology를 처음 듣는 사람에게 공부를 위한 에이전트 환경(ASE)으로 소개하는 독립 정적 사이트다. 한국어 `/`와 영어 `/en/` 두 페이지를 만든다. 첫 화면에서 핵심 기능 여섯 가지(필기 · 휴대폰 촬영 · 질문 · 정리 · 구술 면접 · 지식지도)를 앱 화면 재현으로 빠르게 보여 주고, 더 알고 싶은 사람은 아래로 내려가 기능별 탭과 '모든 기능' 목록(91개)에서 자세히 찾아보게 한다. 기능 시연은 영상이 아니라 실제 앱 UI를 재현한 브라우저 장면이며, 예시 데이터는 누구나 아는 주제(지구과학 「계절은 왜 생길까」)로 채운다. 제품 범위는 [제품 정책](../app/docs/product-policy.md), 단축키는 [앱 단축키 문서](../app/docs/keyboard-shortcuts.md)를 기준으로 한다.
 
 ## 로컬 실행
 
@@ -32,13 +32,13 @@ npm run preview --prefix landing
 
 한 화면에 한 가지 메시지만 두고, 깊이는 아래로 내려갈수록 늘어난다.
 
-1. **첫 화면**: 한 줄 제목 「필기도 질문도 이제 한 화면에서.」, 한 문장 설명, 다운로드 단추, 요구 사항. 바로 아래 앱 창 하나가 필기 → 질문 → 정리 → 구술 면접 → 지식지도를 차례로 보여 준다. 탭을 누르면 그 장면에 머물고, 멈춤 단추가 있다. 노트북 화면에서도 앱 창이 한눈에 들어오도록 너비를 화면 높이에 맞춘다.
+1. **첫 화면**: 한 줄 제목 「필기도 질문도 이제 한 화면에서.」, 한 문장 설명, 다운로드 단추, 요구 사항. 바로 아래 앱 창 하나가 필기 → 휴대폰 촬영 → 질문 → 정리 → 구술 면접 → 지식지도를 차례로 보여 준다. 탭을 누르면 그 장면에 머물고, 멈춤 단추가 있다. 노트북 화면에서도 앱 창이 한눈에 들어오도록 너비를 화면 높이에 맞춘다.
 2. **약속 세 개**: 새로 구독할 필요 없음 · 파일은 내 Mac에 · 계정 없이도 바로.
-3. **핵심 기능 01–04**(필기 · 질문 · 정리 · 구술 면접): 기능마다 탭 4–5개와 장면 하나. 탭 아래 짧은 설명이 붙고, '이 분야 기능 모두 보기'는 모든 기능 목록을 그 분류로 거른다.
-4. **05 지식지도**: 앱의 3D 지식지도를 Canvas로 옮긴 조작 장면.
+3. **핵심 기능 01–05**(필기 · 질문 · 정리 · 구술 면접 · 브라우저 번역)에서 탭을 누르면 장면과 설명이 바뀐다. 필기의 PDF·PPTX 탭에서 모두 보기를 누르면 PDF·슬라이드 목록으로 이동하고, 나머지 필기 탭은 노트 목록으로 이어진다.
+4. **06 지식지도**: 앱의 3D 지식지도를 Canvas로 옮긴 조작 장면.
 5. **AI 연결**: 쓰던 계정(Claude · ChatGPT)을 공식 CLI로 연결한다는 구조와 사실 세 개, 데이터 안내.
-6. **모든 기능**: 87개 기능을 9개 분류로 보여 준다. 처음에는 핵심 9개만 보이고 '모두 보기'로 펼친다. 이름·단축키·분류·설명으로 검색하며 더 잘 맞는 기능이 앞에 온다(수식키 순서와 `cmd`·`shift` 같은 낱말도 알아듣는다). ▶가 있는 기능은 미리보기 창에서 장면을 보고 이전·다음으로 넘긴다.
-7. **시작하기**(세 단계) → **FAQ**(10개) → **마무리**(다운로드 · Discord) → **푸터**(릴리스 노트 · Discord · 데이터 안내).
+6. **모든 기능**: 91개 기능을 10개 분류로 보여 준다. 처음에는 핵심 9개만 보이고 '모두 보기'로 펼친다. 이름·단축키·분류·설명으로 검색하며 더 잘 맞는 기능이 앞에 온다(수식키 순서와 `cmd`·`shift` 같은 낱말도 알아듣는다). ▶가 있는 기능은 미리보기 창에서 장면을 보고 이전·다음으로 넘긴다.
+7. **시작하기**(세 단계) → **FAQ**(한글 11개 · 영어 12개) → **마무리**(다운로드 · Discord) → **푸터**(릴리스 노트 · Discord · 데이터 안내).
 
 가격·요금제는 적지 않는다(사용자 결정). 앱 UI가 한국어뿐이므로 장면 속 UI 글자(버튼·탭·상태 문구)는 두 언어 모두 한국어이고, 사용자 데이터(과목·파일 이름·본문·질문·답)만 페이지 언어를 따른다. 영어 페이지는 요구 사항과 FAQ에 인터페이스가 한국어임을 밝힌다.
 
@@ -50,7 +50,9 @@ npm run preview --prefix landing
 | [404.html](404.html) | 없는 주소 안내(한·영). 스크립트 없이 혼자 뜬다 |
 | [vite.config.js](vite.config.js) | 세 페이지 입력, `%DOWNLOAD_VERSION%` 채우기, 두 언어 페이지에 공유 이미지·canonical·hreflang 태그 삽입(404 제외) |
 | [src/main.js](src/main.js) | 페이지 조립, 첫 화면 투어·기능 탭·지식지도 재생, 모든 기능 검색·분류·미리보기, 대화상자, 언어 전환, 분석 이벤트 |
-| [src/i18n/ko.js](src/i18n/ko.js) · [src/i18n/en.js](src/i18n/en.js) | 모든 문구. 섹션 카피, 기능 87개의 이름·설명·위치, 장면 안의 사용자 데이터(`scenes`), 지식지도 영어 번역표(`scenes.atlas`), 공유 카드 문구(`og`) |
+| [src/i18n/ko.js](src/i18n/ko.js) · [src/i18n/en.js](src/i18n/en.js) | 모든 문구. 섹션 카피, 기능 91개의 이름·설명·위치, 장면 안의 사용자 데이터(`scenes`), 지식지도 영어 번역표(`scenes.atlas`), 공유 카드 문구(`og`) |
+| [src/feature-search.js](src/feature-search.js) | 언어별 동의어와 단축키 검색. QR·휴대폰을 찾으면 사진 카드에서 촬영 장면을 먼저 연다 |
+| [src/scenes/photo-scenes.js](src/scenes/photo-scenes.js) · [src/photo-scenes.css](src/photo-scenes.css) | 사진 배치와 휴대폰 촬영 시연. 필요할 때 불러오며 QR 무늬는 연결되지 않는 예시다 |
 | [src/catalog.js](src/catalog.js) | 기능 목록(언어 중립): id·분류·단축키·장면·핵심 여부. 순서가 곧 보이는 순서 |
 | [src/config.js](src/config.js) · [src/analytics.js](src/analytics.js) | 배포 상수(버전·다운로드·Discord)와 분석 래퍼 |
 | [src/scenes/runtime.js](src/scenes/runtime.js) | 타임라인·재생기(화면 밖·백그라운드 정지, 동작 줄이기), 타이핑·선택·키캡 토스트·포인터, 프레임 축소와 좁은 화면 카메라 |
@@ -58,7 +60,7 @@ npm run preview --prefix landing
 | [src/scenes/ui-labels.js](src/scenes/ui-labels.js) | 앱 화면에 적힌 글자(UI 크롬)와 그 출처 파일 |
 | [src/scenes/note-scenes.js](src/scenes/note-scenes.js) · [pdf-scenes.js](src/scenes/pdf-scenes.js) · [ai-scenes.js](src/scenes/ai-scenes.js) · [interview-scenes.js](src/scenes/interview-scenes.js) | 노트·PDF 필기·학습도우미와 정리·구술 면접 장면 |
 | [src/scenes/atlas-loop.js](src/scenes/atlas-loop.js) · [atlas-engine.js](src/scenes/atlas-engine.js) · [atlas-data.js](src/scenes/atlas-data.js) | 지식지도 장면(필요할 때 따로 받는 청크). 엔진은 앱 `app/ui/src/graph.rs`·`graph_math.rs`의 배치·카메라·강조·이름표를 옮긴 Canvas 2D 렌더러, 데이터는 예시 과목 지구과학의 개념 31개 |
-| [src/scenes/index.js](src/scenes/index.js) | 장면 목록(48종). 첫 화면 투어·기능 탭·미리보기가 같은 장면을 쓴다 |
+| [src/scenes/index.js](src/scenes/index.js) | 장면 목록. 첫 화면 투어·기능 탭·미리보기가 같은 장면을 쓴다 |
 | [src/app-tokens.css](src/app-tokens.css) · [src/app-ui.css](src/app-ui.css) | 앱 밝은 테마 값(`app/ui/src/theme.rs`)과 재현 UI 스타일 |
 | [src/style.css](src/style.css) · [src/sections.css](src/sections.css) | 페이지 스타일(밝은 바탕 · 인디고 · 노란 형광펜)과 섹션별 배치 |
 | [public/](public/) | 브랜드 마크 `mark.png`(앱 아이콘에서 [추출](scripts/extract-icon-s.py)), 공유 이미지 `og-ko.jpg`·`og-en.jpg`, [SUIT 가변 글꼴](public/fonts/)과 OFL, [공급자 아이콘](public/media/providers/README.md), Sparkle `updates/appcast.xml` |
@@ -66,7 +68,7 @@ npm run preview --prefix landing
 | [scripts/og/](scripts/og/) | 공유 이미지 렌더러(`card.html`)와 캡처·저장 스크립트 |
 | [qa/](qa/) | 브라우저 검증 스크립트 |
 
-런타임 프레임워크와 외부 라이브러리 없이 Vite로 묶은 HTML·CSS·JavaScript다. 지식지도만 Canvas 2D이고 나머지 장면은 DOM/CSS다. 영상·WebGL은 쓰지 않는다.
+런타임 프레임워크와 외부 라이브러리 없이 Vite로 묶은 HTML·CSS·JavaScript다. 각 페이지는 해당 언어의 문구 모듈만 미리 받는다. 지식지도는 Canvas 2D로 그리고 나머지 장면에는 DOM·CSS·SVG를 쓴다. 영상·WebGL은 쓰지 않는다.
 
 ### 장면
 
@@ -76,7 +78,7 @@ npm run preview --prefix landing
 
 ### 지식지도 장면
 
-05 섹션은 앱의 지식지도 화면(지도 카드 + 오른쪽 '지도 탐색' 패널의 개념과 원본 근거)을 재현해 조작 순서만 보여 준다. 돌려 보기 → 개념 열기 → 배운 곳(강의 PDF 쪽수) → 전체 보기 → 다시 돌려 개념 검색·Enter → 내 질문에서 배운 곳 → 연결 문장으로 이동. 첫 화면 투어는 같은 장면의 짧은 판(지도 펼치기 → 돌려 보기 → 개념 열기 → 배운 곳)을 쓴다.
+06 섹션은 앱의 지식지도 화면(지도 카드 + 오른쪽 '지도 탐색' 패널의 개념과 원본 근거)을 재현해 조작 순서만 보여 준다. 돌려 보기 → 개념 열기 → 배운 곳(강의 PDF 쪽수) → 전체 보기 → 다시 돌려 개념 검색·Enter → 내 질문에서 배운 곳 → 연결 문장으로 이동. 첫 화면 투어는 같은 장면의 짧은 판(지도 펼치기 → 돌려 보기 → 개념 열기 → 배운 곳)을 쓴다.
 
 - 지도는 앱과 같은 결정적 배치(FNV 해시 시드)·원근 카메라·감쇠 회전·선택 시 자기중심 배치·강조·이름표 우선순위를 따른다. Metal 구체는 같은 조명식으로 칠한 스프라이트, 깊이는 먼 것부터 칠하는 근사다.
 - 앱은 선택한 개념 주변을 지금 카메라 쪽으로 펼치므로 각도에 따라 가까운 구체가 이웃을 가린다. 장면이 개념을 열기 전에 끄는 거리(`ATLAS_DRAGS`)는 [구도 검사](qa/atlas-composition.mjs)로 골랐다. 데이터·순서·장면 크기(`ATLAS_VIEW`)를 바꾸면 `node landing/qa/atlas-composition.mjs --scan`으로 다시 고른다.
@@ -100,7 +102,7 @@ aside repl --file landing/scripts/og/capture.js > /tmp/og.txt && node landing/sc
 
 ## 검사와 검증
 
-`npm run check --prefix landing`은 기능 수(87)·핵심 수(9)·id 중복·분류 순서, 장면 함수 존재, 단축키가 앱 문서에 있는지, 한·영 문구 키와 배열 길이, 가격·무료 표현과 지원하지 않는 도구 이름, 지식지도 영어 번역표와 검색어의 첫 결과, 버전 단일 출처, 필요한 정적 파일을 검사한다. 정적 검사는 장면이 '있는지'만 보며 화면 검증을 대신하지 않는다.
+`npm run check --prefix landing`은 기능 수(91)·핵심 수(9)·id 중복·분류 순서, 장면 함수 존재, 단축키가 앱 문서에 있는지, 한·영 문구 키와 배열 길이, 가격·무료 표현과 지원하지 않는 도구 이름, 지식지도 영어 번역표와 검색어의 첫 결과, 버전 단일 출처, 필요한 정적 파일을 검사한다. 정적 검사는 장면이 '있는지'만 보며 화면 검증을 대신하지 않는다.
 
 브라우저 검증은 Aside REPL 스크립트로 한다. 개발 서버를 띄운 뒤 실행하고, 각 스크립트 머리 주석에 무엇을 증명하고 무엇을 증명하지 않는지 적었다. 설정은 파일 앞에 `globalThis.QA = {...}`를 붙여 바꾼다(기본 주소 `http://127.0.0.1:5173/`).
 

@@ -1,12 +1,16 @@
 // 장면 목록. 첫 화면 투어, 핵심 기능 탭, 모든 기능 미리보기가 같은 장면을 쓴다.
-// 지식지도(atlas)는 지도 데이터·엔진이 커서 필요할 때 따로 받는다.
+// 지도와 사진 장면은 재생할 때만 받는다.
 import { noteScenes } from './note-scenes.js';
 import { pdfScenes } from './pdf-scenes.js';
 import { aiScenes } from './ai-scenes.js';
 import { interviewScenes } from './interview-scenes.js';
 
 export const SCENES = { ...noteScenes, ...pdfScenes, ...aiScenes, ...interviewScenes };
-export const LAZY_SCENES = { atlas: () => import('./atlas-loop.js').then(m => m.atlasLoop) };
+export const LAZY_SCENES = {
+  atlas: () => import('./atlas-loop.js').then(m => m.atlasLoop),
+  'note-image': () => import('./photo-scenes.js').then(m => m.noteImage),
+  'note-phone': () => import('./photo-scenes.js').then(m => m.notePhone),
+};
 export const hasScene = id => id in SCENES || id in LAZY_SCENES;
 
 /** 장면 함수를 돌려준다(지식지도는 받아 온 뒤) */

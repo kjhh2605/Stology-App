@@ -59,14 +59,7 @@ export const UI = Object.freeze({
     newFolder: '새 폴더…',
     wholeChat: '대화 전체 정리',
   },
-  analysis: {
-    title: '자료 분석',
-    body: (name, provider) => `‘${name}’의 원문과 이미지가 ${provider} 공급자에게 전송됩니다. 필기를 PDF에 저장한 뒤 현재 파일을 분석합니다.`,
-    cancel: '취소',
-    start: '분석 시작',
-    starting: '최신 필기 저장 후 분석을 시작합니다…',
-    running: '자료 분석 중… · 필기와 편집을 계속할 수 있습니다',
-  },
+  analyzing: '분석 중',
   // 학습도우미(chat_panel.rs, chat_messages.rs)
   chat: {
     placeholder: '질문을 입력하세요…',
@@ -75,13 +68,12 @@ export const UI = Object.freeze({
     newChat: '새 대화',
     searchChats: '대화 검색',
     model: 'Codex · GPT-6.2-Sol',
-    provider: 'Codex',
     effort: '기본',
     acts: ['복사', '나중에 정리', '노트로 정리', '그대로 저장'],
     making: '노트 초안을 만드는 중이에요 · 자료 탭 ✦ 정리 제안에 모여요',
     sources: '관련 자료',
     page: (title, p) => `${title} · ${p}쪽`,
-    blocks: n => `선택한 블록 ${n}개`,
+    blocks: (title, n) => `${title} · 선택한 블록 ${n}개`,
     writing: '답변 작성 중',
     imageTag: n => `Image #${n}`,
     wholeOrganize: '대화 전체 정리',
@@ -131,10 +123,12 @@ export const UI = Object.freeze({
   ],
   // 다이어그램 캔버스(main.rs 다이어그램 편집기, keyboard-shortcuts.md)
   diagram: {
-    cancel: '취소', done: '완료',
+    untitled: '제목 없음', cancel: '취소', done: '완료',
     tools: [['select', 'V'], ['area-select', 'M'], ['rect', 'R'], ['ellipse', 'O'], ['diamond', 'D'], ['arrow', 'A'], ['pen', 'P'], ['text', 'T'], ['undo', ''], ['redo', ''], ['trash', '']],
+    arrowTypes: ['단방향 화살표', '양방향 화살표', '화살촉 없는 선'], keep: '계속 그리기',
     stroke: '선 색', fill: '채우기', textColor: '텍스트 색',
     status: '도구를 고르고 캔버스에서 드래그하세요',
+    saved: '다이어그램을 저장했습니다',
   },
   // 구술 면접(interview.rs, interview_finish.rs)
   interview: {

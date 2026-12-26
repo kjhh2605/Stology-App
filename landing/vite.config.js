@@ -25,6 +25,10 @@ export default defineConfig(({ mode }) => {
         const page = isEn ? '/en/' : '/';
         const og = isEn ? '/og-en.jpg' : '/og-ko.jpg';
         const tags = [{ tag: 'meta', attrs: { property: 'og:image', content: site ? site + og : og }, injectTo: 'head' }, { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' }, injectTo: 'head' }, { tag: 'meta', attrs: { property: 'og:image:height', content: '630' }, injectTo: 'head' }, { tag: 'meta', attrs: { name: 'twitter:image', content: site ? site + og : og }, injectTo: 'head' }];
+        // 원본 경로를 HTML에 직접 쓰면 Vite가 번들 외에 문구 파일을 한 벌 더 복사한다.
+        const locale = `/src/i18n/${isEn ? 'en' : 'ko'}.js`;
+        const chunk = Object.values(ctx.bundle || {}).find(c => c.type === 'chunk' && c.facadeModuleId?.endsWith(locale));
+        if (chunk) tags.push({ tag: 'link', attrs: { rel: 'modulepreload', crossorigin: '', href: '/' + chunk.fileName }, injectTo: 'head-prepend' });
         if (site) {
           tags.push(
             { tag: 'link', attrs: { rel: 'canonical', href: site + page }, injectTo: 'head' },

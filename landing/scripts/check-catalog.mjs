@@ -9,7 +9,8 @@ const root = resolve(here, '..');
 const problems = [];
 const fail = msg => problems.push(msg);
 
-const { ITEMS, CATEGORIES, CATEGORY_COLORS } = await import(resolve(root, 'src/catalog.js'));
+const { createSearch, normQuery } = await import(resolve(root, 'src/feature-search.js'));
+const { ITEMS, CATEGORIES, CATEGORY_COLORS, TOUR_SCENES } = await import(resolve(root, 'src/catalog.js'));
 const { SCENES, LAZY_SCENES } = await import(resolve(root, 'src/scenes/index.js'));
 const ko = (await import(resolve(root, 'src/i18n/ko.js'))).default;
 const en = (await import(resolve(root, 'src/i18n/en.js'))).default;
@@ -55,6 +56,8 @@ if (existsSync(shortcutsPath)) {
 
 /* ---------- 한·영 문구 ---------- */
 const shape = (a, b, path = '') => {
+  // 언어별 동의어의 개수는 달라도 된다. 아래에서 대상 id와 검색 결과를 검증한다.
+  if (path === 'phoneTerms.' || (path.startsWith('searchTerms.') && Array.isArray(a))) return;
   for (const key of Object.keys(a)) {
     if (path === 'scenes.atlas.' || path.startsWith('items.') || path.startsWith('faq.items.')) continue; // 영어 FAQ에는 '영어로 쓸 수 있나요'가 더 있다
     if (!(key in b)) { fail(`[en] 문구 키 없음: ${path}${key}`); continue; }
@@ -80,12 +83,31 @@ for (const dict of [ko, en]) {
   const tabScenes = dict.features.flatMap(f => f.tabs.map(t => t.scene));
   for (const f of dict.features) {
     if (!CATEGORIES.includes(f.cat)) fail(`${L} 핵심 기능 분류 없음: ${f.id}`);
-    for (const t of f.tabs) if (!sceneExists(t.scene)) fail(`${L} 핵심 기능 장면 없음: ${f.id} → ${t.scene}`);
+    for (const t of f.tabs) {
+      if (!sceneExists(t.scene)) fail(`${L} 핵심 기능 장면 없음: ${f.id} → ${t.scene}`);
+      const cat = t.cat || f.cat;
+      if (!CATEGORIES.includes(cat)) fail(`${L} 탭 분류 없음: ${t.scene}`);
+      if (['pdf-annotate', 'pptx'].includes(t.scene) && cat !== 'pdf') fail(`${L} PDF 기능 연결 오류: ${t.scene}`);
+    }
   }
   if (new Set(tabScenes).size !== tabScenes.length) fail(`${L} 핵심 기능 탭 장면이 겹칩니다.`);
-  // 첫 화면 다섯 장
+  for (const scene of ['blocks', 'note-image', 'note-phone']) {
+    if (!dict.features.find(f => f.id === 'write').tabs.some(t => t.scene === scene)) fail(`${L} 필기 탭 누락: ${scene}`);
+  }
+  const search = createSearch(ITEMS, dict);
+  const terms = { ...dict.searchTerms, 'n-image': [...dict.searchTerms['n-image'], ...dict.phoneTerms] };
+  for (const [id, words] of Object.entries(terms)) {
+    if (!ids.includes(id) || !words.length) fail(`${L} 잘못된 검색 항목: ${id}`);
+    for (const word of words) {
+      const q = normQuery(word);
+      const top = ITEMS.map(it => [it.id, search.rank(it.id, q)]).filter(([, rank]) => rank >= 0).sort((a, b) => a[1] - b[1])[0];
+      if (!q || top?.[0] !== id) fail(`${L} 검색 오류: ${word} → ${top?.[0]} (기대: ${id})`);
+    }
+  }
+  if (dict.phoneTerms.some(term => !search.wantsPhone(term)) || ['사진', 'photos', '⌘C'].some(q => search.wantsPhone(q))) fail(`${L} 사진 미리보기 선택 오류`);
+  // 첫 화면 여섯 장
   const chapters = dict.hero.chapters.map(c => c.id);
-  if (chapters.join() !== 'write,ask,organize,interview,map') fail(`${L} 첫 화면 장 순서: ${chapters.join()}`);
+  if (chapters.join() !== Object.keys(TOUR_SCENES).join() || chapters.some(id => !sceneExists(TOUR_SCENES[id]))) fail(`${L} 첫 화면 장 순서: ${chapters.join()}`);
   // 가격·무료 표현 금지(페이지 문구 전체)
   const { scenes, ...page } = dict;
   if (PRICE.test(text(page))) fail(`${L} 가격·무료 표현이 있습니다: ${text(page).match(PRICE)[0]}`);

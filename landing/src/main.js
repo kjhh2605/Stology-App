@@ -1,12 +1,11 @@
-// 랜딩 페이지. 첫 화면(다섯 장면 투어) → 세 가지 약속 → 핵심 기능 01–04 → 05 지식지도 → AI 연결 → 모든 기능 → 시작하기 → FAQ.
+// 랜딩 페이지. 첫 화면(여섯 장면 투어) → 세 가지 약속 → 핵심 기능 01–05 → 06 지식지도 → AI 연결 → 모든 기능 → 시작하기 → FAQ.
 // 문구는 i18n/{ko,en}.js, 기능 목록은 catalog.js, 앱 화면 재현은 scenes/에 있다.
 import './style.css';
 import './sections.css';
 import './app-ui.css';
-import ko from './i18n/ko.js';
-import en from './i18n/en.js';
-import { ITEMS, CATEGORIES, CATEGORY_COLORS } from './catalog.js';
-import { createPlayer } from './scenes/runtime.js';
+import { createSearch, normQuery } from './feature-search.js';
+import { ITEMS, CATEGORIES, CATEGORY_COLORS, TOUR_SCENES } from './catalog.js';
+import { createPlayer, prefersReduced } from './scenes/runtime.js';
 import { loadScene } from './scenes/index.js';
 import { initAnalytics, bindTracking, track } from './analytics.js';
 import { DOWNLOAD_URL, DOWNLOAD_VERSION, RELEASES_URL, DISCORD_URL } from './config.js';
@@ -16,7 +15,9 @@ const lang = document.documentElement.lang === 'en' ? 'en' : 'ko';
 const withVersion = v => typeof v === 'string' ? v.replaceAll('{version}', DOWNLOAD_VERSION)
   : Array.isArray(v) ? v.map(withVersion)
   : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withVersion(x)])) : v;
-const S = withVersion(lang === 'en' ? en : ko);
+// 각 HTML이 해당 언어 모듈을 미리 요청하므로 다른 언어의 문구는 내려받지 않는다.
+const { default: copy } = await (lang === 'en' ? import('./i18n/en.js') : import('./i18n/ko.js'));
+const S = withVersion(copy);
 initAnalytics();
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -35,8 +36,9 @@ const I = {
   prev: svg('<path d="M15 6l-6 6 6 6"/>', { w: 2 }),
   next: svg('<path d="M9 6l6 6-6 6"/>', { w: 2 }),
   discord: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19.6 5.6A17 17 0 0 0 15.4 4l-.5 1a15.7 15.7 0 0 0-5.8 0l-.5-1a17 17 0 0 0-4.2 1.6C1.7 9.6 1 13.5 1.3 17.3A17.3 17.3 0 0 0 6.5 20l1.1-1.7c-.6-.2-1.2-.5-1.7-.8l.4-.3a12.3 12.3 0 0 0 11.4 0l.4.3c-.5.3-1.1.6-1.7.8l1.1 1.7a17.2 17.2 0 0 0 5.2-2.7c.4-4.4-.7-8.3-3.1-11.7zM8.7 15c-1 0-1.9-1-1.9-2.1s.8-2.2 1.9-2.2 1.9 1 1.9 2.2S9.8 15 8.7 15zm6.6 0c-1 0-1.9-1-1.9-2.1s.8-2.2 1.9-2.2 1.9 1 1.9 2.2-.8 2.1-1.9 2.1z"/></svg>',
-  // 첫 화면 다섯 장
+  // 첫 화면 여섯 장
   write: svg('<path d="M4.5 19.5h4l10-10a2.1 2.1 0 0 0-3-3l-10 10z"/><path d="m14 8 2.5 2.5"/>'),
+  phone: svg('<rect x="5" y="2" width="14" height="20" rx="3"/><path d="M10 18.5h4"/><circle cx="12" cy="10" r="3.5"/>'),
   ask: svg('<path d="M5 5.5h14a1 1 0 0 1 1 1V15a1 1 0 0 1-1 1H10l-4.5 3.5V16H5a1 1 0 0 1-1-1V6.5a1 1 0 0 1 1-1z"/><path d="M8.5 10.5h7"/>'),
   organize: svg('<path d="M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10A.5.5 0 0 1 7 20z"/><path d="M14 3.5V8h4M10 12.5h5M10 16h3.5"/><path d="M3.8 9.2l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6-1.6-.6 1.6-.6z" fill="currentColor" stroke="none"/>'),
   interview: svg('<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>'),
@@ -63,6 +65,8 @@ const LANGS = [{ code: 'ko', label: 'KO', path: '/' }, { code: 'en', label: 'EN'
 const motionButton = cls => `<button type="button" class="motion-btn ${cls}" aria-label="${esc(S.featureUi.pause)}">${I.pause}</button>`;
 
 const H = S.hero;
+const photoTabs = S.features.find(f => f.id === 'write').tabs.filter(t => t.scene === 'note-image' || t.scene === 'note-phone');
+const moreLabel = cat => ({ notes: S.featureUi.moreNotes, pdf: S.featureUi.morePdf })[cat] || S.featureUi.more;
 const featureSection = (f, i) => `
 <section id="${f.id}" class="section feature${i % 2 ? ' alt' : ''}" aria-labelledby="${f.id}-title">
   <div class="container">
@@ -72,12 +76,12 @@ const featureSection = (f, i) => `
         <div class="ftabs" role="tablist" aria-label="${esc(f.label)}">
           ${f.tabs.map((t, n) => `<button type="button" class="ftab" role="tab" id="${f.id}-tab-${n}" aria-controls="${f.id}-stage" aria-selected="${n === 0}" tabindex="${n === 0 ? 0 : -1}"><span class="fp"><i></i></span><span class="ft">${esc(t.t)}</span><span class="fd"><span>${t.d}</span></span></button>`).join('')}
         </div>
-        <a class="feature-more text-link" href="#all" data-cat="${f.cat}">${esc(S.featureUi.more)} ${I.arrow}</a>
+        <a class="feature-more text-link" href="#all" data-cat="${f.cat}"><span>${esc(moreLabel(f.cat))}</span> ${I.arrow}</a>
       </div>
       <div class="stage-col reveal">
         <div class="stage" id="${f.id}-stage" role="tabpanel" aria-labelledby="${f.id}-tab-0"><div class="stage-host"></div></div>
         <p class="feature-detail">${f.tabs[0].d}</p>
-        <div class="stage-foot">${f.note ? `<p class="stage-note">${esc(f.note)}</p>` : '<span></span>'}${motionButton('stage-motion')}</div>
+        <div class="stage-foot"><p class="stage-note">${esc(f.tabs[0].note || f.note)}</p>${motionButton('stage-motion')}</div>
       </div>
     </div>
   </div>
@@ -188,7 +192,7 @@ document.querySelector('#app').innerHTML = `
 <section id="faq" class="section" aria-labelledby="faq-title">
   <div class="container faq-wrap">
     <div class="section-head reveal">${kicker('', S.faq.label)}<h2 class="section-title" id="faq-title">${esc(S.faq.title)}</h2></div>
-    <div class="faq-list">${S.faq.items.map((f, i) => `<details${f.id ? ` id="faq-${f.id}"` : ''} data-faq="${f.id || i + 1}"><summary>${esc(f.q)}<span class="pm" aria-hidden="true"></span></summary><div class="fa"><p>${esc(f.a)}</p>${f.discord ? discordLink(S.closing.discord, 'faq') : ''}</div></details>`).join('')}</div>
+    <div class="faq-list">${S.faq.items.map((f, i) => `<details${f.id ? ` id="faq-${f.id}"` : ''} data-faq="${f.id || i + 1}"><summary>${esc(f.q)}<span class="pm" aria-hidden="true"></span></summary><div class="fa"><p>${esc(f.a)}</p>${f.id === 'transfer' ? `<button type="button" class="fact-link" data-open-info>${esc(S.dataDialog.title)} ${I.arrow}</button>` : ''}${f.discord ? discordLink(S.closing.discord, 'faq') : ''}</div></details>`).join('')}</div>
   </div>
 </section>
 
@@ -226,13 +230,16 @@ document.querySelector('#app').innerHTML = `
 <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="pv-title">
   <button type="button" class="dialog-close" aria-label="${esc(S.index.dialog.close)}">${I.close}</button>
   <div class="pv-head"><p class="fc"><i></i><span class="pv-cat"></span></p><h3 id="pv-title"></h3><p class="pv-desc"></p></div>
+  <div class="pv-photos" role="group" aria-labelledby="pv-title" hidden>
+    ${photoTabs.map(t => `<button type="button" data-photo="${t.scene}" aria-pressed="false">${esc(t.t)}</button>`).join('')}
+  </div>
   <div class="pv-stage"><div class="stage-host pv-host"></div></div>
   <dl class="pv-meta"><dt>${esc(S.index.dialog.keys)}</dt><dd class="pv-keys"></dd><dt>${esc(S.index.dialog.where)}</dt><dd class="pv-where"></dd></dl>
   <div class="pv-nav"><button type="button" class="cta cta-ghost cta-sm pv-prev">${I.prev}<span>${esc(S.index.dialog.prev)}</span></button><button type="button" class="cta cta-ghost cta-sm pv-next"><span>${esc(S.index.dialog.next)}</span>${I.next}</button></div>
 </dialog>`;
 
 /* ---------- 장면 재생 ---------- */
-/** host 안에서 장면 하나를 돌린다. kind: window(첫 화면) · pane(기능 탭·미리보기) · atlas(05 섹션) */
+/** host 안에서 장면 하나를 돌린다. kind: window(첫 화면) · pane(기능 탭·미리보기) · atlas(06 섹션) */
 async function play(host, sceneId, kind, options = {}) {
   const build = await loadScene(sceneId);
   return createPlayer(host, ctx => build({ ...ctx, S, lang, kind }), options);
@@ -278,11 +285,19 @@ function tabbedStage({ tabs, panel, host, scenes, kind, motion, onSelect }) {
     const my = ++token;
     tabs.forEach((t, n) => { const on = n === i; t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1; if (!on) t.style.setProperty('--p', 0); });
     panel.setAttribute('aria-labelledby', tabs[i].id);
+    // 좁은 화면에서는 탭 줄만 움직여 페이지를 읽는 위치를 유지한다.
+    const strip = tabs[i].parentElement;
+    if (strip.scrollWidth > strip.clientWidth) {
+      const rect = tabs[i].getBoundingClientRect(), bounds = strip.getBoundingClientRect();
+      if (rect.left < bounds.left || rect.right > bounds.right) {
+        strip.scrollLeft += rect.left - bounds.left - (bounds.width - rect.width) / 2;
+      }
+    }
     onSelect?.(i);
     panel.classList.add('switching');
     const build = await loadScene(scenes[i]);
     // 앞 장면이 흐려지는 동안 기다린다
-    if (player) await new Promise(r => setTimeout(r, 200));
+    if (player && !prefersReduced()) await new Promise(r => setTimeout(r, 200));
     if (my !== token) return;
     player?.destroy();
     player = createPlayer(host, ctx => build({ ...ctx, S, lang, kind }), {
@@ -302,7 +317,6 @@ function tabbedStage({ tabs, panel, host, scenes, kind, motion, onSelect }) {
 }
 
 /* 첫 화면 투어 */
-const TOUR_SCENES = { write: 'pdf-annotate', ask: 'ask-blocks', organize: 'to-note', interview: 'interview-flow', map: 'atlas' };
 function mountTour() {
   const tour = $('.tour');
   const tabs = $$('.tour-tab', tour);
@@ -317,21 +331,29 @@ function mountTour() {
   stage.select(0);
 }
 
-/* 핵심 기능 01–04 */
+/* 핵심 기능 01–05 */
 function mountFeature(section, f) {
   const tabs = $$('.ftab', section);
   const detail = $('.feature-detail', section);
+  const note = $('.stage-note', section);
+  const more = $('.feature-more', section);
   let stage;
   const motion = bindMotion($('.stage-motion', section), () => stage?.player);
   stage = tabbedStage({
     tabs, panel: $('.stage', section), host: $('.stage-host', section), kind: 'pane', motion,
     scenes: f.tabs.map(t => t.scene),
-    onSelect: i => { detail.innerHTML = f.tabs[i].d; },
+    onSelect: i => {
+      const tab = f.tabs[i];
+      detail.innerHTML = tab.d;
+      note.textContent = tab.note || f.note || '';
+      more.dataset.cat = tab.cat || f.cat;
+      $('span', more).textContent = moreLabel(more.dataset.cat);
+    },
   });
   stage.select(0);
 }
 
-/* 05 지식지도 */
+/* 06 지식지도 */
 async function mountMap() {
   const section = $('#map');
   let player = null;
@@ -358,24 +380,7 @@ function whenNear(el, fn, margin = '600px 0px') {
 const grid = $('.index-grid');
 const cards = $$('.fi-card', grid);
 const byId = Object.fromEntries(ITEMS.map(i => [i.id, i]));
-const KEY_WORDS = { cmd: '⌘', command: '⌘', shift: '⇧', opt: '⌥', option: '⌥', alt: '⌥', ctrl: '⌃', control: '⌃', enter: '↩', return: '↩' };
-// 수식키는 사람마다 다른 순서로 쓴다(⌘⇧D·⇧⌘D). 비교할 때는 한 순서(⌃⌥⇧⌘)로 맞춘다
-const MODS = '⌃⌥⇧⌘';
-const squash = v => String(v).toLowerCase().replace(/\s+/g, '').replace(/\+/g, '').replace(/[⌃⌥⇧⌘]{2,}/g, m => [...m].sort((a, b) => MODS.indexOf(a) - MODS.indexOf(b)).join(''));
-const normQuery = q => squash(String(q).toLowerCase().replace(/\b(cmd|command|shift|opt|option|alt|ctrl|control|enter|return)\b/g, m => KEY_WORDS[m]));
-const fields = Object.fromEntries(ITEMS.map(it => {
-  const [name, desc, where] = S.items[it.id];
-  return [it.id, { name: squash(name), keys: squash((it.keys || []).join('')), cat: squash(S.categories[it.cat]), rest: squash([desc, where].join(' ')) }];
-}));
-/** 검색어가 어디에 맞는지: 이름·단축키가 같으면 0, 이름이 그걸로 시작하면 1, 이름·단축키에 들어 있으면 2, 분야 이름이면 3, 설명·위치면 4, 없으면 -1 */
-function rank(id, q) {
-  const f = fields[id];
-  if (f.name === q || f.keys === q) return 0;
-  if (f.name.startsWith(q)) return 1;
-  if (f.name.includes(q) || f.keys.includes(q)) return 2;
-  if (f.cat.includes(q)) return 3;
-  return f.rest.includes(q) ? 4 : -1;
-}
+const search = createSearch(ITEMS, S);
 const index = { q: '', cat: '', expanded: false };
 const indexStatus = $('.index-status');
 const moreBtn = $('.index-more');
@@ -388,14 +393,19 @@ function applyIndex() {
   const ranks = new Map();
   for (const c of cards) {
     const it = byId[c.dataset.id];
-    const r = q ? rank(it.id, q) : 0;
+    const r = q ? search.rank(it.id, q) : 0;
     const match = (!index.cat || it.cat === index.cat) && r >= 0;
-    c.hidden = !match;
+    const hide = !match;
+    if (c.hidden !== hide) c.hidden = hide;
     ranks.set(c, match ? r : 9);
     if (match) n++;
   }
   // 검색 중에는 더 잘 맞는 기능이 앞에 온다(같으면 원래 순서). 화면 순서와 탭 순서가 같도록 DOM을 옮긴다
-  if (q) { grid.append(...cards.slice().sort((a, b) => ranks.get(a) - ranks.get(b))); reordered = true; }
+  if (q) {
+    const order = cards.slice().sort((a, b) => ranks.get(a) - ranks.get(b));
+    if (order.some((card, i) => grid.children[i] !== card)) grid.append(...order);
+    reordered = true;
+  }
   else if (reordered) { grid.append(...cards); reordered = false; }
   grid.classList.toggle('collapsed', !filtering && !index.expanded);
   moreBtn.parentElement.hidden = filtering;
@@ -429,28 +439,46 @@ applyIndex();
 const preview = $('#preview-dialog');
 let previewPlayer = null, previewId = null, previewToken = 0;
 const visibleWithScene = () => $$('.fi-card', grid).filter(c => !c.hidden && byId[c.dataset.id].scene && (!grid.classList.contains('collapsed') || !c.classList.contains('extra'))).map(c => c.dataset.id);
-async function openPreview(id) {
+const photoPicker = $('.pv-photos', preview);
+photoPicker.addEventListener('click', e => {
+  const btn = e.target.closest('[data-photo]');
+  if (btn && btn.getAttribute('aria-pressed') !== 'true') openPreview('n-image', btn.dataset.photo);
+});
+async function openPreview(id, selectedScene) {
   const it = byId[id];
   const [name, desc, where] = S.items[id];
+  const isPhoto = id === 'n-image';
+  const scene = selectedScene || (isPhoto && search.wantsPhone(index.q) ? 'note-phone' : it.scene);
+  photoPicker.hidden = !isPhoto;
+  if (isPhoto) {
+    for (const btn of $$('[data-photo]', photoPicker)) btn.setAttribute('aria-pressed', String(btn.dataset.photo === scene));
+  }
   previewId = id;
   const my = ++previewToken;
   preview.style.setProperty('--c', CATEGORY_COLORS[it.cat]);
   $('.pv-cat', preview).textContent = S.categories[it.cat];
   $('#pv-title').textContent = name;
-  $('.pv-desc', preview).textContent = desc;
+  const description = $('.pv-desc', preview);
+  if (isPhoto) {
+    const tab = photoTabs.find(t => t.scene === scene);
+    description.textContent = tab.d + ' ' + tab.note;
+  } else description.textContent = desc;
   $('.pv-keys', preview).innerHTML = it.keys ? keycaps(it.keys) : '—';
   $('.pv-where', preview).textContent = where;
   const list = visibleWithScene();
   const pos = list.indexOf(id);
   $('.pv-prev', preview).disabled = pos <= 0;
   $('.pv-next', preview).disabled = pos < 0 || pos >= list.length - 1;
+  $('.pv-nav', preview).hidden = list.length < 2;
   if (!preview.open) preview.showModal();
   previewPlayer?.destroy(); previewPlayer = null;
   const host = $('.pv-host', preview);
   host.classList.toggle('is-atlas', it.scene === 'atlas');
-  const player = await play(host, it.scene, it.scene === 'atlas' ? 'atlas' : 'pane');
-  if (my !== previewToken || !preview.open) { player.destroy(); return; }
-  previewPlayer = player;
+  // 사진과 지도 모듈이 도착하기 전에 다른 카드를 열거나 창을 닫을 수 있다.
+  const build = await loadScene(scene);
+  if (my !== previewToken || !preview.open) return;
+  const kind = scene === 'atlas' ? 'atlas' : 'pane';
+  previewPlayer = createPlayer(host, ctx => build({ ...ctx, S, lang, kind }));
   track('feature_preview', { id, lang });
 }
 grid.addEventListener('click', e => {
@@ -460,7 +488,7 @@ grid.addEventListener('click', e => {
 const step = d => { const list = visibleWithScene(); const pos = list.indexOf(previewId); const to = list[pos + d]; if (to) openPreview(to); };
 $('.pv-prev', preview).addEventListener('click', () => step(-1));
 $('.pv-next', preview).addEventListener('click', () => step(1));
-preview.addEventListener('close', () => { previewToken++; previewPlayer?.destroy(); previewPlayer = null; const btn = grid.querySelector(`.fi-open[data-id="${previewId}"]`); btn?.focus({ preventScroll: true }); });
+preview.addEventListener('close', () => { if (preview.open) return; previewToken++; previewPlayer?.destroy(); previewPlayer = null; const btn = grid.querySelector(`.fi-open[data-id="${previewId}"]`); btn?.focus({ preventScroll: true }); });
 preview.addEventListener('keydown', e => { if (e.key === 'ArrowRight' && !e.target.closest('input')) step(1); else if (e.key === 'ArrowLeft' && !e.target.closest('input')) step(-1); });
 
 /* ---------- 대화상자 공통 ---------- */

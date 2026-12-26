@@ -34,7 +34,7 @@
 .stage .scene-root,.pv-stage .scene-root{transition:opacity .3s}
 .stage.switching .scene-root{opacity:0}
 .stage-foot{margin-top:14px;display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.stage-note{font-size:14px;line-height:1.6;color:var(--faint)}
+.stage-note{font-size:14px;line-height:1.6;color:var(--muted)}
 .stage-foot .motion-btn{width:36px;height:36px;flex-shrink:0}
 
 /* ===== 지식지도 ===== */
@@ -124,10 +124,18 @@
 .pv-head .fc i{width:8px;height:8px;border-radius:50%;background:var(--c,#8e8cf2)}
 .pv-head h3{margin-top:8px;padding-right:40px;font-size:26px;font-weight:800;letter-spacing:-.03em;color:var(--ink)}
 .pv-head p{margin-top:8px;font-size:16px;line-height:1.7;color:var(--muted)}
+.pv-photos:not([hidden]){display:flex;gap:4px;width:fit-content;margin:14px auto 0;padding:4px;border-radius:999px;background:var(--bg-tint)}
+.pv-photos button{padding:8px 16px;border-radius:999px;font-size:14px;font-weight:700;color:var(--muted)}
+.pv-photos button[aria-pressed=true]{background:#fff;box-shadow:var(--shadow-sm);color:var(--indigo-ink)}
+.pv-photos:not([hidden]) + .pv-stage{margin-top:12px}
+.preview-dialog:has(.pv-photos:not([hidden])) .pv-meta{display:none}
+.preview-dialog:has(.pv-photos:not([hidden])) .pv-nav{margin-top:18px}
 .pv-stage{margin:22px 32px 0;border-radius:20px;padding:18px;background:linear-gradient(150deg,#e9e7ff,#f4f3ff 50%,#eaf1ff)}
 .pv-stage .app-frame-wrap{box-shadow:var(--shadow-window)}
 .pv-host{aspect-ratio:880/560}
 .pv-nav .cta{gap:6px}
+.pv-nav[hidden]{display:none}
+.preview-dialog:has(.pv-nav[hidden]){padding-bottom:24px}
 .pv-meta{margin:20px 32px 30px;display:grid;grid-template-columns:auto 1fr;gap:10px 18px;font-size:15px;align-items:baseline}
 .pv-meta dt{font-weight:800;color:var(--faint);font-size:13px}
 .pv-meta dd{color:var(--text);line-height:1.6}
@@ -176,7 +184,7 @@
 .faq-list summary .pm::after{transform:rotate(90deg)}
 .faq-list details[open] summary .pm::after{transform:rotate(0)}
 .faq-list .fa{padding:0 52px 24px 4px;font-size:16px;line-height:1.75;color:var(--muted)}
-.faq-list .fa a{color:var(--indigo-ink);font-weight:700}
+.faq-list .fa .fact-link,.faq-list .fa a{color:var(--indigo-ink);font-weight:700}
 .faq-list .fa .text-link{margin-top:10px}
 
 /* ===== 마무리 ===== */
@@ -236,4 +244,7 @@
   .closing-card{padding:56px 22px;border-radius:28px;margin-bottom:56px}
   .closing-card p{font-size:16px}
   .faq-list .fa{padding-right:8px}
+  .data-rows div{grid-template-columns:1fr;gap:3px}
+  .info-dialog{padding:26px 22px}
+  .pv-photos button{padding-inline:12px}
 }
