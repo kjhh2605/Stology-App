@@ -2,7 +2,18 @@
 //!
 //! These are pure transformations: callers guard marked text/selection and apply
 //! exactly one native replacement, keeping undo and the Markdown source intact.
+use super::markdown_shortcuts::BlockLine;
 use std::ops::Range;
+
+/// The live editor already has these lines. Borrow them so looking up one
+/// list item doesn't copy every label and range in the note.
+fn with_lines<T>(source: &str, read: impl FnOnce(&[BlockLine]) -> T) -> T {
+    if let Some(ast) = super::with_current_model(source, |model| model.ast()) {
+        read(&ast.lines)
+    } else {
+        read(&super::block_lines(source))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -33,22 +44,17 @@ fn item_text_column(line: &str) -> Option<usize> {
     Some(leading_indent(line) + prefix.number.map_or(2, |digits| digits.len() + 2))
 }
 
-/// Prefix changes for an item and its contiguous children, in source coordinates.
-///
 /// An item goes in under the item above it, to the column where that item's
 /// text begins: two columns under a bullet, three under `1.`. With less under
 /// a numbered item, a Markdown renderer reads no nesting. Going out, it lines
 /// up with the item it was under.
-fn item_indents(
-    source: &str,
-    start: usize,
-    outdent: bool,
-) -> impl Iterator<Item = (usize, isize)> + '_ {
-    let line = source[start..].split('\n').next().unwrap_or("");
-    let indent = leading_indent(line);
+fn item_shift(source: &str, start: usize, outdent: bool) -> isize {
+    let indent = leading_indent(&source[start..]);
     let above = || source[..start].lines().rev().filter(|s| !s.trim().is_empty());
-    let shift = if outdent {
-        if line.starts_with('\t') {
+    if outdent {
+        if indent == 0 {
+            0
+        } else if source[start..].starts_with('\t') {
             -1
         } else {
             let parent = above().find(|s| leading_indent(s) < indent && item_text_column(s).is_some());
@@ -71,17 +77,62 @@ fn item_indents(
                 .and_then(item_text_column)
                 .map_or(0, |column| (column - indent) as isize),
         }
+    }
+}
+
+/// A blank line inside a nested block (especially code) belongs with its
+/// surrounding lines. Leave it blank and keep looking for descendants.
+fn item_indents(
+    source: &str,
+    start: usize,
+    mut shift: isize,
+) -> impl Iterator<Item = (usize, isize)> + '_ {
+    let item = &source[start..];
+    let indent = leading_indent(item);
+    let content_column = || {
+        let Some(column) = item_text_column(item) else { return indent + 1 };
+        // Markdown allows one to four spaces after the marker. Five or
+        // more leave the extra spaces for indented code inside the item.
+        let extra = item[column..].bytes().take(4).take_while(|b| *b == b' ').count();
+        column + if extra < 4 { extra } else { 0 }
     };
-    source[start..]
+    let mut after_blank = false;
+    let mut end = 0;
+    for raw in item.split_inclusive('\n') {
+        let blank = raw.trim().is_empty();
+        if end > 0 && !blank {
+            let leading = leading_indent(raw);
+            let fence = opening(&raw[leading..]).is_some();
+            // A fresh paragraph or fence belongs to the item only from
+            // its text column. Never shift a separate opening fence alone.
+            if leading <= indent || ((after_blank || fence) && leading < content_column()) {
+                if fence && shift != 0 {
+                    // Changing the parent can absorb even an untouched
+                    // opener, leaving its body and closer outside the list.
+                    let new_column = if shift > 0 {
+                        indent + shift as usize
+                    } else {
+                        content_column().saturating_add_signed(shift)
+                    };
+                    let has_parent = || source[..start].lines().rev()
+                        .find(|line| !line.trim().is_empty())
+                        .is_some_and(|line| item_text_column(line).is_some());
+                    if leading >= new_column && (shift < 0 || has_parent()) {
+                        shift = 0;
+                    }
+                }
+                break;
+            }
+        }
+        after_blank = blank;
+        end += raw.len();
+    }
+    item[..end]
         .split_inclusive('\n')
-        .enumerate()
-        .take_while(move |(i, raw)| {
-            *i == 0 || (!raw.trim().is_empty() && leading_indent(raw) > indent)
-        })
-        .scan(start, move |offset, (_, raw)| {
+        .scan(start, move |offset, raw| {
             let at = *offset;
             *offset += raw.len();
-            Some((at, shift))
+            Some((at, if raw.trim().is_empty() { 0 } else { shift }))
         })
 }
 
@@ -107,7 +158,7 @@ fn indent_edit(
         let remove = (-shift).max(0) as usize;
         end = at + remove;
         if shift > 0 {
-            replacement.push_str(&" ".repeat(shift as usize));
+            replacement.extend(std::iter::repeat_n(' ', shift as usize));
         }
         let delta = |pos: usize| {
             if pos < at {
@@ -132,7 +183,8 @@ fn indent_edit(
 }
 
 fn indent_item(source: &str, start: usize, caret: usize, outdent: bool) -> Edit {
-    let edit = indent_edit(source, caret..caret, item_indents(source, start, outdent));
+    let shift = item_shift(source, start, outdent);
+    let edit = indent_edit(source, caret..caret, item_indents(source, start, shift));
     Edit {
         range: edit.range,
         replacement: edit.replacement,
@@ -149,34 +201,63 @@ pub fn indent_selected_lines(
     selection: Range<usize>,
     outdent: bool,
 ) -> Option<super::markdown_shortcuts::Edit> {
+    source.get(selection.clone())?;
     let mut changes: Vec<(usize, isize)> = Vec::new();
-    for block in super::block_lines(source) {
-        let at = block.bytes.start;
-        if at >= selection.end {
-            break;
+    with_lines(source, |lines| {
+        let first = lines.partition_point(|block| block.bytes.end <= selection.start);
+        let mut previous = None;
+        for block in &lines[first..] {
+            let at = block.bytes.start;
+            if at >= selection.end {
+                break;
+            }
+            if block.quote_depth != 0
+                || !block.is_list
+                || changes.last().is_some_and(|&(last, _)| at <= last)
+            {
+                continue;
+            }
+            // Selected siblings move together under the first one's parent.
+            // In particular, one growing from 9. to 10. cannot push the
+            // next sibling a column farther right. ⇧Tab finds the parent once.
+            let indent = leading_indent(&source[at..]);
+            let leading = &source[at..at + indent];
+            let shift = match previous {
+                Some((end, prefix, shift)) if at == end && leading == prefix => shift,
+                _ => item_shift(source, at, outdent),
+            };
+            changes.extend(item_indents(source, at, shift));
+            let last = changes.last().unwrap().0;
+            let end = source[last..]
+                .find('\n')
+                .map_or(source.len(), |n| last + n + 1);
+            previous = Some((end, leading, shift));
         }
-        if block.bytes.end <= selection.start
-            || block.quote_depth != 0
-            || !block.is_list
-            || changes.last().is_some_and(|&(last, _)| at <= last)
-        {
-            continue;
-        }
-        changes.extend(item_indents(source, at, outdent));
-    }
-    let code = fences(source);
-    let mut offset = 0;
-    for line in source.split_inclusive('\n') {
+    });
+    // All three sequences are already in document order. Skip over the
+    // earlier fences and the lines moved with a list parent only once.
+    let mut code = fences(source).into_iter().peekable();
+    let list_count = changes.len();
+    let mut moved = 0;
+    let mut offset = source[..selection.start].rfind('\n').map_or(0, |n| n + 1);
+    for line in source[offset..].split_inclusive('\n') {
         let at = offset;
         offset += line.len();
         if at >= selection.end {
             break;
         }
-        let content = line_without_ending(line);
-        let Some(block) = code.iter().find(|block| block.body.start <= at && at < block.closing.as_ref().map_or(block.bytes.end, |c| c.start)) else {
+        while code.peek().is_some_and(|block| block.bytes.end <= at) {
+            code.next();
+        }
+        let Some(block) = code.peek() else { break };
+        if at < block.body.start || block.closing.as_ref().is_some_and(|c| c.start <= at) {
             continue;
-        };
-        if offset <= selection.start || content.is_empty() || changes.iter().any(|&(moved, _)| moved == at) {
+        }
+        let content = line_without_ending(line);
+        while moved < list_count && changes[moved].0 < at {
+            moved += 1;
+        }
+        if content.is_empty() || (moved < list_count && changes[moved].0 == at) {
             continue;
         }
         // What the block puts in front of a line is not the code's.
@@ -300,9 +381,20 @@ fn is_closing(line: &str, marker: &str) -> bool {
     count >= marker.len() && rest[count..].trim().is_empty()
 }
 
+/// The parser emits code as text, leaving the closing marks outside the
+/// final fragment. This works even when quote prefixes or list indentation
+/// differ between the opening and closing lines. Skip the opening line
+/// itself when the block has no text.
+pub(super) fn has_closing_fence(source: &str, range: &Range<usize>, text_end: Option<usize>) -> bool {
+    let tail = match text_end {
+        Some(end) => &source[end..range.end],
+        None => source[range.clone()].split_once('\n').map_or("", |(_, tail)| tail),
+    };
+    tail.contains(['`', '~'])
+}
+
 fn fences(source: &str) -> Vec<Fence> {
-    use pulldown_cmark::{CodeBlockKind, Event, Tag};
-    let to_fence = |range: Range<usize>| -> Option<Fence> {
+    super::parsed_fences(source, |range, _, text_end| {
         let start = source[..range.start].rfind('\n').map_or(0, |n| n + 1);
         let marks = range.start + source[range.start..range.end].bytes().take_while(|b| *b == b' ').count();
         let opening_text = line_without_ending(source[marks..].split('\n').next().unwrap_or(""));
@@ -315,9 +407,11 @@ fn fences(source: &str) -> Vec<Fence> {
         }
         let prefix: String = source[start..marks].chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect();
         let body_start = source[opening_end..end].find('\n').map_or(end, |n| opening_end + n + 1);
-        let written = start + line_without_ending(&source[start..end]).len();
-        let last = source[..written].rfind('\n').map_or(0, |n| n + 1);
-        let closing = (last > start && is_closing(uncontained(&source[last..written], &prefix), marker)).then(|| last..end);
+        let closing = has_closing_fence(source, &range, text_end).then(|| {
+            let written = start + line_without_ending(&source[start..end]).len();
+            let last = source[..written].rfind('\n').map_or(0, |n| n + 1);
+            last..end
+        });
         // Nothing closes it and nothing follows: blank lines at the end
         // of the note are still its code.
         if closing.is_none() && source[end..].trim().is_empty() {
@@ -341,19 +435,31 @@ fn fences(source: &str) -> Vec<Fence> {
             marker: marker.to_string(),
             prefix,
         })
-    };
-    if let Some(ranges) = super::cached_fenced_code_ranges(source) {
-        return ranges.into_iter().filter_map(to_fence).collect();
-    }
-    super::parse(source)
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            if !matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))) {
-                return None;
-            }
-            to_fence(range)
-        })
-        .collect()
+    })
+}
+
+/// Place a picture after the complete code block, keeping the writer's
+/// fence and its container intact. An unfinished block needs its closing
+/// marker first. A selection of code stays intact, but selecting the entire
+/// block, including its delimiters, still replaces it.
+pub(super) fn picture_after_code(source: &str, selection: Range<usize>) -> Option<(usize, Option<String>)> {
+    source.get(selection.clone())?;
+    let block = fences(source).into_iter().find(|block| {
+        if !selection.is_empty() {
+            return block.body.start <= selection.start
+                && selection.end <= block.closing.as_ref().map_or(block.bytes.end, |line| line.start);
+        }
+        let caret = selection.start;
+        block.bytes.contains(&caret)
+            || (caret == source.len()
+                && caret == block.bytes.end
+                && (block.closing.is_none() || !source.ends_with('\n')))
+    })?;
+    let closing = block
+        .closing
+        .is_none()
+        .then(|| format!("{}{}", block.prefix, block.marker));
+    Some((block.bytes.end, closing))
 }
 
 /// ⌘⌥0 in a code block: its lines are paragraphs again. The fence lines go
@@ -383,6 +489,9 @@ pub fn typed_fence(source: &str, caret: usize, typed: &str) -> Option<Edit> {
     if !matches!(typed, "`" | "~") || caret > source.len() || !source.is_char_boundary(caret) { return None; }
     let start = source[..caret].rfind('\n').map_or(0, |n| n + 1);
     let end = start + line_without_ending(source[start..].split_inclusive('\n').next().unwrap_or("")).len();
+    if caret > end {
+        return None;
+    }
     if let Some(block) = fences(source).iter().find(|block| block.body.start <= start && caret <= block.body.end) {
         let lead = block.lead(source, start);
         if block.closing.is_none() || caret < start + lead {
@@ -391,7 +500,9 @@ pub fn typed_fence(source: &str, caret: usize, typed: &str) -> Option<Edit> {
         let line = format!("{}{typed}{}", &source[start + lead..caret], &source[caret..end]);
         return is_closing(&line, &block.marker).then(|| close_here(source, block, start..end, lead));
     }
-    if typed != "`" || &source[start..caret] != "``" || !source[caret..].starts_with('\n') { return None; }
+    if typed != "`" || &source[start..caret] != "``" || !source[caret..].starts_with(['\r', '\n']) {
+        return None;
+    }
     let ending = newline(source);
     Some(Edit { range: caret..caret, replacement: format!("`{ending}{ending}```"), caret: caret + 1 })
 }
@@ -665,9 +776,48 @@ fn numbered_at(text: &str, line: usize) -> Option<Range<usize>> {
     if line > text.len() || (line > 0 && text.as_bytes()[line - 1] != b'\n') {
         return None;
     }
-    let end = text[line..].find('\n').map_or(text.len(), |n| line + n);
-    let digits = list_or_quote_prefix(&text[line..end])?.number?;
-    Some(line + digits.start..line + digits.end)
+    let start = line + leading_indent(&text[line..]);
+    let rest = &text.as_bytes()[start..];
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    ((1..=9).contains(&digits)
+        && matches!(rest.get(digits), Some(b'.' | b')'))
+        && matches!(rest.get(digits + 1), Some(b' ' | b'\t')))
+    .then_some(start..start + digits)
+}
+
+/// When `9.` becomes `10.`, the item's content moves one column. Its
+/// descendants must follow, or Markdown reads them as siblings (and a
+/// following code fence can detach from the list entirely).
+fn align_numbered_children(
+    result: &mut String,
+    rewrites: &mut Vec<(usize, usize, usize)>,
+    block: &BlockLine,
+    digits: &Range<usize>,
+    width: usize,
+) {
+    if digits.len() == width {
+        return;
+    }
+    let old = digits.end + 2 - block.bytes.start;
+    let new = old - digits.len() + width;
+    let start = block.bytes.end;
+    let mut end = start;
+    let mut shifted = String::new();
+    for raw in result[start..].split_inclusive('\n') {
+        if raw.trim().is_empty() {
+            shifted.push_str(raw);
+        } else if raw.bytes().take_while(|b| *b == b' ').count() >= old {
+            rewrites.push((start + shifted.len(), old, new));
+            shifted.extend(std::iter::repeat_n(' ', new));
+            shifted.push_str(&raw[old..]);
+        } else {
+            break;
+        }
+        end += raw.len();
+    }
+    if end > start {
+        result.replace_range(start..end, &shifted);
+    }
 }
 
 /// A numbered list starts with `1.` and counts on from there. An edit that
@@ -680,79 +830,90 @@ fn settle_numbers(source: &str, range: &Range<usize>, replacement: &str) -> Opti
     if range.is_empty() && replacement.is_empty() {
         return None;
     }
-    let delta = replacement.len() as isize - range.len() as isize;
-    let mut result = source.to_string();
-    result.replace_range(range.clone(), replacement);
-    // Where the lines that were numbered items begin after the edit. The
-    // spaces an indent puts before a line arrive behind the line's old start.
-    let mut lines: Vec<usize> = blocks(source)
-        .iter()
-        .filter(|block| block.ordinal.is_some())
-        .filter_map(|block| {
-            let at = block.bytes.start;
-            let at = if at <= range.start {
-                at
-            } else if at >= range.end {
-                at.wrapping_add_signed(delta)
-            } else {
-                return None;
-            };
-            let line = result.get(..at)?.rfind('\n').map_or(0, |n| n + 1);
-            Some(if result[line..at].bytes().all(|b| matches!(b, b' ' | b'\t')) { line } else { at })
-        })
-        .collect();
-    let mut after = blocks(&result);
-    if lines.is_empty() && !after.iter().any(|block| block.ordinal.is_some()) {
+    // The commands that call this only continue or rearrange existing
+    // items. Without a numbered item there is nothing to renumber. In
+    // particular, typing in bullets, tasks or code needs no second parse.
+    if !source.contains(". ") && !source.contains(") ") {
         return None;
     }
+    let delta = replacement.len() as isize - range.len() as isize;
+    let lines: Vec<usize> = with_lines(source, |lines| {
+        lines
+            .iter()
+            .filter(|block| block.ordinal.is_some())
+            .filter_map(|block| {
+                let at = block.bytes.start;
+                if at <= range.start {
+                    Some(at)
+                } else if at >= range.end {
+                    Some(at.saturating_add_signed(delta))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    });
+    if lines.is_empty() {
+        return None;
+    }
+    let mut result = source.to_string();
+    result.replace_range(range.clone(), replacement);
+    let mut after = blocks(&result);
     let mut rewrites: Vec<(usize, usize, usize)> = Vec::new();
-    for _ in 0..lines.len() {
-        let orphan = lines.iter().copied().find_map(|at| {
-            let digits = numbered_at(&result, at)?;
-            (!after.iter().any(|block| block.bytes.start == at && block.ordinal.is_some())).then_some((at, digits))
-        });
-        let Some((at, digits)) = orphan else { break };
+    // Work forward through the old lines exactly once. A newly orphaned
+    // item can restart its list, so the ones below it need a fresh lookup.
+    let mut removed = 0;
+    for at in lines {
+        let at = at - removed;
+        let line = result[..at].rfind('\n').map_or(0, |n| n + 1);
+        if !result[line..at].bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            continue;
+        }
+        if after
+            .binary_search_by_key(&line, |block| block.bytes.start)
+            .is_ok_and(|i| after[i].ordinal.is_some())
+        {
+            continue;
+        }
+        let Some(digits) = numbered_at(&result, line) else {
+            continue;
+        };
+        if &result[digits.clone()] == "1" {
+            continue;
+        }
         let mut trial = result.clone();
         trial.replace_range(digits.clone(), "1");
         let found = blocks(&trial);
-        if found.iter().any(|block| block.bytes.start == at && block.ordinal.is_some()) {
-            let shorter = digits.len() - 1;
-            for line in &mut lines {
-                if *line > at {
-                    *line -= shorter;
-                }
-            }
+        if found
+            .binary_search_by_key(&line, |block| block.bytes.start)
+            .is_ok_and(|i| found[i].ordinal.is_some())
+        {
+            removed += digits.len() - 1;
             rewrites.push((digits.start, digits.len(), 1));
             result = trial;
             after = found;
-        } else {
-            // Code or a table now: its text is not a list's.
-            lines.retain(|line| *line != at);
         }
     }
     let line_start = |at: usize| result[..at].rfind('\n').map_or(0, |n| n + 1);
-    let first = line_start(line_start(range.start.min(result.len())).saturating_sub(1));
+    let first = line_start(line_start(moved_by(&rewrites, range.start)).saturating_sub(1));
     let changed = moved_by(&rewrites, range.start + replacement.len()).min(result.len());
     let line_end = |at: usize| result[at..].find('\n').map_or(result.len(), |n| at + n);
     let last = line_end((line_end(changed) + 1).min(result.len()));
-    let touched: Vec<usize> = after
+    let touched: std::collections::HashSet<usize> = after
         .iter()
         .filter(|block| block.bytes.start <= last && first < block.bytes.end)
         .filter_map(|block| block.list)
         .collect();
-    let mut renumbered: Vec<(Range<usize>, String)> = Vec::new();
     for block in after.iter().rev().filter(|block| block.list.is_some_and(|list| touched.contains(&list))) {
         let (Some(digits), Some(ordinal)) = (numbered_at(&result, block.bytes.start), block.ordinal) else {
             continue;
         };
         let written = ordinal.to_string();
         if result[digits.clone()] != written {
-            renumbered.push((digits, written));
+            align_numbered_children(&mut result, &mut rewrites, block, &digits, written.len());
+            rewrites.push((digits.start, digits.len(), written.len()));
+            result.replace_range(digits, &written);
         }
-    }
-    for (digits, written) in renumbered {
-        rewrites.push((digits.start, digits.len(), written.len()));
-        result.replace_range(digits, &written);
     }
     (!rewrites.is_empty()).then_some(Renumbered { result, rewrites })
 }
@@ -941,34 +1102,34 @@ fn key_edit(source: &str, caret: usize, command: Command) -> Option<Edit> {
         }
     }
     let mut prefix = list_or_quote_prefix(line)?;
-    if let Some(digits) = prefix.number.clone() {
-        // A numbered line is an item only in a list that starts with `1.`,
-        // and the item after it continues the count the list shows.
-        let ordinal = super::block_lines(source).into_iter().find(|block| block.bytes.start == start)?.ordinal?;
-        let written = (line[digits.clone()].parse::<u64>().ok()? + 1).to_string();
-        prefix.next.replace_range(digits.start..digits.start + written.len(), &(ordinal + 1).to_string());
-    }
     if caret < start + prefix.end {
         return None;
     }
     let indent = leading_indent(line);
-    if !prefix.quote && matches!(command, Command::Tab | Command::BackTab) {
-        let literal_code = super::parse(source).into_offset_iter().any(|(event, range)| {
-            matches!(
-                event,
-                pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(_))
-            ) && range.start < end
-                && start < range.end
-        });
-        if !literal_code {
-            return Some(indent_item(
-                source,
-                start,
-                caret,
-                command == Command::BackTab,
-            ));
+    // Only continue markers that are part of the rendered note. A date is
+    // plain text, and a deeply indented example may be literal code.
+    if prefix.number.is_some() || indent >= 4 || line[..indent].contains('\t') {
+        let ordinal = with_lines(source, |lines| {
+            let i = lines
+                .binary_search_by_key(&start, |block| block.bytes.start)
+                .ok()?;
+            Some(lines[i].ordinal)
+        })?;
+        if let Some(digits) = prefix.number.clone() {
+            let written = (line[digits.clone()].parse::<u64>().ok()? + 1).to_string();
+            prefix.next.replace_range(
+                digits.start..digits.start + written.len(),
+                &(ordinal? + 1).to_string(),
+            );
         }
-        return None;
+    }
+    if !prefix.quote && matches!(command, Command::Tab | Command::BackTab) {
+        return Some(indent_item(
+            source,
+            start,
+            caret,
+            command == Command::BackTab,
+        ));
     }
     if command == Command::Enter
         && !prefix.quote
@@ -1007,6 +1168,20 @@ fn key_edit(source: &str, caret: usize, command: Command) -> Option<Edit> {
         Command::Enter if prefix.quote => Some(quote_end(source, caret, start + line.len(), ending)),
         Command::ShiftEnter if prefix.quote => {
             Some(insert(caret, &format!("{ending}{}", prefix.next)))
+        }
+        // Splitting before the first character adds a blank task *above*
+        // the text. Keep the check next to the work that was completed.
+        Command::Enter
+            if caret == start + prefix.end
+                && (line[..prefix.end].ends_with("[x] ")
+                    || line[..prefix.end].ends_with("[X] ")) =>
+        {
+            let replacement = format!("{}[ ] {ending}", &line[..prefix.end - 4]);
+            Some(Edit {
+                range: start..start,
+                caret: caret + replacement.len(),
+                replacement,
+            })
         }
         Command::Enter => Some(insert(caret, &format!("{ending}{}", prefix.next))),
         _ => None,
@@ -1064,6 +1239,15 @@ mod tests {
         for text in [format!("`{link}`"), format!("    {link}"), "~~~rs\n미완성".into(),
             "![이미지](pic.png)\n".into(), format!("{link}\n\n\n")] {
             assert!(command(&text, text.len(), Command::Backspace).is_none());
+        }
+    }
+    #[test]
+    fn continue_numbering_below_two_space_bullets() {
+        for ending in ["\n", "\r\n"] {
+            let note = ["1. 지난 학기", "  - [x] 한국사", "  - [ ] 국어", "2. 이번 학기"].join(ending);
+            let (next, caret) = apply(&note, note.len(), Command::Enter);
+            assert_eq!(next, format!("{note}{ending}3. "));
+            assert_eq!(caret, next.len());
         }
     }
     #[test]
@@ -1137,6 +1321,91 @@ mod tests {
     }
 
     #[test]
+    fn selected_siblings_align_even_when_the_number_grows() {
+        let head = (1..=9)
+            .map(|n| format!("{n}. 항목"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!("{head}\n10. 열\n11. 열하나\n12. 다음");
+        let range = source.find('열').unwrap()..source.find("12.").unwrap();
+        let edit = indent_selected_lines(&source, range.clone(), false).unwrap();
+        let mut result = source.clone();
+        result.replace_range(edit.range, &edit.replacement);
+        assert_eq!(result, format!("{head}\n   1. 열\n   2. 열하나\n10. 다음"));
+        assert_eq!(&result[edit.selection.clone()], "열\n   2. 열하나\n");
+        let edit = indent_selected_lines(&result, edit.selection, true).unwrap();
+        result.replace_range(edit.range, &edit.replacement);
+        assert_eq!(result, source);
+        assert_eq!(edit.selection, range);
+    }
+
+    #[test]
+    fn indenting_a_parent_keeps_code_together_across_blank_lines() {
+        for (source, expected) in [
+            (
+                "- 앞\n- 항목\n  ```\n  한글\n\n  코드\n  ```\n- 뒤",
+                "- 앞\n  - 항목\n    ```\n    한글\n\n    코드\n    ```\n- 뒤",
+            ),
+            (
+                "1. 앞\n2. 항목\n\n   ~~~\n   코드\n   ~~~\n끝",
+                "1. 앞\n   1. 항목\n\n      ~~~\n      코드\n      ~~~\n끝",
+            ),
+        ] {
+            let caret = source.find("항목").unwrap();
+            let (result, after) = apply(source, caret, Command::Tab);
+            assert_eq!(result, expected);
+            assert_eq!(apply(&result, after, Command::BackTab), (source.to_string(), caret));
+        }
+    }
+
+    #[test]
+    fn indenting_an_item_leaves_separate_blocks_at_their_own_columns() {
+        for ending in ["\n", "\r\n"] {
+            for (head, moved, tail) in [
+                ("1. 위\n2. 항목", "1. 위\n   1. 항목", "\n\n  ```rust\nfn main(){}\n```\n끝"),
+                ("1. 위\n2. 항목", "1. 위\n   1. 항목", "\n  ~~~\n예시\n~~~\n끝"),
+                ("1. 항목", "  1. 항목", "\n\n  ```\n코드\n```\n끝"),
+                ("1. 위\n-  항목", "1. 위\n   -  항목", "\n\n  ```\n코드\n```\n끝"),
+                ("- 위\n- 항목", "- 위\n  - 항목", "\n \n\n 독립 문단\n끝"),
+            ] {
+                let source = format!("{head}{tail}").replace('\n', ending);
+                let expected = format!("{moved}{tail}").replace('\n', ending);
+                let at = source.find("항목").unwrap();
+                let (result, after) = apply(&source, at, Command::Tab);
+                assert_eq!(result, expected);
+                assert_eq!(after, result.find("항목").unwrap());
+                assert_eq!(apply(&result, after, Command::BackTab), (source.clone(), at));
+                let edit = indent_selected_lines(&source, at..at + "항목".len(), false).unwrap();
+                let mut selected = source.clone();
+                selected.replace_range(edit.range, &edit.replacement);
+                assert_eq!(selected, expected);
+                assert_eq!(&selected[edit.selection], "항목");
+                if !fences(&source).is_empty() {
+                    let blocks = fences(&result);
+                    assert_eq!(blocks.len(), 1);
+                    assert!(blocks[0].closing.is_some());
+                    assert_eq!(&result[blocks[0].bytes.end..], "끝");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_cannot_capture_a_separate_fence_by_changing_parents() {
+        for (source, key) in [
+            ("1. 위\n2.  항목\n\n   ```rust\n코드\n```\n끝", Command::Tab),
+            ("  - 항목\n\n  ~~~\n코드\n~~~\n끝", Command::BackTab),
+        ] {
+            let at = source.find("항목").unwrap();
+            assert_eq!(apply(source, at, key), (source.to_owned(), at));
+            let range = at..at + "항목".len();
+            let edit = indent_selected_lines(source, range.clone(), key == Command::BackTab).unwrap();
+            assert!(edit.range.is_empty() && edit.replacement.is_empty());
+            assert_eq!(edit.selection, range);
+        }
+    }
+
+    #[test]
     fn selection_tab_moves_bullets_tasks_and_code_lines() {
         let moved = |source: &str, selection: Range<usize>, outdent: bool| {
             let edit = indent_selected_lines(source, selection, outdent).unwrap();
@@ -1180,6 +1449,43 @@ mod tests {
         (result, edit.caret)
     }
     #[test]
+    fn pictures_leave_quoted_nested_and_empty_fences_intact() {
+        let at = |source: &str, caret| picture_after_code(source, caret..caret);
+        let opener = "```rust";
+        assert_eq!(at(opener, 0), Some((opener.len(), Some("```".into()))));
+        for ending in ["\n", "\r\n"] {
+            for raw in [
+                "```rust\n\n```",
+                "> ```rust\n> 한글\n> ```",
+                "- 항목\n  ~~~~\n  예시\n  ~~~~",
+                "1. 위\n   1. 항목\n       ~~~rust\n      코드\n      ~~~",
+            ] {
+                let block = raw.replace('\n', ending);
+                let after = format!("{block}{ending}");
+                let note = format!("{after}본문");
+                let inside = block.rfind('\n').unwrap() + 1 - ending.len();
+                assert_eq!(at(&note, inside), Some((after.len(), None)));
+                assert_eq!(at(&note, block.len()), Some((after.len(), None)));
+                assert_eq!(at(&block, block.len()), Some((block.len(), None)));
+                assert_eq!(at(&note, after.len()), None);
+                assert_eq!(at(&after, after.len()), None);
+            }
+            for (raw, close) in [
+                ("```rust\n", "```"),
+                ("~~~rust\n    ~~~", "~~~"),
+                ("> ~~~~rust\n> 한글", "> ~~~~"),
+                ("- 항목\n  ```rust\n  예시", "  ```"),
+            ] {
+                let note = raw.replace('\n', ending);
+                assert_eq!(
+                    at(&note, note.len()),
+                    Some((note.len(), Some(close.into())))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn typed_fence_protects_following_paragraph() {
         let source = "앞\n``\n뒤 텍스트";
         let at = "앞\n``".len();
@@ -1190,6 +1496,9 @@ mod tests {
         let (result, caret) = apply(&result, edit.caret, Command::Enter);
         assert_eq!(&result[caret..], "\n```\n뒤 텍스트");
         assert!(typed_fence("```\n``\ncode", 6, "`").is_none());
+        let (result, caret) = typed("``\r\n뒤 텍스트", 2, "`\n");
+        assert_eq!(result, "```\r\n\r\n```\r\n뒤 텍스트");
+        assert_eq!(&result[caret..], "\r\n```\r\n뒤 텍스트");
     }
 
     #[test]
@@ -1257,6 +1566,47 @@ mod tests {
             let (text, caret) = apply(source, source.len(), Command::Enter);
             assert_eq!(text, expected);
             assert_eq!(caret, text.len());
+        }
+    }
+
+    #[test]
+    fn enter_before_completed_task_keeps_the_check_with_its_text() {
+        for newline in ["\n", "\r\n"] {
+            for (before, after) in [
+                ("앞\n\n- [x] 첫😀", "앞\n\n- [ ] \n- [x] 첫😀"),
+                ("+ 부모\n  + [X] 첫😀", "+ 부모\n  + [ ] \n  + [X] 첫😀"),
+                ("1. [x] 첫😀\n2. 다음", "1. [ ] \n2. [x] 첫😀\n3. 다음"),
+            ] {
+                let source = before.replace('\n', newline);
+                let (text, caret) = apply(&source, source.find('첫').unwrap(), Command::Enter);
+                assert_eq!(text, after.replace('\n', newline));
+                assert_eq!(caret, text.find('첫').unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn literal_code_is_not_a_list_or_quote() {
+        for example in [
+            "    - 예제",
+            "    > 예제",
+            "    - [x] 예제",
+            "\t+ 예제",
+            "    1. 예제",
+        ] {
+            let start = example.find('예').unwrap();
+            for key in [
+                Command::Tab,
+                Command::BackTab,
+                Command::Backspace,
+                Command::Enter,
+            ] {
+                assert!(
+                    command(example, start, key).is_none(),
+                    "{key:?} in {example:?}"
+                );
+            }
+            assert!(command(example, example.len(), Command::Enter).is_none());
         }
     }
     /// One Enter in a quote goes one row down, to a line that is no quote
@@ -1356,10 +1706,58 @@ mod tests {
         assert_eq!(text, "앞\r\n- 가나\r\n- 다");
         assert_eq!(&text[caret..], "다");
     }
+
+    #[test]
+    fn renumbering_across_ten_keeps_subitems_under_their_parent() {
+        for ending in ["\n", "\r\n"] {
+            let head = (1..=8)
+                .map(|n| format!("{n}. 항목"))
+                .collect::<Vec<_>>()
+                .join(ending);
+            let children = [
+                "1. 자식😀",
+                "   - 하위",
+                "2. 자식",
+                "",
+                "```",
+                "  코드",
+                "```",
+            ];
+            let nested = |indent: &str| {
+                children
+                    .iter()
+                    .map(|line| {
+                        if line.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{indent}{line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(ending)
+            };
+            let source = [head.as_str(), "9. 부모", &nested("   "), "10. 마지막"].join(ending);
+            let (text, caret) = apply(&source, head.len(), Command::Enter);
+            let expected = [
+                head.as_str(),
+                "9. ",
+                "10. 부모",
+                &nested("    "),
+                "11. 마지막",
+            ]
+            .join(ending);
+            assert_eq!(text, expected);
+            assert_eq!(&text[..caret], format!("{head}{ending}9. "));
+            let lines = super::super::block_lines(&text);
+            assert_eq!(lines.last().unwrap().ordinal, Some(11));
+            assert_ne!(lines[9].list, lines[10].list);
+        }
+    }
     #[test]
     fn invalid_offsets_plain_text_and_code_backspace_pass_through() {
         assert!(command("한글", 1, Command::Enter).is_none());
         assert!(command("hello", 50, Command::Enter).is_none());
+        assert!(typed_fence("```\r\na\r\nb\r\n```", 7, "`").is_none());
         assert!(command("not a list", 10, Command::Enter).is_none());
         let source = "```text\n- item\n```";
         assert!(command(source, source.find("item").unwrap(), Command::Backspace).is_none());

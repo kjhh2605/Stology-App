@@ -2986,6 +2986,11 @@ impl State {
     unsafe fn finish_diagram(&mut self) {
         self.finish_new_title(true);
         let Some(c) = &self.diagram else { return };
+        if c.existing.is_some() && !c.changed() {
+            self.close_diagram();
+            self.set_status("노트로 돌아왔습니다");
+            return;
+        }
         let data = c.document();
         if !data.has_content() {
             self.close_diagram();
@@ -3023,7 +3028,7 @@ impl State {
                         editor::diagram_paint::content_bounds(&data).size.width.clamp(32., 520.),
                     );
                 } else {
-                    editor::style_with_base(&self.text, Some(base));
+                    editor::refresh_diagram(&self.text, base, strv(&result, "destination").as_str());
                 }
                 self.capture_change();
                 self.set_status("다이어그램을 저장했습니다");
@@ -6339,8 +6344,8 @@ impl State {
                 .as_ref()
                 .map(|r| Retained::as_ptr(r) == Retained::as_ptr(&self.text) as *const AnyObject)
                 .unwrap_or(false);
-            let cells = !editor::table_cell_is_editing(&self.text)
-                && editor::table_cells_need_layout(&self.text);
+            let cells = editor::table_cells_need_layout(&self.text)
+                && !editor::table_cell_is_editing(&self.text);
             if !marked && (selection != self.last_selection || focused != self.last_editor_focus || cells) {
                 self.last_selection = selection;
                 self.last_editor_focus = focused;

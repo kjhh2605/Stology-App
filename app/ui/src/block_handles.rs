@@ -15,10 +15,12 @@ struct BlockHandleState {
 /// A handle drag in progress. The note cannot change until the button is released.
 struct BlockDrag {
     origin: NSPoint,
-    source: String,
+    source: std::sync::Arc<String>,
+    generation: u64,
     note: Vec<note_blocks::Block>,
     rows: Vec<note_blocks::Row>,
-    boxes: Vec<Option<BlockBox>>,
+    open_code: Option<usize>,
+    media_width: f64,
     moving: Vec<usize>,
     /// What a click without a drag leaves selected, and the blocks that
     /// selection runs from and to.
@@ -32,12 +34,15 @@ struct BlockDrag {
 struct BlockMarquee {
     down: Retained<NSEvent>,
     start: NSPoint,
-    source: String,
-    note: Vec<note_blocks::Block>,
-    boxes: Vec<Option<BlockBox>>,
+    generation: u64,
+    fingerprint: u64,
+    /// First block reached going down, and last reached going up, even
+    /// after the initial viewport has gone off screen.
+    below: Option<usize>,
+    above: Option<usize>,
     dragged: bool,
     /// Blocks already selected when a Shift drag began; the drag adds to them.
-    base: Vec<Range<usize>>,
+    base: Vec<usize>,
 }
 define_class!(
     #[unsafe(super = NSView)]
@@ -259,11 +264,16 @@ impl MarkdownEditor {
 
     unsafe fn place_block_handle(&self, handle: &BlockHandle, block: usize, outline: BlockBox) {
         handle.ivars().block.set(block);
-        handle.setFrameOrigin(NSPoint::new(
+        let origin = NSPoint::new(
             (outline.rect.origin.x - BLOCK_HANDLE_SIZE.width - BLOCK_HANDLE_GAP).max(2.0),
             outline.rect.origin.y + (outline.line - BLOCK_HANDLE_SIZE.height) / 2.0,
-        ));
-        handle.setHidden(false);
+        );
+        if handle.frame().origin != origin {
+            handle.setFrameOrigin(origin);
+        }
+        if handle.isHidden() {
+            handle.setHidden(false);
+        }
     }
 
     /// Indices of the selected blocks, when the note has not changed since.
@@ -272,10 +282,47 @@ impl MarkdownEditor {
         if ranges.is_empty() || *print != fingerprint_for(source) {
             return Vec::new();
         }
-        (0..note.len()).filter(|i| ranges.contains(&note[*i].bytes)).collect()
+        // Ranges are in source order. Skip straight to the first match and
+        // advance through adjacent ranges without rescanning the selection.
+        let mut index = 0;
+        ranges.iter().filter_map(|range| {
+            if note.get(index).is_some_and(|block| block.bytes.start < range.start) {
+                index += note[index..].partition_point(|block| block.bytes.start < range.start);
+            }
+            let found = index;
+            if note.get(found).is_none_or(|block| block.bytes != *range) {
+                return None;
+            }
+            index += 1;
+            Some(found)
+        }).collect()
     }
 
-    unsafe fn select_blocks(&self, source: &str, ranges: Vec<Range<usize>>) {
+    /// Handing the selection to blocks must dismiss the text toolbar and
+    /// image handles too. Escape or a later key should not act on both.
+    unsafe fn leave_text_for_blocks(&self) {
+        image_edit::select_image(self, None);
+        if self.slash_open() {
+            self.slash_close();
+        }
+        let selection: NSRange = msg_send![self, selectedRange];
+        if selection.length > 0 || self.selectedRanges().count() > 1 {
+            self.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
+        }
+        if !self.ivars().links.borrow().2.is_empty() {
+            if let Some(link_box) = self.link_box().filter(|view| !view.isHidden()) {
+                link_box.put_away();
+            }
+        }
+    }
+
+    unsafe fn select_blocks(&self, source: &str, mut ranges: Vec<Range<usize>>) {
+        if !ranges.is_empty() && self.ivars().selected_blocks.borrow().1.is_empty() {
+            self.leave_text_for_blocks();
+        }
+        if !ranges.is_sorted_by_key(|range| range.start) {
+            ranges.sort_unstable_by_key(|range| range.start);
+        }
         *self.ivars().selected_blocks.borrow_mut() = (fingerprint_for(source), ranges);
         self.ivars().block_span.set(None);
         self.refresh_blocks();
@@ -302,7 +349,7 @@ impl MarkdownEditor {
             *self.ivars().block_marks.borrow_mut() = marks;
             if let Some(handle) = handle.filter(|h| !h.isHidden()) {
                 let block = handle.ivars().block.get();
-                match note.iter().position(|b| b.bytes.start == block).and_then(|i| boxes[i]) {
+                match note.binary_search_by_key(&block, |b| b.bytes.start).ok().and_then(|i| boxes[i]) {
                     Some(outline) => self.place_block_handle(&handle, block, outline),
                     None => handle.setHidden(true),
                 }
@@ -312,6 +359,7 @@ impl MarkdownEditor {
     }
 
     unsafe fn clear_block_selection(&self) -> bool {
+        self.ivars().block_span.set(None);
         if self.ivars().selected_blocks.borrow().1.is_empty() {
             return false;
         }
@@ -402,19 +450,20 @@ impl MarkdownEditor {
         }
         let model = self.document_model();
         let _guard = DocumentModelGuard::push(model.clone());
-        let source = (*model.source).clone();
-        // With Shift the drag adds to the blocks already selected.
-        let base = match flags.contains(NSEventModifierFlags::Shift) {
-            true => {
-                let (print, ranges) = &*self.ivars().selected_blocks.borrow();
-                if *print == model.fingerprint { ranges.clone() } else { Vec::new() }
-            }
-            false => Vec::new(),
-        };
-        let (note, boxes) = self.measured_blocks();
+        let (below, above, base) = self.with_measured_blocks(|note, boxes| {
+            let below = boxes.iter().position(|b| b.is_some_and(|b| start.y < b.rect.origin.y + b.rect.size.height));
+            let above = boxes.iter().rposition(|b| b.is_some_and(|b| b.rect.origin.y < start.y));
+            let base = if flags.contains(NSEventModifierFlags::Shift) {
+                self.selected_blocks(&model.source, note)
+            } else {
+                Vec::new()
+            };
+            (below, above, base)
+        });
         *self.ivars().marquee.borrow_mut() = Some(BlockMarquee {
             down: Retained::retain(event as *const NSEvent as *mut NSEvent).expect("live event"),
-            start, source, note, boxes, dragged: false, base,
+            start, generation: model.edit_generation, fingerprint: model.fingerprint,
+            below, above, dragged: false, base,
         });
         true
     }
@@ -424,23 +473,55 @@ impl MarkdownEditor {
         let Some(marquee) = active.as_mut() else {
             return false;
         };
-        let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        marquee.dragged |= (point.x - marquee.start.x).hypot(point.y - marquee.start.y) >= 4.0;
+        let location = event.locationInWindow();
+        let origin = marquee.down.locationInWindow();
         if !marquee.dragged {
+            if (location.x - origin.x).hypot(location.y - origin.y) < 4.0 {
+                return true;
+            }
+            marquee.dragged = true;
+            self.leave_text_for_blocks();
+        }
+        self.autoscroll(event);
+        if marquee.generation != self.ivars().edit_generation.get() {
             return true;
         }
+        let point = self.convertPoint_fromView(location, None);
         let (top, bottom) = (marquee.start.y.min(point.y), marquee.start.y.max(point.y));
         self.ivars().block_marquee.set(Some(NSRect::new(
             NSPoint::new(marquee.start.x.min(point.x), top),
             NSSize::new((marquee.start.x - point.x).abs(), bottom - top),
         )));
-        let hit = |index: &usize| marquee.boxes[*index].is_some_and(|b| b.rect.origin.y < bottom && top < b.rect.origin.y + b.rect.size.height);
-        let kept = |index: &usize| marquee.base.contains(&marquee.note[*index].bytes);
-        let selected: Vec<usize> = (0..marquee.note.len()).filter(|i| hit(i) || kept(i)).collect();
-        *self.ivars().selected_blocks.borrow_mut() = (fingerprint(&marquee.source), selected.iter().map(|i| marquee.note[*i].bytes.clone()).collect());
-        *self.ivars().block_marks.borrow_mut() = selected.iter().filter_map(|i| marquee.boxes[*i].map(|b| b.rect)).collect();
+        self.with_measured_blocks(|note, boxes| {
+            // Keep blocks between the two screens selected without forcing
+            // TextKit to lay them out. Only visible ones need highlights.
+            let hit = |b: BlockBox| b.rect.origin.y < bottom && top < b.rect.origin.y + b.rect.size.height;
+            let ends = if point.y >= marquee.start.y {
+                marquee.below.zip(boxes.iter().rposition(|b| b.is_some_and(hit)))
+            } else {
+                boxes.iter().position(|b| b.is_some_and(hit)).zip(marquee.above)
+            };
+            let mut base = marquee.base.iter().copied().peekable();
+            let mut selected = self.ivars().selected_blocks.borrow_mut();
+            let mut marks = self.ivars().block_marks.borrow_mut();
+            selected.0 = marquee.fingerprint;
+            selected.1.clear();
+            marks.clear();
+            for (index, outline) in boxes.iter().enumerate() {
+                let kept = base.next_if_eq(&index).is_some();
+                if kept || (ends.is_some_and(|(a, b)| a <= index && index <= b) && outline.is_none_or(hit)) {
+                    selected.1.push(note[index].bytes.clone());
+                    if let Some(outline) = outline {
+                        marks.push(outline.rect);
+                    }
+                }
+            }
+            let span = selected.1.first().zip(selected.1.last()).map(|(a, b)| {
+                if point.y >= marquee.start.y { (a.start, b.start) } else { (b.start, a.start) }
+            });
+            self.ivars().block_span.set(span);
+        });
         drop(active);
-        self.autoscroll(event);
         self.setNeedsDisplay(true);
         true
     }
@@ -459,6 +540,7 @@ impl MarkdownEditor {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(self));
         }
+        self.updateInsertionPointStateAndRestartTimer(true);
         Some(None)
     }
 }
@@ -519,11 +601,15 @@ fn block_drop(
         }
     }
     // A side block shares its row, so only the row's first block is a boundary.
-    let side = |index: &usize| rows.iter().any(|row| row.side.contains(index));
-    let target = (0..note.len())
-        .filter(|index| !side(index))
-        .find(|index| boxes[*index].is_some_and(|b| point.y < b.rect.origin.y + b.rect.size.height / 2.0))
-        .unwrap_or(note.len());
+    let target = boxes.iter().enumerate().find_map(|(index, outline)| {
+        let rect = outline.as_ref()?.rect;
+        (point.y < rect.origin.y + rect.size.height / 2.0 && !rows.iter().any(|row| row.side.contains(&index)))
+            .then_some(index)
+    }).or_else(|| {
+        // If the pointer outruns autoscroll, don't infer the end of the
+        // document from the bottom of a partially laid-out viewport.
+        boxes.last().is_some_and(Option::is_some).then_some(note.len())
+    })?;
     // A line dropped below its row leaves the column even where it stays in place.
     let leaves = rows.iter().filter(column).any(|row| row.side.len() > 1 && moving.iter().any(|index| row.side.contains(index)));
     (!(contiguous && !leaves && (first..=last + 1).contains(&target)) && !moving.contains(&target)).then_some(BlockDrop::Before(target))
@@ -613,9 +699,9 @@ impl BlockHandle {
         }
         let model = editor.document_model();
         let _guard = DocumentModelGuard::push(model.clone());
-        let source = (*model.source).clone();
+        let source = model.source.clone();
         let (note, rows) = note_rows(&source);
-        let Some(own) = note.iter().position(|b| b.bytes.start == self.ivars().block.get()) else {
+        let Ok(own) = note.binary_search_by_key(&self.ivars().block.get(), |b| b.bytes.start) else {
             return;
         };
         let selected = editor.selected_blocks(&source, &note);
@@ -643,9 +729,10 @@ impl BlockHandle {
             Some(span) if selected.contains(&own) => (selected.clone(), selected, Some(span)),
             _ => (own_blocks.clone(), own_blocks, Some((own, own))),
         };
-        let boxes = editor.block_boxes(&source, &note);
+        let open_code = unclosed_code(&model);
         *self.ivars().drag.borrow_mut() = Some(BlockDrag {
-            origin: event.locationInWindow(), source, note, rows, boxes, moving, clicked, span, dragged: false, drop: None,
+            origin: event.locationInWindow(), source, generation: model.edit_generation,
+            note, rows, open_code, media_width: 280.0, moving, clicked, span, dragged: false, drop: None,
         });
     }
 
@@ -660,6 +747,11 @@ impl BlockHandle {
         let Some(drag) = active.as_mut() else {
             return;
         };
+        if drag.generation != editor.ivars().edit_generation.get() {
+            drag.drop = None;
+            editor.ivars().block_drop.set(None);
+            return;
+        }
         let location = event.locationInWindow();
         let lifted = !drag.dragged && (location.x - drag.origin.x).hypot(location.y - drag.origin.y) >= 4.0;
         if lifted {
@@ -668,37 +760,28 @@ impl BlockHandle {
             editor.select_blocks(&drag.source, drag.moving.iter().map(|index| drag.note[*index].bytes.clone()).collect());
         }
         // An unclosed fence would swallow whatever is moved below it.
-        let unclosed = code_blocks(&drag.source).iter().any(|code| code.close.is_empty() && drag.moving.iter().any(|i| drag.note[*i].bytes.contains(&code.bytes.start)));
-        if !drag.dragged || unclosed {
+        if !drag.dragged {
+            return;
+        }
+        if drag.open_code.is_some_and(|code| drag.moving.binary_search(&code).is_ok()) {
+            if lifted {
+                notice("닫히지 않은 코드 블록은 옮길 수 없습니다");
+            }
             return;
         }
         NSCursor::closedHandCursor().set();
         text.autoscroll(event);
         let point = text.convertPoint_fromView(location, None);
-        drag.drop = block_drop(&drag.note, &drag.rows, &drag.boxes, &drag.moving, point);
-        let boxes = &drag.boxes;
-        let line = drag.drop.and_then(|drop| match drop {
-            BlockDrop::Before(target) => {
-                let y = match boxes.get(target).copied().flatten() {
-                    Some(outline) => outline.rect.origin.y - 4.0,
-                    None => boxes.iter().flatten().map(|b| b.rect.origin.y + b.rect.size.height).fold(0.0, f64::max) + 4.0,
-                };
-                Some(NSRect::new(NSPoint::new(EDITOR_INSET, y), NSSize::new(text.bounds().size.width - 2.0 * EDITOR_INSET, 2.0)))
+        // Scrolling during a drag can replace the visible set of blocks.
+        // Reuse the same measured viewport as hover and selection.
+        let line = editor.with_measured_blocks(|_, boxes| {
+            drag.drop = block_drop(&drag.note, &drag.rows, boxes, &drag.moving, point)
+                .filter(|drop| !matches!(*drop, BlockDrop::Before(at) if drag.open_code.is_some_and(|code| at > code)));
+            let drop = drag.drop?;
+            if let BlockDrop::Beside(media, _) = drop {
+                drag.media_width = boxes[media]?.rect.size.width;
             }
-            BlockDrop::Beside(media, placement) => boxes[media].map(|outline| {
-                let x = if placement == Placement::Left { outline.rect.origin.x + outline.rect.size.width + COLUMN_GAP / 2.0 } else { outline.rect.origin.x - 5.0 };
-                NSRect::new(NSPoint::new(x - 1.0, outline.rect.origin.y), NSSize::new(2.0, outline.rect.size.height))
-            }),
-            BlockDrop::Column(media, at) => drag.rows.iter().find(|row| row.media == media).and_then(|row| {
-                let column = boxes[row.side.start]?.rect;
-                let y = if at < row.side.end {
-                    boxes[at]?.rect.origin.y - 4.0
-                } else {
-                    let last = boxes[row.side.end - 1]?.rect;
-                    last.origin.y + last.size.height + 4.0
-                };
-                Some(NSRect::new(NSPoint::new(column.origin.x, y), NSSize::new(column.size.width, 2.0)))
-            }),
+            block_drop_line(drop, &drag.rows, boxes, text.bounds().size.width)
         });
         if editor.ivars().block_drop.replace(line) != line {
             text.setNeedsDisplay(true);
@@ -719,31 +802,57 @@ impl BlockHandle {
         };
         editor.ivars().block_drop.set(None);
         text.setNeedsDisplay(true);
-        if current_source(&text) != drag.source {
+        let model = editor.document_model();
+        if model.edit_generation != drag.generation || model.source != drag.source || !editor.blocks_usable() {
             return;
         }
+        let _guard = DocumentModelGuard::push(model);
         if !drag.dragged {
             let ranges = drag.clicked.iter().map(|i| drag.note[*i].bytes.clone()).collect();
             editor.select_blocks(&drag.source, ranges);
             editor.ivars().block_span.set(drag.span.map(|(anchor, head)| (drag.note[anchor].bytes.start, drag.note[head].bytes.start)));
             return;
         }
-        let width = match drag.drop {
-            Some(BlockDrop::Beside(media, _)) => drag.boxes[media].map_or(280.0, |b| b.rect.size.width),
-            _ => 280.0,
-        };
-        let Some((result, landed)) = drag.drop.and_then(|drop| dropped(&drag.source, &drag.note, &drag.rows, &drag.moving, drop, width)) else {
+        let Some((result, landed)) = drag.drop.and_then(|drop| dropped(&drag.source, &drag.note, &drag.rows, &drag.moving, drop, drag.media_width)) else {
             return;
         };
         editor.clear_block_selection();
         if commit_source(&text, &result, Some(landed.end.min(result.len()))) {
-            let moved = note_structure(&result).into_iter()
+            let model = editor.document_model();
+            let _guard = DocumentModelGuard::push(model.clone());
+            let moved = model.ast().blocks.iter()
                 .filter(|b| landed.start <= b.bytes.start && b.bytes.end <= landed.end)
-                .map(|b| b.bytes)
+                .map(|b| b.bytes.clone())
                 .collect();
             self.setHidden(true);
-            editor.select_blocks(&result, moved);
+            editor.select_blocks(&model.source, moved);
         }
+    }
+}
+
+fn block_drop_line(drop: BlockDrop, rows: &[note_blocks::Row], boxes: &[Option<BlockBox>], width: f64) -> Option<NSRect> {
+    match drop {
+        BlockDrop::Before(target) => {
+            let y = match boxes.get(target).copied().flatten() {
+                Some(outline) => outline.rect.origin.y - 4.0,
+                None => boxes.iter().flatten().map(|b| b.rect.origin.y + b.rect.size.height).fold(0.0, f64::max) + 4.0,
+            };
+            Some(NSRect::new(NSPoint::new(EDITOR_INSET, y), NSSize::new(width - 2.0 * EDITOR_INSET, 2.0)))
+        }
+        BlockDrop::Beside(media, placement) => boxes[media].map(|outline| {
+            let x = if placement == Placement::Left { outline.rect.origin.x + outline.rect.size.width + COLUMN_GAP / 2.0 } else { outline.rect.origin.x - 5.0 };
+            NSRect::new(NSPoint::new(x - 1.0, outline.rect.origin.y), NSSize::new(2.0, outline.rect.size.height))
+        }),
+        BlockDrop::Column(media, at) => rows.iter().find(|row| row.media == media).and_then(|row| {
+            let column = boxes[row.side.start]?.rect;
+            let y = if at < row.side.end {
+                boxes[at]?.rect.origin.y - 4.0
+            } else {
+                let last = boxes[row.side.end - 1]?.rect;
+                last.origin.y + last.size.height + 4.0
+            };
+            Some(NSRect::new(NSPoint::new(column.origin.x, y), NSSize::new(column.size.width, 2.0)))
+        }),
     }
 }
 
@@ -769,6 +878,32 @@ mod block_tests {
         );
         assert_eq!(note.iter().map(|b| b.bytes.len()).sum::<usize>(), source.len());
         assert!(source[note[1].bytes.clone()].ends_with(")\n\n") && source[note[6].bytes.clone()].ends_with("| 1 |\n\n"));
+    }
+
+    #[test]
+    fn only_an_unfinished_fence_at_the_end_blocks_moves() {
+        for fence in ["~~~", "```"] {
+            for newline in ["\n", "\r\n"] {
+                for raw in [
+                    "> ~~~rust\n> 닫힘\n> ~~~",
+                    "> ~~~rust\n> 닫힘\n> ~~~\n\n뒤1\n뒤2",
+                    "> ~~~rust\n> 인용 끝\n\n뒤1\n뒤2",
+                    "- 항목\n  ~~~rust\n  ~~~",
+                    "1. 위\n   1. 항목\n       ~~~rust\n      코드\n      ~~~",
+                    "~~~\n~~~",
+                ] {
+                    let source = raw.replace("~~~", fence).replace('\n', newline);
+                    let model = DocumentModel::new_ephemeral(&source);
+                    assert_eq!(unclosed_code(&model), None, "{source:?}");
+                }
+                for raw in ["~~~", "~~~rust\n", "~~~rust\n예시", "~~~\n    ~~~\n", "> ~~~rust\n> 예시"] {
+                    let source = format!("> ~~~rust\n> 닫힘\n> ~~~\n{raw}")
+                        .replace("~~~", fence).replace('\n', newline);
+                    let model = DocumentModel::new_ephemeral(&source);
+                    assert_eq!(unclosed_code(&model), Some(1), "{source:?}");
+                }
+            }
+        }
     }
 
     #[test]

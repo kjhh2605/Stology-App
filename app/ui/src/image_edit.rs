@@ -1,7 +1,7 @@
 //! Clipboard attachments and native image controls; all document edits use NSTextView undo.
 use super::*;
 use objc2_foundation::{NSData, NSInsetRect};
-use std::cell::Cell;
+use std::{cell::Cell, os::unix::fs::MetadataExt, rc::Rc};
 #[path = "../../shared/image_markdown.rs"]
 #[allow(dead_code)]
 pub mod markdown;
@@ -12,7 +12,9 @@ type Importer = fn(&[u8], &str) -> Result<(String, PathBuf), String>;
 thread_local! {
     static DIAGRAM_OPEN: Cell<Option<DiagramOpener>> = const {Cell::new(None)};
     static IMPORTER: Cell<Option<Importer>> = const { Cell::new(None) };
-    static IMAGE_CACHE: RefCell<Vec<(PathBuf, u64, Option<std::time::SystemTime>, Retained<NSImage>)>> = const { RefCell::new(Vec::new()) };
+    // Keep a small working set when scrolling back. Visible views retain
+    // their own images. Offscreen layout needs only the original dimensions.
+    static IMAGE_CACHE: RefCell<Vec<(Rc<ImageFile>, Retained<NSImage>)>> = const { RefCell::new(Vec::new()) };
     static INTERACTING: Cell<bool> = const { Cell::new(false) };
 }
 pub fn set_image_importer(importer: Importer) {
@@ -24,6 +26,9 @@ pub fn interacting() -> bool {
 
 const RESIZE_CORNER_SIZE: f64 = 48.0;
 const RESIZE_EDGE_SIZE: f64 = 32.0;
+const IMAGE_BYTE_LIMIT: usize = 20 * 1024 * 1024;
+const IMAGE_TOO_LARGE: &str = "이미지는 20 MiB 이하만 넣을 수 있습니다";
+const IMAGE_FILE_ERROR: &str = "PNG·JPEG 그림 파일(20 MiB 이하)만 넣을 수 있습니다";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ResizeHandle {
@@ -118,16 +123,14 @@ fn resized_frame(
         ((if handle.left() { -dx } else { dx }) + (if handle.top() { -dy } else { dy }) * ratio)
             / (1.0 + ratio * ratio)
     };
-    let limit = if handle.left() {
-        original.origin.x + original.size.width - EDITOR_INSET
-    } else {
-        max_width - (original.origin.x - EDITOR_INSET)
-    };
+    // The paragraph pins a left-aligned picture to the inset. Its left
+    // handles must still be able to grow it into the room on the right.
+    let limit = max_width - (original.origin.x - EDITOR_INSET);
     let width = (original.size.width + change).clamp(32.0, limit.max(32.0));
     NSRect::new(
         NSPoint::new(
             if handle.left() {
-                original.origin.x + original.size.width - width
+                (original.origin.x + original.size.width - width).max(EDITOR_INSET)
             } else {
                 original.origin.x
             },
@@ -178,40 +181,92 @@ unsafe fn resize_cursor(handle: ResizeHandle) -> Retained<NSCursor> {
     }
 }
 
-pub unsafe fn load_image(path: &Path, metadata: &std::fs::Metadata) -> Option<Retained<NSImage>> {
-    IMAGE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let modified = metadata.modified().ok();
-        // The picture used last goes to the back and the least used one is
-        // dropped first: a note with more pictures than the cache holds
-        // would otherwise miss on every one of them, on every pass.
-        if let Some(index) = cache
-            .iter()
-            .position(|(p, size, time, _)| p == path && *size == metadata.len() && *time == modified)
-        {
-            let entry = cache.remove(index);
-            let image = entry.3.clone();
-            cache.push(entry);
+/// Layout outlives the bitmap. Keep a weak link to any picture currently
+/// on screen so even a large grid of small images can reuse its views.
+pub(super) struct ImageFile {
+    pub(super) path: PathBuf,
+    inode: u64,
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+    changed: (i64, i64),
+    pub(super) natural: NSSize,
+    image: RefCell<Weak<NSImage>>,
+}
+
+impl ImageFile {
+    pub(super) unsafe fn measure(path: PathBuf, previous: Option<&Rc<Self>>) -> Option<Rc<Self>> {
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > IMAGE_BYTE_LIMIT as u64 {
+            return None;
+        }
+        let (inode, bytes, modified) = (metadata.ino(), metadata.len(), metadata.modified().ok());
+        // Permissions or content may have changed while an offscreen image
+        // had no bitmap. An importer can also restore the old mtime.
+        let changed = (metadata.ctime(), metadata.ctime_nsec());
+        let matches = |file: &Self| {
+            file.inode == inode && file.bytes == bytes && file.modified == modified
+                && file.changed == changed && file.path == path
+        };
+        if let Some(file) = previous.filter(|file| matches(file)) {
+            return Some(file.clone());
+        }
+        if let Some(file) = IMAGE_CACHE.with(|cache| {
+            cache.borrow().iter().rev().find(|(file, _)| matches(file)).map(|(file, _)| file.clone())
+        }) {
+            return Some(file);
+        }
+        let image = read_image(&path, bytes)?;
+        let natural = image.size();
+        if !(natural.width > 0.0 && natural.height > 0.0) {
+            return None;
+        }
+        let file = Rc::new(Self {
+            path, inode, bytes, modified, changed, natural, image: RefCell::new(Weak::new(&*image)),
+        });
+        file.keep(image);
+        Some(file)
+    }
+
+    pub(super) unsafe fn visible(self: &Rc<Self>) -> Option<Retained<NSImage>> {
+        if let Some(image) = self.image.borrow().load() {
             return Some(image);
         }
-        cache.retain(|(p, _, _, _)| p != path);
-        let owned = path.parent().and_then(Path::file_name).is_some_and(|name|name==".diagram")
-            && path.file_name().and_then(|n|n.to_str()).is_some_and(markdown::diagram_filename);
-        let image = if owned && metadata.len() <= stology_core::diagram_svg::LIMIT as u64 {
-            std::fs::read_to_string(path).ok()
-                .and_then(|svg| stology_core::diagram_svg::Diagram::read(&svg).ok())
-                .map(|(diagram, title)| {
-                    let image = diagram_paint::image(diagram);
-                    image.setAccessibilityDescription(Some(&NSString::from_str(&title)));
-                    image
-                })
-        } else {None}.or_else(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?)))?;
-        if cache.len() >= 256 {
-            cache.remove(0);
-        }
-        cache.push((path.to_owned(), metadata.len(), modified, image.clone()));
+        let image = read_image(&self.path, self.bytes)?;
+        self.image.replace(Weak::new(&*image));
+        self.keep(image.clone());
         Some(image)
-    })
+    }
+
+    fn keep(self: &Rc<Self>, image: Retained<NSImage>) {
+        IMAGE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.retain(|(file, _)| file.path != self.path);
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push((self.clone(), image));
+        });
+    }
+}
+
+/// A diagram may be overwritten within the same timestamp and byte count.
+pub(super) fn invalidate_image(path: &Path) {
+    IMAGE_CACHE.with(|cache| cache.borrow_mut().retain(|(file, _)| file.path != path));
+}
+
+unsafe fn read_image(path: &Path, bytes: u64) -> Option<Retained<NSImage>> {
+    let owned = path.parent().and_then(Path::file_name).is_some_and(|name| name == ".diagram")
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(markdown::diagram_filename);
+    if owned && bytes <= stology_core::diagram_svg::LIMIT as u64 {
+        if let Some((diagram, title)) = std::fs::read_to_string(path).ok()
+            .and_then(|svg| stology_core::diagram_svg::Diagram::read(&svg).ok())
+        {
+            let image = diagram_paint::image(diagram);
+            image.setAccessibilityDescription(Some(&NSString::from_str(&title)));
+            return Some(image);
+        }
+    }
+    NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))
 }
 
 pub unsafe fn has_clipboard_image() -> bool {
@@ -241,16 +296,25 @@ pub unsafe fn paste(text: &NSTextView) -> bool {
         .stringForType(&file_url_type)
         .and_then(|s| NSURL::URLWithString(&s))
     {
-        encoded = file_path(&url).and_then(|path| picture_file(&path));
+        let Some(path) = file_path(&url) else { return false };
+        encoded = picture_file(&path);
         if encoded.is_none() {
+            if picture_name(&path) {
+                show_error(IMAGE_FILE_ERROR);
+                return true;
+            }
             return false;
         }
     }
     if encoded.is_none() {
-        if let Some(data) = board.dataForType(NSPasteboardTypePNG) {
-            encoded = Some((data.to_vec(), "png"));
-        } else if let Some(data) = board.dataForType(&NSString::from_str("public.jpeg")) {
-            encoded = Some((data.to_vec(), "jpg"));
+        let original = board.dataForType(NSPasteboardTypePNG).map(|data| (data, "png"))
+            .or_else(|| board.dataForType(&NSString::from_str("public.jpeg")).map(|data| (data, "jpg")));
+        if let Some((data, extension)) = original {
+            if data.length() > IMAGE_BYTE_LIMIT {
+                show_error(IMAGE_TOO_LARGE);
+                return true;
+            }
+            encoded = Some((data.to_vec(), extension));
         } else if let Some(data) = board.dataForType(NSPasteboardTypeTIFF) {
             if data.length() > 80 * 1024 * 1024 {
                 show_error("이미지가 너무 큽니다");
@@ -265,16 +329,33 @@ pub unsafe fn paste(text: &NSTextView) -> bool {
                     NSBitmapImageFileType::PNG,
                     &NSDictionary::new(),
                 ) {
+                    if png.length() > IMAGE_BYTE_LIMIT {
+                        show_error(IMAGE_TOO_LARGE);
+                        return true;
+                    }
                     encoded = Some((png.to_vec(), "png"));
                 }
+            }
+            if encoded.is_none() {
+                show_error("이미지를 읽을 수 없습니다");
+                return true;
             }
         }
     }
     let Some((bytes, extension)) = encoded else {
         return false;
     };
-    let range: NSRange = msg_send![text, selectedRange];
-    import_picture(text, range, &bytes, extension, &|message| unsafe { show_error(message) });
+    match store_picture(&bytes, extension) {
+        Ok((destination, base)) => {
+            // A failed import must leave the selected blocks intact.
+            if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
+                editor.open_line_for_blocks();
+            }
+            let range: NSRange = msg_send![text, selectedRange];
+            insert_attachment(text, range, "이미지", &destination, &base, 280.);
+        }
+        Err(message) => show_error(&message),
+    }
     true
 }
 
@@ -288,7 +369,7 @@ unsafe fn file_path(url: &NSURL) -> Option<PathBuf> {
 
 /// A PNG or JPEG file of a size a note takes, as its bytes and extension.
 fn picture_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024) {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= IMAGE_BYTE_LIMIT as u64) {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -301,24 +382,27 @@ fn picture_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     }
 }
 
+fn picture_name(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ["png", "jpg", "jpeg"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
 /// The files a drag names that are pictures by their names. Nothing is read
 /// while the pointer is still moving.
-pub unsafe fn picture_paths(board: &NSPasteboard) -> Vec<PathBuf> {
+unsafe fn picture_paths(board: &NSPasteboard) -> impl Iterator<Item = PathBuf> {
     let file_url_type = NSString::from_str("public.file-url");
-    let Some(items) = board.pasteboardItems() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| item.stringForType(&file_url_type))
+    board.pasteboardItems()
+        .into_iter()
+        .flatten()
+        .filter_map(move |item| item.stringForType(&file_url_type))
         .filter_map(|url| NSURL::URLWithString(&url))
         .filter_map(|url| file_path(&url))
-        .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| ["png", "jpg", "jpeg"].contains(&extension.to_ascii_lowercase().as_str()))
-        })
-        .collect()
+        .filter(|path| picture_name(path))
+}
+
+pub(super) unsafe fn has_picture_path(board: &NSPasteboard) -> bool {
+    picture_paths(board).next().is_some()
 }
 
 /// Picture files dropped on the note at character `index`. Each becomes a
@@ -330,37 +414,54 @@ pub unsafe fn drop_pictures(text: &NSTextView, board: &NSPasteboard, index: usiz
     if !text.isEditable() || marked {
         return false;
     }
-    let say = |message: &str| super::notice(&format!("이미지를 넣지 못했습니다 · {message}"));
-    let files: Vec<_> = picture_paths(board).iter().filter_map(|path| picture_file(path)).collect();
-    if files.is_empty() {
-        say("PNG·JPEG 그림 파일(20 MiB 이하)만 넣을 수 있습니다");
-        return false;
-    }
-    let source = text.string().to_string();
-    let at = byte_for_utf16(&source, index.min(text.string().length()));
-    let end = note_structure(&source)
-        .into_iter()
-        .find(|block| block.bytes.start <= at && at < block.bytes.end)
-        .map_or_else(|| source[at..].find('\n').map_or(source.len(), |n| at + n), |block| block.bytes.end);
-    let at = source[..end].trim_end_matches(['\r', '\n']).len();
-    let mut range = NSRange::new(utf16_offset(&source, at), 0);
-    for (bytes, extension) in &files {
-        if !import_picture(text, range, bytes, extension, &say) {
-            break;
+    let mut next = None;
+    let undo = text.undoManager().filter(|u| u.groupsByEvent() && u.groupingLevel() == 0);
+    // Do not hold every full-size file and bitmap until the drag ends.
+    for path in picture_paths(board) {
+        let stored = objc2::rc::autoreleasepool(|_| {
+            let (bytes, extension) = picture_file(&path).ok_or_else(|| IMAGE_FILE_ERROR.to_owned())?;
+            store_picture(&bytes, extension)
+        });
+        match stored {
+            Ok((destination, base)) => {
+                // All files arrive in one AppKit event. Typing coalescing
+                // alone cannot separate the event's top-level undo group.
+                if let Some(undo) = undo.as_ref().filter(|u| next.is_some() && u.groupingLevel() == 1) {
+                    undo.endUndoGrouping();
+                    undo.beginUndoGrouping();
+                }
+                let range = next.unwrap_or_else(|| with_text_model(text, |source| {
+                    let at = byte_for_utf16(source, index);
+                    let landing = drop_position(source, at);
+                    NSRange::new(utf16_offset(source, landing), 0)
+                }));
+                let markup = attachment_markup("이미지", &destination, 280.);
+                next = Some(insert_markup(text, range, &markup, &base, next.is_some()));
+            }
+            Err(message) => show_error(&message),
         }
-        range = msg_send![text, selectedRange];
     }
+    if next.is_none() { return false; }
     if let Some(window) = text.window() {
         window.makeFirstResponder(Some(text));
     }
     true
 }
 
+/// Put a dropped picture after the whole block, including a code fence or
+/// table. A blank line at the pointer is its own target.
+fn drop_position(source: &str, at: usize) -> usize {
+    let block = note_structure(source).into_iter().find(|b| b.bytes.contains(&at));
+    block.map_or(at, |block| {
+        block.bytes.start + source[block.bytes].trim_end_matches(['\r', '\n']).len()
+    })
+}
+
 /// Keep one encoded picture with the note's attachments. Says why when it
 /// cannot: the link to write and the folder the link is relative to.
 unsafe fn store_picture(bytes: &[u8], extension: &str) -> Result<(String, PathBuf), String> {
-    if bytes.len() > 20 * 1024 * 1024 {
-        return Err("이미지는 20 MiB 이하만 넣을 수 있습니다".into());
+    if bytes.len() > IMAGE_BYTE_LIMIT {
+        return Err(IMAGE_TOO_LARGE.into());
     }
     let data = NSData::with_bytes(bytes);
     let Some(bitmap) = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data) else {
@@ -377,21 +478,6 @@ unsafe fn store_picture(bytes: &[u8], extension: &str) -> Result<(String, PathBu
             .ok_or_else(|| "이미지 저장소가 연결되지 않았습니다".to_owned())
             .and_then(|f| f(bytes, extension))
     })
-}
-
-/// Put one encoded picture into the note's storage and its Markdown at
-/// `range`. Says why when it cannot.
-unsafe fn import_picture(text: &NSTextView, range: NSRange, bytes: &[u8], extension: &str, say: &dyn Fn(&str)) -> bool {
-    match store_picture(bytes, extension) {
-        Ok((destination, base)) => {
-            insert_attachment(text,range,"이미지",&destination,&base,280.);
-            true
-        }
-        Err(message) => {
-            say(&message);
-            false
-        }
-    }
 }
 
 /// The bytes as the note keeps pictures: PNG and JPEG as they are, anything
@@ -434,15 +520,18 @@ pub unsafe fn insert_below(text: &NSTextView, bytes: &[u8]) -> Option<Result<(),
     if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
         *editor.ivars().base_directory.borrow_mut() = Some(base.clone());
     }
-    let source = text.string().to_string();
     let selection: NSRange = msg_send![text, selectedRange];
-    let caret = byte_for_utf16(&source, (selection.location + selection.length).min(text.string().length()));
-    let line = source[..caret].rfind('\n').map_or(0, |n| n + 1)..source[caret..].find('\n').map_or(source.len(), |n| caret + n);
-    let on_empty_line = source[line].trim().is_empty();
-    let under = picture_landing(&source, &note_structure(&source), &images_cached(&source), caret);
     let markup = attachment_markup("이미지", &destination, 280.);
-    let edit = note_block_edit(&source, under, &markup, markup.len());
-    let range = utf16_range(&source, edit.range.clone());
+    let (on_empty_line, edit, range) = with_text_model(text, |source| {
+        let caret = byte_for_utf16(source, selection.location + selection.length);
+        let line = source[..caret].rfind('\n').map_or(0, |n| n + 1)
+            ..source[caret..].find('\n').map_or(source.len(), |n| caret + n);
+        let under = picture_landing(source, &note_structure(source), &images_cached(source), caret);
+        let edit = after_code(source, under..under, &markup)
+            .unwrap_or_else(|| note_block_edit(source, under, &markup, markup.len()));
+        let range = utf16_range(source, edit.range.clone());
+        (source[line].trim().is_empty(), edit, range)
+    });
     let after = range.location + edit.replacement[..edit.caret - edit.range.start].encode_utf16().count();
     text.breakUndoCoalescing();
     super::own_insert(text, &edit.replacement, range);
@@ -476,25 +565,84 @@ pub(super) fn placed(link: &markdown::ImageLink, width: f64, placement: Placemen
     link.markdown_at(&link.destination, width, x, placement != Placement::Full, 0.0)
 }
 
-pub(super) unsafe fn insert_attachment(text:&NSTextView, range:NSRange, alt:&str, destination:&str, base:&Path, width:f64) {
-    if let Some(editor)=text.downcast_ref::<MarkdownEditor>() {
-        *editor.ivars().base_directory.borrow_mut()=Some(base.to_owned());
+/// A picture is a sibling of a code block. Keep the original code and both
+/// delimiter lines intact, including quote marks or list indentation.
+fn after_code(source: &str, selection: Range<usize>, markup: &str) -> Option<markdown_input::Edit> {
+    let (end, missing_close) = markdown_input::picture_after_code(source, selection)?;
+    let newline = if source[..end].ends_with("\r\n") || (end == source.len() && source.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut replacement = String::new();
+    if !source[..end].ends_with('\n') { replacement.push_str(newline); }
+    if let Some(close) = missing_close {
+        replacement.push_str(&close);
+        replacement.push_str(newline);
     }
-    let source=text.string().to_string();
-    let start=byte_for_utf16(&source,range.location);
-    let prefix=if start>0 && !source[..start].ends_with('\n'){"\n\n"}else{""};
-    let markup = format!("{prefix}{}", attachment_markup(alt, destination, width));
-    text.breakUndoCoalescing();
-    super::own_insert(text, &markup, range);
-    text.breakUndoCoalescing();
-    style_with_base(text,Some(base));
+    let separator = source[end..].split_inclusive('\n').next()
+        .filter(|line| line.trim().is_empty() && line.ends_with('\n'));
+    replacement.push_str(separator.unwrap_or(newline));
+    replacement.push_str(&markup.replace('\n', newline));
+    Some(markdown_input::Edit {
+        range: end..end + separator.map_or(0, str::len),
+        caret: end + replacement.len(),
+        replacement,
+    })
 }
 
-unsafe fn show_error(message: &str) {
-    let alert = NSAlert::new(MainThreadMarker::new().unwrap());
-    alert.setMessageText(&NSString::from_str("이미지를 넣지 못했습니다"));
-    alert.setInformativeText(&NSString::from_str(message));
-    alert.runModal();
+fn attachment_edit(
+    source: &str, range: Range<usize>, markup: &str, literal: bool,
+) -> markdown_input::Edit {
+    let (head, tail) = (&source[..range.start], &source[range.end..]);
+    if !literal {
+        if let Some(edit) = after_code(source, range.clone(), markup) {
+            return edit;
+        }
+        // Reuse the current line ending and any separator already there.
+        // Inserting two new breaks before them would open phantom rows.
+        if range.is_empty() && (tail.is_empty() || tail.starts_with(['\n', '\r'])) {
+            return note_block_edit(source, range.start, markup, markup.len());
+        }
+    }
+    let prefix = if !head.is_empty() && !head.ends_with('\n') { "\n\n" } else { "" };
+    let mut replacement = format!("{prefix}{markup}");
+    if source.contains("\r\n") { replacement = replacement.replace('\n', "\r\n"); }
+    markdown_input::Edit { caret: range.start + replacement.len(), range, replacement }
+}
+
+pub(super) unsafe fn insert_attachment(
+    text: &NSTextView, range: NSRange, alt: &str, destination: &str, base: &Path, width: f64,
+) {
+    insert_markup(text, range, &attachment_markup(alt, destination, width), base, false);
+}
+
+/// Return the insertion point for the next picture in a batch, before the
+/// caret can snap across any other concealed image or table. A second file
+/// follows the first even if a new code block starts at that exact offset.
+unsafe fn insert_markup(
+    text: &NSTextView, range: NSRange, markup: &str, base: &Path, continuing_drop: bool,
+) -> NSRange {
+    if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
+        *editor.ivars().base_directory.borrow_mut() = Some(base.to_owned());
+    }
+    let (range, edit) = with_text_model(text, |source| {
+        let bytes = byte_for_utf16(source, range.location)..byte_for_utf16(source, range.location + range.length);
+        let edit = attachment_edit(source, bytes, markup, continuing_drop || raw_editor(text));
+        (utf16_range(source, edit.range.clone()), edit)
+    });
+    let caret = edit.caret - edit.range.start;
+    let next = NSRange::new(range.location + edit.replacement[..caret].encode_utf16().count(), 0);
+    text.breakUndoCoalescing();
+    super::own_insert(text, &edit.replacement, range);
+    if caret != edit.replacement.len() { text.setSelectedRange(next); }
+    text.breakUndoCoalescing();
+    style_with_base(text, Some(base));
+    next
+}
+
+fn show_error(message: &str) {
+    super::notice(&format!("이미지를 넣지 못했습니다 · {message}"));
 }
 
 // A layout pass recreates InlineImage views. Anchor selection to this occurrence
@@ -544,7 +692,7 @@ pub(super) unsafe fn delete_selected_image(text: &MarkdownEditor) -> bool {
     let Some(image) = selected_view(text) else { return false };
     let marked: bool = msg_send![text, hasMarkedText];
     if !text.isEditable() || marked { return false; }
-    image.replace("");
+    image.remove_picture();
     true
 }
 
@@ -580,26 +728,31 @@ fn draw_resize_handles(size: NSSize) {
 
 /// A place an attachment can be dropped: in front of block `index`.
 #[derive(Clone, Copy)]
-pub(super) struct DropAnchor {
+struct DropAnchor {
     index: usize,
     top: f64,
 }
 
-// Attachments move between whole blocks. An image written inside a sentence
-// stays where its Markdown puts it.
-unsafe fn drop_anchors(text: &NSTextView, link: &markdown::ImageLink) -> (usize, Vec<DropAnchor>) {
-    let source = text.string().to_string();
-    if !source.is_char_boundary(link.bytes.end) || !standalone(&source, &link.bytes) { return (usize::MAX, Vec::new()); }
-    let note = note_structure(&source);
-    let own = note_blocks::block_at(&note, link.bytes.start).unwrap_or(usize::MAX);
-    let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return (usize::MAX, Vec::new()) };
-    let boxes = editor.block_boxes(&source, &note);
-    let mut anchors: Vec<_> = boxes.iter().enumerate()
-        .filter_map(|(index, outline)| outline.map(|b| DropAnchor { index, top: b.rect.origin.y }))
-        .collect();
-    let end = boxes.iter().flatten().map(|b| b.rect.origin.y + b.rect.size.height).fold(0.0, f64::max);
-    anchors.push(DropAnchor { index: note.len(), top: end });
-    (own, anchors)
+pub(super) struct DropTargets {
+    bounds: NSRect,
+    anchors: Vec<DropAnchor>,
+}
+
+/// All pointer positions that place the picture on the same side and before
+/// the same block have exactly the same preview.
+#[derive(Clone, Copy, PartialEq)]
+struct Destination {
+    side: Placement,
+    before: Option<usize>,
+}
+
+pub(super) struct MovePreview {
+    destination: Destination,
+    original_generation: u64,
+    view: Retained<NSTextView>,
+    selected: usize,
+    // Share the preview editor's immutable snapshot until mouse-up.
+    source: std::sync::Arc<String>,
 }
 
 pub(super) struct ImageState {
@@ -611,9 +764,8 @@ pub(super) struct ImageState {
     pub range: Cell<NSRange>,
     /// The widest this image may be drawn in its column.
     pub limit: Cell<f64>,
-    /// This image's block and the boundaries it can move to, set when a drag starts.
-    pub(super) targets: RefCell<(usize, Vec<DropAnchor>)>,
-    pub(super) preview: RefCell<Option<Retained<NSTextView>>>,
+    pub(super) targets: RefCell<Option<DropTargets>>,
+    pub(super) preview: RefCell<Option<MovePreview>>,
     pub drag: Cell<Option<(NSPoint, NSRect, Option<ResizeHandle>)>>,
 }
 define_class!(
@@ -642,6 +794,7 @@ define_class!(
         fn moved_to_window(&self) { unsafe {
             let _: () = msg_send![super(self), viewDidMoveToWindow];
             if self.window().is_none() && self.ivars().drag.take().is_some() {
+                self.ivars().targets.take();
                 self.clear_preview();
                 self.show_anchor(None);
                 INTERACTING.with(|v| v.set(false));
@@ -667,10 +820,12 @@ define_class!(
             if let Some(editor) = text.downcast_ref::<MarkdownEditor>() {
                 editor.clear_block_selection();
             }
-            select_image(&text, Some(self.ivars().link.borrow().bytes.start));
+            // Hit-test the same bounds that supplied the hover cursor.
+            // Selecting first adds a margin and turns edge clicks into moves.
             let p=self.convertPoint_fromView(event.locationInWindow(),None);
             let resize=resize_handle(p,self.bounds().size);
-            if resize.is_none() { *self.ivars().targets.borrow_mut() = drop_anchors(&text, &self.ivars().link.borrow()); }
+            select_image(&text, Some(self.ivars().link.borrow().bytes.start));
+            self.ivars().targets.take();
             self.ivars().drag.set(Some((text.convertPoint_fromView(event.locationInWindow(),None),self.content_frame(),resize)));
             INTERACTING.with(|v|v.set(true));
             if let Some(handle)=resize {resize_cursor(handle).set();} else {NSCursor::closedHandCursor().set();}
@@ -681,26 +836,26 @@ define_class!(
             let Some(text)=self.ivars().text.load() else {return;};
             if resize.is_none() { text.autoscroll(event); }
             let delta=text.convertPoint_fromView(event.locationInWindow(),None);
+            if (delta.x-start.x).hypot(delta.y-start.y) < 3. {
+                self.clear_preview();
+                self.set_content_frame(original);
+                self.show_anchor(None);
+                return;
+            }
             let max_width=(text.bounds().size.width-2.0*EDITOR_INSET-8.0).max(80.0);
             let mut frame=original;
             if let Some(handle)=resize {
                 // The Markdown paragraph stays vertically anchored while its size changes.
-                frame=resized_frame(original,handle,delta.x-start.x,delta.y-start.y,max_width);
-                let limit=self.ivars().limit.get().max(32.0);
-                if frame.size.width>limit {
-                    let height=frame.size.height*limit/frame.size.width;
-                    if handle.left() { frame.origin.x+=frame.size.width-limit; }
-                    frame.size=NSSize::new(limit,height);
-                }
+                let right = original.origin.x - EDITOR_INSET + self.ivars().limit.get();
+                frame = resized_frame(original, handle, delta.x-start.x, delta.y-start.y, max_width.min(right));
             } else {
-                if (delta.x-start.x).hypot(delta.y-start.y) < 3. { self.clear_preview(); self.set_content_frame(original); self.show_anchor(None); return; }
                 frame.origin.y=(original.origin.y+delta.y-start.y).clamp(text.textContainerOrigin().y,text.bounds().size.height.max(text.textContainerOrigin().y));
-                self.show_anchor(self.target(original,frame));
                 frame.origin.x=(original.origin.x+delta.x-start.x).clamp(EDITOR_INSET,EDITOR_INSET+(max_width-frame.size.width).max(0.0));
+                let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return };
+                if !self.preview_move(editor, original, frame, max_width) { return; }
             }
-            let changed = self.content_frame() != frame;
+            if self.content_frame() == frame { return; }
             self.set_content_frame(frame);
-            if resize.is_none() && changed { self.preview_move(&text, original, frame); }
             if let Some(handle)=resize {resize_cursor(handle).set();} else {NSCursor::closedHandCursor().set();}
             let _: ()=msg_send![self,setNeedsDisplay:true];
         })}
@@ -711,17 +866,30 @@ define_class!(
             INTERACTING.with(|v|v.set(false));
             let Some((_,original,resize))=drag else {return;};
             let frame=self.content_frame();
-            self.clear_preview();
+            let preview=self.clear_preview();
+            self.ivars().targets.take();
             self.show_anchor(None);
             if frame!=original {
-                if !self.commit_layout(original, frame, resize.is_none()) { self.set_content_frame(original); }
+                let changed = if resize.is_some() {
+                    let markup = {
+                        let link = self.ivars().link.borrow();
+                        placed(&link, frame.size.width, placement(&link))
+                    };
+                    let selected = self.ivars().link.borrow().bytes.start;
+                    self.replace_range(&markup, self.ivars().range.get(), Some(selected))
+                } else {
+                    preview.is_some_and(|preview| self.commit_move(&preview))
+                };
+                if !changed { self.set_content_frame(original); }
             }
             else if let Some(text)=self.ivars().text.load() {
                 // Put the caret in the block after the image, not its concealed syntax.
-                let source = super::current_source(&text);
-                let note=note_structure(&source);
-                let after=note_blocks::block_at(&note,self.ivars().link.borrow().bytes.start).map_or(source.len(),|i|note[i].bytes.end);
-                text.setSelectedRange(NSRange::new(source[..after].encode_utf16().count(),0));
+                let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return };
+                let model = editor.document_model();
+                if model.fingerprint != self.ivars().fingerprint.get() { return; }
+                let after = self.image_block(&model)
+                    .map_or(self.ivars().link.borrow().bytes.end, |i| model.ast().blocks[i].bytes.end);
+                text.setSelectedRange(NSRange::new(model.offsets.utf16_offset(after),0));
                 if let Some(window)=text.window(){window.makeFirstResponder(Some(&text));}
             }
         })}
@@ -736,13 +904,13 @@ define_class!(
             INTERACTING.with(|v|v.set(false));
         }}
         #[unsafe(method(menuForEvent:))]
-        fn menu(&self,_event:&NSEvent)->*mut NSMenu {unsafe {
+        fn menu(&self,_event:&NSEvent)->*mut NSMenu {
             self.attachment_menu().map_or(std::ptr::null_mut(),Retained::autorelease_return)
-        }}
+        }
         #[unsafe(method(editDiagram:))]
         fn edit_diagram(&self,_sender:Option<&AnyObject>) {self.open_diagram();}
         #[unsafe(method(deleteImage:))]
-        fn delete(&self,_sender:Option<&AnyObject>) {unsafe {self.replace("");}}
+        fn delete(&self,_sender:Option<&AnyObject>) {guarded((), || unsafe { self.remove_picture(); })}
         #[unsafe(method(placeImage:))]
         fn place(&self,item:&NSMenuItem) {unsafe {
             let placement=[Placement::Full,Placement::Left,Placement::Right][item.tag().clamp(0,2) as usize];
@@ -750,7 +918,7 @@ define_class!(
                 let link = self.ivars().link.borrow();
                 placed(&link, link.width.unwrap_or(self.content_frame().size.width), placement)
             };
-            self.replace(&placed_str);
+            self.replace_range(&placed_str, self.ivars().range.get(), None);
         }}
 
     }
@@ -814,11 +982,46 @@ impl InlineImage {
         if let Some(open)=DIAGRAM_OPEN.with(Cell::get){open(&id);return true}
         false
     }
-    fn target(&self, original: NSRect, frame: NSRect) -> Option<DropAnchor> {
-        if (frame.origin.y - original.origin.y).abs() < 3. { return None; }
-        let targets = self.ivars().targets.borrow();
-        let (own, anchors) = (targets.0, &targets.1);
-        let target = anchors.iter().rev().find(|a| a.top <= frame.origin.y + 0.5)
+    /// Inline pictures may be resized but must stay in their sentence.
+    fn image_block(&self, model: &DocumentModel) -> Option<usize> {
+        if model.fingerprint != self.ivars().fingerprint.get() { return None; }
+        let ast = model.ast();
+        let start = self.ivars().link.borrow().bytes.start;
+        let own = ast.blocks.partition_point(|b| b.bytes.end <= start);
+        let block = ast.blocks.get(own)?;
+        (block.kind == note_blocks::Kind::Image && block.bytes.contains(&start)).then_some(own)
+    }
+    unsafe fn target(
+        &self, editor: &MarkdownEditor, model: &DocumentModel, own: usize, original: NSRect, y: f64,
+    ) -> Option<DropAnchor> {
+        if (y - original.origin.y).abs() < 3. { return None; }
+        // Only vertical movement needs block geometry. Re-measure after
+        // autoscroll leaves the laid-out part of a long note.
+        let mut targets = self.ivars().targets.borrow_mut();
+        let visible = editor.visibleRect();
+        let top = visible.origin.y - editor.textContainerOrigin().y;
+        if targets.as_ref().is_none_or(|t| {
+            top.max(0.) < t.bounds.origin.y
+                || top + visible.size.height > t.bounds.origin.y + t.bounds.size.height
+        }) {
+            let ast = model.ast();
+            let boxes = editor.block_boxes(&model.source, &ast.blocks);
+            let mut anchors = Vec::new();
+            let mut bottom = 0.0_f64;
+            for (index, outline) in boxes.iter().enumerate() {
+                let Some(outline) = outline else { continue };
+                let rect = if index == own { original } else { outline.rect };
+                anchors.push(DropAnchor { index, top: rect.origin.y });
+                bottom = bottom.max(rect.origin.y + rect.size.height);
+            }
+            // The last visible block need not be the end of the note.
+            if boxes.last().is_some_and(Option::is_some) && unclosed_code(model).is_none() {
+                anchors.push(DropAnchor { index: boxes.len(), top: bottom });
+            }
+            *targets = Some(DropTargets { bounds: visible_container_bounds(editor), anchors });
+        }
+        let anchors = &targets.as_ref()?.anchors;
+        let target = anchors.iter().rev().find(|a| a.top <= y + 0.5)
             .or_else(|| anchors.first()).copied()?;
         // In front of itself or of the block after it, the image does not move.
         (target.index != own && target.index != own + 1).then_some(target)
@@ -831,92 +1034,123 @@ impl InlineImage {
             }
         }
     }
-    fn clear_preview(&self) {
-        if let Some(view) = self.ivars().preview.borrow_mut().take() { view.removeFromSuperview(); }
+    fn clear_preview(&self) -> Option<MovePreview> {
+        let preview = self.ivars().preview.take()?;
+        preview.view.removeFromSuperview();
+        Some(preview)
     }
-    unsafe fn preview_move(&self, text: &NSTextView, original: NSRect, frame: NSRect) {
-        let source = text.string().to_string();
-        let Some((source, selected)) = self.layout_edit(&source, original, frame, true) else {
-            self.clear_preview();
-            return;
+    unsafe fn preview_move(
+        &self, text: &MarkdownEditor, original: NSRect, frame: NSRect, body: f64,
+    ) -> bool {
+        let model = text.document_model();
+        let Some(own) = self.image_block(&model) else { return false };
+        let _guard = DocumentModelGuard::push(model.clone());
+        let target = self.target(text, &model, own, original, frame.origin.y);
+        self.show_anchor(target);
+        let current = placement(&self.ivars().link.borrow());
+        let side = if (frame.origin.x - original.origin.x).abs() < 3. {
+            current
+        } else if frame.origin.x + frame.size.width / 2.0 - EDITOR_INSET > body / 2.0 {
+            Placement::Right
+        } else if current == Placement::Right {
+            Placement::Left
+        } else {
+            current
         };
-        let mut preview = self.ivars().preview.borrow_mut();
-        let view = preview.get_or_insert_with(|| {
+        let destination = Destination { side, before: target.map(|a| a.index) };
+        if self.ivars().preview.borrow().as_ref().is_some_and(|p| {
+            p.destination == destination && p.original_generation == model.edit_generation
+        }) {
+            return true;
+        }
+        let Some((source, selected)) = self.move_edit(&model.source, own, destination, original.size.width) else {
+            self.clear_preview();
+            return true;
+        };
+        let view = if let Some(previous) = self.ivars().preview.take() {
+            previous.view
+        } else {
             let (scroll, view) = make_editor(text.bounds());
             scroll.setDocumentView(None);
             view.setAllowsUndo(false);
             view.setFrame(text.bounds());
             text.addSubview(&view);
             view
-        });
+        };
+        let Some(editor) = view.downcast_ref::<MarkdownEditor>() else {
+            view.removeFromSuperview();
+            return false;
+        };
         view.setString(&NSString::from_str(&source));
-        if let Some(editor) = view.downcast_ref::<MarkdownEditor>() {
-            editor.ivars().selected_image.set(Some(selected));
+        editor.ivars().selected_image.set(Some(selected));
+        render_markdown(&view, self.ivars().base.borrow().as_deref(), None);
+        let rendered = editor.document_model();
+        if *rendered.source != source {
+            view.removeFromSuperview();
+            return false;
         }
-        render_markdown(view, self.ivars().base.borrow().as_deref(), None);
-        if let Some(editor) = view.downcast_ref::<MarkdownEditor>() {
-            let line = self.target(original, frame).and_then(|_|
-                layout_fragment_rect(view, source[..selected].encode_utf16().count()));
-            editor.ivars().image_drop_line.set(line.map(|r| r.origin.y));
-            view.setNeedsDisplay(true);
-        }
-    }
-    /// The note after this drag and where the image's link starts in it.
-    /// Moving picks a side from the image's centre and a block boundary from
-    /// its top; resizing only stores the new width.
-    unsafe fn layout_edit(&self, source: &str, original: NSRect, frame: NSRect, moving: bool)
-        -> Option<(String, usize)> {
-        if fingerprint(source) != self.ivars().fingerprint.get() { return None; }
-        let text = self.ivars().text.load()?;
-        let link = self.ivars().link.borrow();
-        let current = placement(&link);
-        if !moving {
-            let mut result = source.to_owned();
-            result.replace_range(link.bytes.clone(), &placed(&link, frame.size.width, current));
-            return (result != source).then_some((result, link.bytes.start));
-        }
-        let note = note_structure(source);
-        let own = note_blocks::block_at(&note, link.bytes.start).filter(|i| note[*i].kind == note_blocks::Kind::Image)?;
-        let body = (text.bounds().size.width - 2.0 * EDITOR_INSET - 8.0).max(80.0);
-        let right = frame.origin.x + frame.size.width / 2.0 - EDITOR_INSET > body / 2.0;
-        let side = if right { Placement::Right } else if current == Placement::Right { Placement::Left } else { current };
-        // Rewriting the link also normalizes it, so only touch it for a new side.
-        let mut result = if side == current { source.to_owned() } else { with_placement(source, &note[own], side, original.size.width)? };
-        let mut selected = link.bytes.start;
-        if let Some(target) = self.target(original, frame) {
-            // Only the link changed length, so the same block indices apply.
-            // An image moved away alone leaves its column behind.
-            let (blocks, rows) = super::note_rows(&result);
-            let (moved, landed) = super::moved_blocks(&result, &blocks, &rows, &[own], Some(target.index), None)?;
-            selected = landed.start + moved[landed].find("![").unwrap_or(0);
-            result = moved;
-        }
-        (result != source).then_some((result, selected))
-    }
-    unsafe fn commit_layout(&self, original: NSRect, frame: NSRect, moving: bool) -> bool {
-        let Some(text) = self.ivars().text.load() else { return false };
-        let source = super::current_source(&text);
-        let Some((result, selected)) = self.layout_edit(&source, original, frame, moving) else { return false };
-        let (span, replacement) = note_blocks::edit_span(&source, &result);
-        self.replace_range(replacement, utf16_range(&source, span));
-        select_image(&text, Some(selected));
+        let line = target.and_then(|_| layout_fragment_rect(&view, rendered.offsets.utf16_offset(selected)));
+        editor.ivars().image_drop_line.set(line.map(|r| r.origin.y));
+        view.setNeedsDisplay(true);
+        self.ivars().preview.replace(Some(MovePreview {
+            destination, original_generation: model.edit_generation, view, selected,
+            source: rendered.source.clone(),
+        }));
         true
     }
-    unsafe fn replace(&self, replacement: &str) {
-        self.replace_range(replacement, self.ivars().range.get());
-    }
-    unsafe fn replace_range(&self, replacement: &str, old: NSRange) {
-        let _keep = Retained::retain(self as *const Self as *mut Self);
-        let Some(text) = self.ivars().text.load() else {
-            return;
+    /// The note after the move and where the image's link starts in it.
+    fn move_edit(&self, source: &str, own: usize, destination: Destination, width: f64)
+        -> Option<(String, usize)> {
+        let link = self.ivars().link.borrow();
+        // Rewriting the link also normalizes it, so only touch it for a new side.
+        let placed_source = (destination.side != placement(&link)).then(|| {
+            let mut result = source.to_owned();
+            result.replace_range(link.bytes.clone(), &placed(&link, link.width.unwrap_or(width), destination.side));
+            result
+        });
+        let Some(target) = destination.before else {
+            return placed_source.map(|result| (result, link.bytes.start));
         };
-        if !text.isEditable() {
-            return;
-        }
+        // Only the link changed length, so the same block indices apply.
+        // An image moved away alone leaves its column behind.
+        let result = placed_source.as_deref().unwrap_or(source);
+        let (blocks, rows) = super::note_rows(result);
+        let (moved, landed) = super::moved_blocks(result, &blocks, &rows, &[own], Some(target), None)?;
+        let selected = landed.start + moved[landed].find("![")?;
+        (moved != source).then_some((moved, selected))
+    }
+    unsafe fn commit_move(&self, preview: &MovePreview) -> bool {
+        let Some(text) = self.ivars().text.load() else { return false };
+        let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return false };
+        let model = editor.document_model();
+        if model.edit_generation != preview.original_generation { return false; }
+        let (span, replacement) = note_blocks::edit_span(&model.source, &preview.source);
+        self.replace_range(replacement, model.offsets.utf16_range(span), Some(preview.selected))
+    }
+    /// A standalone picture owns its hidden separator. Leave no phantom
+    /// empty lines behind. Inside a sentence remove only the image syntax.
+    unsafe fn remove_picture(&self) {
+        let Some(text) = self.ivars().text.load() else { return };
+        let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return };
+        let model = editor.document_model();
+        let range = self.image_block(&model).map_or(self.ivars().range.get(), |index| {
+            model.offsets.utf16_range(model.ast().blocks[index].bytes.clone())
+        });
+        self.replace_range("", range, None);
+    }
+    unsafe fn replace_range(&self, replacement: &str, old: NSRange, selected: Option<usize>) -> bool {
+        let _keep = Retained::retain(self as *const Self as *mut Self);
+        let Some(text) = self.ivars().text.load() else { return false };
+        let Some(editor) = text.downcast_ref::<MarkdownEditor>() else { return false };
+        if !text.isEditable() { return false; }
         let marked: bool = msg_send![&*text, hasMarkedText];
-        if marked || fingerprint(&super::current_source(&text)) != self.ivars().fingerprint.get() {
-            return;
+        let model = editor.document_model();
+        if marked || model.fingerprint != self.ivars().fingerprint.get() {
+            return false;
         }
+        let start = model.offsets.byte_for_utf16(old.location);
+        let end = model.offsets.byte_for_utf16(old.location + old.length);
+        if &model.source[start..end] == replacement { return false; }
         let selection: NSRange = msg_send![&*text, selectedRange];
         let scroll = text.visibleRect().origin;
 
@@ -932,7 +1166,7 @@ impl InlineImage {
                 selection.location.saturating_add_signed(delta),
                 selection.length,
             )
-        } else if selection.location >= old.location {
+        } else if selection.location >= old.location || selection.location + selection.length > old.location {
             NSRange::new(old.location + replacement.encode_utf16().count(), 0)
         } else {
             selection
@@ -943,12 +1177,21 @@ impl InlineImage {
             window.makeFirstResponder(Some(&text));
         }
         text.scrollPoint(scroll);
+        if selected.is_some() { select_image(&text, selected); }
+        true
     }
 }
 
 #[cfg(test)]
 mod resize_tests {
     use super::*;
+    #[test]
+    fn left_edge_can_grow_a_picture_at_the_inset() {
+        let original = NSRect::new(NSPoint::new(EDITOR_INSET, 30.), NSSize::new(240., 120.));
+        let resized = resized_frame(original, ResizeHandle::Left, -40., 0., 600.);
+        assert_eq!(resized.origin, original.origin);
+        assert_eq!(resized.size, NSSize::new(280., 140.));
+    }
     #[test]
     fn expanded_targets_cover_eight_directions_without_stealing_move_area() {
         let size = NSSize::new(300.0, 180.0);
@@ -1023,5 +1266,116 @@ mod resize_tests {
                 assert!(resized.origin.x + resized.size.width <= EDITOR_INSET + 600.);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod insertion_tests {
+    use super::*;
+
+    #[test]
+    fn dropped_pictures_reuse_the_separator_and_keep_neighboring_blocks_whole() {
+        let markup = attachment_markup("이미지", "사진.png", 280.);
+        for (input, expected) in [
+            ("¦", "NEW\n\n"),
+            ("앞 ¦😀\n뒤", "앞 😀\n\nNEW\n\n뒤"),
+            ("앞¦\n\n뒤", "앞\n\nNEW\n\n뒤"),
+            ("앞\n¦\n뒤", "앞\n\nNEW\n\n뒤"),
+            ("앞\n\n¦\n뒤", "앞\n\nNEW\n\n뒤"),
+            ("앞¦\r\n\r\n뒤", "앞\r\n\r\nNEW\r\n\r\n뒤"),
+            ("![¦앞](a.png)\n\n뒤", "![앞](a.png)\n\nNEW\n\n뒤"),
+            ("```rust\n여¦기\n```\n뒤", "```rust\n여기\n```\n\nNEW\n\n뒤"),
+            ("| ¦갑 |\n|---|\n| 을 |\n\n뒤", "| 갑 |\n|---|\n| 을 |\n\nNEW\n\n뒤"),
+        ] {
+            let at = input.find('¦').unwrap();
+            let mut source = input.replace('¦', "");
+            let landing = drop_position(&source, at);
+            let edit = attachment_edit(&source, landing..landing, &markup, false);
+            source.replace_range(edit.range, &edit.replacement);
+            assert_eq!(source.replace(markup.trim_end(), "NEW"), expected, "{input}");
+        }
+    }
+    #[test]
+    fn pictures_belong_after_complete_or_unfinished_code_blocks() {
+        let markup = attachment_markup("이미지", "사진.png", 280.);
+        for (input, expected) in [
+            ("~~~rust\n¦\n~~~\n뒤", "~~~rust\n\n~~~\n\nNEW\n\n뒤"),
+            ("~~~rust\n¦", "~~~rust\n~~~\n\nNEW\n\n"),
+            ("~~~rust\n첫¦줄\n둘째 줄", "~~~rust\n첫줄\n둘째 줄\n~~~\n\nNEW\n\n"),
+            ("- 항목\n  ~~~rust\n  한글¦\n  ~~~\n- 다음", "- 항목\n  ~~~rust\n  한글\n  ~~~\n\nNEW\n\n- 다음"),
+            ("> ~~~rust\n> 한글¦\n> ~~~\n뒤", "> ~~~rust\n> 한글\n> ~~~\n\nNEW\n\n뒤"),
+            ("> ~~~rust\n> 한글¦", "> ~~~rust\n> 한글\n> ~~~\n\nNEW\n\n"),
+        ] {
+            for fence in ["~~~", "```"] {
+                let input = input.replace("~~~", fence);
+                let model = DocumentModel::new_ephemeral(&input.replace('¦', ""));
+                let _guard = DocumentModelGuard::push(model.clone());
+                let source = &*model.source;
+                let at = input.find('¦').unwrap();
+                for point in [at, drop_position(source, at)] {
+                    let edit = attachment_edit(source, point..point, &markup, false);
+                    let mut result = source.clone();
+                    result.replace_range(edit.range, &edit.replacement);
+                    assert_eq!(result.replace(markup.trim_end(), "NEW"), expected.replace("~~~", fence), "{input}");
+                    assert_eq!(markdown::images(&result).len(), 1, "{input}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picture_paste_preserves_a_selection_inside_one_code_block() {
+        let markup = attachment_markup("이미지", "사진.png", 280.);
+        for (input, expected) in [
+            ("~~~\n¦예전¦\n~~~", "~~~\n예전\n~~~\n\nNEW\n\n"),
+            ("~~~\n앞¦예전\n다음¦뒤\n~~~\n본문", "~~~\n앞예전\n다음뒤\n~~~\n\nNEW\n\n본문"),
+            ("> ~~~\n> ¦예전\n¦> ~~~", "> ~~~\n> 예전\n> ~~~\n\nNEW\n\n"),
+            ("- 항목\n  ~~~\n  ¦예전¦", "- 항목\n  ~~~\n  예전\n  ~~~\n\nNEW\n\n"),
+            (
+                "1. 위\n   1. 항목\n       ~~~rust\n      ¦예전¦\n      ~~~\n끝",
+                "1. 위\n   1. 항목\n       ~~~rust\n      예전\n      ~~~\n\nNEW\n\n끝",
+            ),
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let input = input.replace('\n', newline);
+                let start = input.find('¦').unwrap();
+                let end = input.rfind('¦').unwrap() - '¦'.len_utf8();
+                let model = DocumentModel::new_ephemeral(&input.replace('¦', ""));
+                let _guard = DocumentModelGuard::push(model.clone());
+                let source = &*model.source;
+                let edit = attachment_edit(source, start..end, &markup, false);
+                let mut result = source.clone();
+                result.replace_range(edit.range, &edit.replacement);
+                assert_eq!(result.replace(markup.trim_end(), "NEW"), expected.replace('\n', newline));
+                assert_eq!(markdown::images(&result).len(), 1);
+                assert_eq!(attachment_edit(source, start..end, &markup, true).range, start..end);
+            }
+        }
+    }
+
+    #[test]
+    fn picture_paste_still_replaces_whole_blocks_and_selections_outside_code() {
+        let source = "앞\n~~~\n예전\n~~~\n뒤";
+        let markup = attachment_markup("이미지", "사진.png", 280.);
+        let block = source.find("~~~").unwrap()..source.find("뒤").unwrap();
+        for selection in [block.clone(), 0..block.end, block.end..source.len(), 0..source.len()] {
+            let edit = attachment_edit(source, selection.clone(), &markup, false);
+            assert_eq!(edit.range, selection);
+            let mut result = source.to_owned();
+            result.replace_range(edit.range, &edit.replacement);
+            assert_eq!(markdown::images(&result).len(), 1);
+        }
+    }
+
+    #[test]
+    fn paste_in_prose_keeps_both_sides_and_replaces_only_the_selection() {
+        let source = "왼쪽😀가운데오른쪽";
+        let start = source.find('가').unwrap();
+        let end = source.find('오').unwrap();
+        let edit = attachment_edit(source, start..end, "![그림](a.png)\n\n", false);
+        let mut result = source.to_owned();
+        result.replace_range(edit.range, &edit.replacement);
+        assert_eq!(result, "왼쪽😀\n\n![그림](a.png)\n\n오른쪽");
+        assert_eq!(&result[edit.caret..], "오른쪽");
     }
 }

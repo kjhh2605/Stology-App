@@ -135,7 +135,9 @@ fn main() {
             report(info);
         }));
         let mtm = MainThreadMarker::new().unwrap();
-        let _app = NSApplication::sharedApplication(mtm);
+        let app = NSApplication::sharedApplication(mtm);
+        // Match the note window, including on a Mac using Dark Mode.
+        app.setAppearance(NSAppearance::appearanceNamed(NSAppearanceNameAqua).as_deref());
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 700.));
         let (scroll, text) = editor::make_editor(frame);
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -270,7 +272,11 @@ fn main() {
         // The attachment menu sets the placement and marks the current one.
         let view = image_view(&text);
         let menu: Retained<NSMenu> = msg_send![&*view, menuForEvent:&*mouse(&window, NSEventType::RightMouseDown, NSPoint::ZERO)];
-        let titles: Vec<_> = (0..menu.numberOfItems()).map(|i| menu.itemAtIndex(i).unwrap().title().to_string()).collect();
+        // AppKit can expose the attributed menu icon and its spacer in title().
+        let titles: Vec<_> = (0..menu.numberOfItems()).map(|i| {
+            let title = menu.itemAtIndex(i).unwrap().title().to_string();
+            title.strip_prefix("\u{fffc}\u{2002}").unwrap_or(&title).to_owned()
+        }).collect();
         assert_eq!(titles, ["한 줄 전체", "왼쪽에 배치", "오른쪽에 배치", "", "삭제"]);
         assert_eq!(menu.itemAtIndex(0).unwrap().state(), 1);
         menu.performActionForItemAtIndex(2);

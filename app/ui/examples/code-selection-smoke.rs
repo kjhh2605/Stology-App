@@ -1,5 +1,5 @@
 //! selectAll: scope regression (code first, then every block of the note). Real Cmd+A/menu routing is verified in GUI QA.
-//! cargo run --manifest-path local-app/ui/Cargo.toml --example code-selection-smoke
+//! cargo run --locked --manifest-path app/ui/Cargo.toml --example code-selection-smoke
 #[path = "../src/theme.rs"]
 mod theme;
 #[path = "../src/scrollbar.rs"]
@@ -120,6 +120,27 @@ fn main() {
         let start = crlf.find(code).unwrap();
         assert_scoped(&text, crlf, code, start..start + 6);
 
+        // Replacing quoted code must not take the line out of the quote.
+        for (note, body) in [
+            ("> ~~~rust\n> old\n> ~~~\n\n뒤", "old"),
+            ("> > ~~~\r\n>>   old\r\n> > 글 😀\r\n> > ~~~\r\n\r\n뒤", "  old\r\n> > 글 😀"),
+            ("앞\n\n> - ~~~\n>   old\n>   ~~~", "old"),
+            ("앞\n\n- ~~~\n  old\n  ~~~", "old"),
+            ("앞\n\n1. 글\n   ~~~\n     old\n   ~~~", "  old"),
+            ("앞\n\n> ~~~\n> old\n뒤", "old"),
+            ("앞\n\n> ~~~\n> old\n", "old\n"),
+            ("앞\n\n  ~~~\n  > old  \n  ~~~", "  > old  "),
+        ] {
+            let at = note.find("old").unwrap();
+            assert_scoped(&text, note, body, at..at);
+            let _: () = msg_send![&*text, breakUndoCoalescing];
+            let _: () = msg_send![&*undo, removeAllActions];
+            let _: () = msg_send![&*text, insertText:&*NSString::from_str("x"), replacementRange:NSRange::new(usize::MAX, 0)];
+            assert_eq!(text.string().to_string(), note.replace(body, "x"), "{note:?}");
+            let _: () = msg_send![&*undo, undo];
+            assert_eq!(text.string().to_string(), note, "{note:?}");
+        }
+
         // An unfinished closing fence still has selectable code to EOF.
         let unclosed = "설명\n\n```js\nconst 값 = \"😀\";\n";
         let code = "const 값 = \"😀\";\n";
@@ -160,7 +181,7 @@ fn main() {
         assert_eq!(text.string().to_string(), not_committed);
 
         window.setContentView(None);
-        println!("PASS: code-only selectAll on the first press and the whole note on the second, partial selection, second block and Unicode, CRLF, empty/imported-empty/unclosed blocks, read-only, replacement+Undo, whole-note selection from prose and across blocks.");
-        println!("NOT TESTED: real Cmd+A/menu event routing or actual IME keyboard input.");
+        println!("PASS: code-only selectAll on the first press and the whole note on the second, partial selection, second block and Unicode, CRLF, quoted/nested/empty/imported-empty/unclosed blocks, read-only, replacement+Undo, whole-note selection from prose and across blocks.");
+        println!("NOT TESTED: real Cmd+A/menu event routing, clipboard or actual IME keyboard input.");
     }
 }

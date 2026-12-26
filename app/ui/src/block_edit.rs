@@ -5,14 +5,30 @@
 fn note_rows(source: &str) -> (Vec<note_blocks::Block>, Vec<note_blocks::Row>) {
     use note_blocks::Kind;
     let note = note_structure(source);
-    let images = image_edit::markdown::images(source);
+    let images = images_cached(source);
     let tables = table_previews(source);
     let rows = note_blocks::rows(&note, |index| match note[index].kind {
-        Kind::Image => images.iter().find(|i| note[index].bytes.contains(&i.bytes.start)).map(|i| (image_edit::placement(i), i.beside)),
-        Kind::Table => tables.iter().find(|t| note[index].bytes.contains(&t.bytes.start)).map(|t| (t.placement(), t.beside())),
+        Kind::Image => images.get(images.partition_point(|i| i.bytes.start < note[index].bytes.start))
+            .filter(|i| note[index].bytes.contains(&i.bytes.start)).map(|i| (image_edit::placement(i), i.beside)),
+        Kind::Table => tables.get(tables.partition_point(|t| t.bytes.start < note[index].bytes.start))
+            .filter(|t| note[index].bytes.contains(&t.bytes.start)).map(|t| (t.placement(), t.beside())),
         _ => None,
     });
     (note, rows)
+}
+
+/// Only an unfinished fence reaching the end of the note can swallow a
+/// moved block. Check just the last cached code block.
+fn unclosed_code(model: &DocumentModel) -> Option<usize> {
+    let ast = model.ast();
+    let code = ast.code_inputs.last()?;
+    let text_end = code.fragments.last().map(|text| text.bytes.end);
+    if code.bytes.end != model.source.len()
+        || markdown_input::has_closing_fence(&model.source, &code.bytes, text_end)
+    {
+        return None;
+    }
+    note_blocks::block_at(&ast.blocks, code.bytes.start)
 }
 
 /// `wrap` opens the column beside a table; `side` moves the table to the
@@ -52,7 +68,7 @@ fn table_placed(table: &InlineTableSpec, placement: Placement) -> (Range<usize>,
 fn with_placement(source: &str, block: &note_blocks::Block, placement: Placement, width: f64) -> Option<String> {
     let (range, markup) = match block.kind {
         note_blocks::Kind::Image => {
-            let link = image_edit::markdown::images(source).into_iter().find(|i| block.bytes.contains(&i.bytes.start))?;
+            let link = images_cached(source).into_iter().find(|i| block.bytes.contains(&i.bytes.start))?;
             let markup = image_edit::placed(&link, link.width.unwrap_or(width), placement);
             (link.bytes, markup)
         }
@@ -91,15 +107,16 @@ unsafe fn commit_source(text: &NSTextView, result: &str, caret: Option<usize>) -
         return false;
     };
     let marked: bool = msg_send![text, hasMarkedText];
-    let source = text.string().to_string();
-    let (span, replacement) = note_blocks::edit_span(&source, result);
+    let model = editor.document_model();
+    let source = &*model.source;
+    let (span, replacement) = note_blocks::edit_span(source, result);
     if marked || !text.isEditable() || (span.is_empty() && replacement.is_empty()) {
         return false;
     }
     text.breakUndoCoalescing();
     // A block edit brings the side counts it changes along.
     let _counted = SideCounted::begin();
-    editor.insert_block_text(&NSString::from_str(replacement), utf16_range(&source, span));
+    editor.insert_block_text(&NSString::from_str(replacement), model.offsets.utf16_range(span));
     if let Some(caret) = caret {
         text.setSelectedRange(NSRange::new(result[..caret].encode_utf16().count(), 0));
     }

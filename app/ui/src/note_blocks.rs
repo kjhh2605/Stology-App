@@ -109,20 +109,31 @@ pub fn blocks(source: &str, structures: &[(Range<usize>, Kind)]) -> Vec<Block> {
 /// line above it: the two move, go and are copied together, and the blank
 /// line has no handle of its own.
 pub fn join_gaps(blocks: &mut Vec<Block>, gaps: &[Range<usize>]) {
-    for gap in gaps {
-        let Some(index) = blocks.iter().position(|block| block.bytes == *gap).filter(|index| *index > 0) else { continue };
-        if blocks[index - 1].bytes.end == gap.start {
-            blocks[index - 1].bytes.end = gap.end;
-            blocks.remove(index);
-        }
+    if gaps.is_empty() {
+        return;
     }
+    // Both runs are in document order. Fold each matching line into the
+    // previous block in place, without shifting the rest of the note.
+    let mut gaps = gaps.iter().peekable();
+    blocks.dedup_by(|line, previous| {
+        while gaps.peek().is_some_and(|gap| gap.start < line.bytes.start) {
+            gaps.next();
+        }
+        if previous.bytes.end != line.bytes.start || gaps.peek().copied() != Some(&line.bytes) {
+            return false;
+        }
+        previous.bytes.end = line.bytes.end;
+        gaps.next();
+        true
+    });
 }
 
 pub fn block_at(blocks: &[Block], byte: usize) -> Option<usize> {
-    blocks
-        .iter()
-        .position(|b| b.bytes.start <= byte && byte < b.bytes.end)
-        .or_else(|| (!blocks.is_empty() && byte >= blocks[blocks.len() - 1].bytes.end).then(|| blocks.len() - 1))
+    let index = blocks.partition_point(|block| block.bytes.end <= byte);
+    match blocks.get(index) {
+        Some(block) => (block.bytes.start <= byte).then_some(index),
+        None => index.checked_sub(1),
+    }
 }
 
 /// A list item together with the deeper items that follow it.
@@ -179,13 +190,19 @@ pub fn column_room(blocks: &[Block], media: usize) -> usize {
 /// Block order once `moving` goes in front of `target` (`None` takes them
 /// out), and the positions the moved blocks land at.
 fn order(count: usize, moving: &[usize], target: Option<usize>) -> (Vec<usize>, Range<usize>) {
-    let kept = |i: &usize| !moving.contains(i);
-    let mut order: Vec<usize> = (0..count).filter(kept).collect();
+    // Moving indices are unique and sorted. A move of the whole note must
+    // not test every block against all the selected ones.
+    let mut skip = moving.iter().copied().peekable();
+    let mut order = Vec::with_capacity(count);
     let mut landing = 0..0;
-    if let Some(target) = target {
-        let at = (0..target).filter(kept).count();
-        landing = at..at + moving.len();
-        order.splice(at..at, moving.iter().copied());
+    for index in 0..=count {
+        if target == Some(index) {
+            landing = order.len()..order.len() + moving.len();
+            order.extend_from_slice(moving);
+        }
+        if index < count && skip.next_if_eq(&index).is_none() {
+            order.push(index);
+        }
     }
     (order, landing)
 }
@@ -203,14 +220,25 @@ pub fn side_counts(
     target: Option<usize>,
     joining: Option<usize>,
 ) -> Vec<(usize, usize)> {
-    let (order, _) = order(blocks.len(), moving, target);
+    if moving.is_empty() || rows.iter().all(|row| row.placement == Placement::Full) {
+        return Vec::new();
+    }
+    let (order, landing) = order(blocks.len(), moving, target);
     rows.iter().filter(|row| row.placement != Placement::Full).filter_map(|row| {
-        let at = order.iter().position(|block| *block == row.media)?;
+        let media = moving.binary_search(&row.media);
+        let at = match media {
+            Ok(_) if target.is_none() => return None,
+            Ok(index) => landing.start + index,
+            Err(removed_before) => {
+                let kept = row.media - removed_before;
+                if kept >= landing.start { kept + landing.len() } else { kept }
+            }
+        };
         let mut count = 0;
-        for block in &order[at + 1..] {
+        for (position, block) in order.iter().enumerate().skip(at + 1) {
             let kind = blocks[*block].kind;
-            let member = if moving.contains(block) {
-                joining == Some(row.media) || (moving.contains(&row.media) && row.side.contains(block))
+            let member = if landing.contains(&position) {
+                joining == Some(row.media) || (media.is_ok() && row.side.contains(block))
             } else {
                 row.side.contains(block)
             };
@@ -374,15 +402,22 @@ pub fn reordered(
 /// its deeper items.
 pub fn span(blocks: &[Block], a: usize, b: usize) -> Range<usize> {
     let (first, last) = (a.min(b), a.max(b));
-    first..(first..=last).map(|index| subtree(blocks, index).end).max().unwrap_or(first)
+    let mut end = first;
+    while end <= last {
+        end = subtree(blocks, end).end;
+    }
+    first..end
 }
 
-/// The blocks a key acts on when `chosen` are picked: each one with the
+/// The blocks a key acts on when `chosen` (ascending) are picked: each one with the
 /// deeper list items that follow it, as its handle takes them.
 pub fn with_subtrees(blocks: &[Block], chosen: &[usize]) -> Vec<usize> {
-    let mut all: Vec<usize> = chosen.iter().filter(|index| **index < blocks.len()).flat_map(|index| subtree(blocks, *index)).collect();
-    all.sort_unstable();
-    all.dedup();
+    let mut all = Vec::with_capacity(chosen.len());
+    for &index in chosen {
+        if index < blocks.len() && all.last().is_none_or(|&last| last < index) {
+            all.extend(subtree(blocks, index));
+        }
+    }
     all
 }
 
@@ -502,6 +537,20 @@ mod tests {
         assert_eq!(blocks.iter().map(|b| b.bytes.len()).sum::<usize>(), source.len());
         assert_eq!(block_at(&blocks, source.find("옆").unwrap()), Some(3));
         assert_eq!(block_at(&blocks, source.len()), Some(7));
+    }
+
+    #[test]
+    fn quote_gaps_and_disjoint_picks_keep_document_order() {
+        let source = "> 하나\r\n\r\n아래\r\n\r\n> 둘\r\n\r\n끝";
+        let mut note = parse(source, &[]);
+        let gaps = [note[1].bytes.clone(), note[5].bytes.clone()];
+        join_gaps(&mut note, &gaps);
+        assert_eq!(texts(source, &note), ["> 하나\r\n\r\n", "아래\r\n", "\r\n", "> 둘\r\n\r\n", "끝"]);
+        assert_eq!(order(7, &[1, 3, 4, 6], Some(3)), (vec![0, 2, 1, 3, 4, 6, 5], 2..6));
+        assert_eq!(order(7, &[1, 3, 4, 6], None), (vec![0, 2, 5], 0..0));
+        let list = parse("- 본문\n  - 하나\n    - 둘\n- 다음\n끝\n", &[]);
+        assert_eq!(span(&list, 1, 0), 0..3);
+        assert_eq!(with_subtrees(&list, &[0, 1, 2, 4]), [0, 1, 2, 4]);
     }
 
     #[test]

@@ -253,5 +253,21 @@ fn main() {
         let restyled = editor::take_restyled_lines();
         assert_eq!(restyled, 0, "caret moves re-applied {restyled} lines");
         println!("caret move in 60KB: p50 {:.3}ms, lines re-applied 0", median(moves).0);
+
+        // Raw source has no viewport-dependent overlays. An idle poll must
+        // not restyle the entire source, even in a large note.
+        editor::set_raw_view(&text, true);
+        let _ = editor::take_parse_runs();
+        let mut keys = Vec::new();
+        let mut idle = Vec::new();
+        for _ in 0..60 {
+            let at = Instant::now();
+            insert(&text, "가");
+            keys.push(at.elapsed().as_secs_f64() * 1000.0);
+            let at = Instant::now();
+            editor::style_if_changed(&text, None);
+            idle.push(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("raw 60KB: type p50 {:.3}ms, idle p50 {:.3}ms, parses {}", median(keys).0, median(idle).0, editor::take_parse_runs());
     }
 }

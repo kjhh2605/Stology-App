@@ -427,30 +427,41 @@ impl MarkdownEditor {
         let Some(pasted) = board.stringForType(NSPasteboardTypeString) else { return false };
         let pasted = pasted.to_string();
         let Some(address) = typing_rules::address(&pasted) else { return false };
-        let source = self.string().to_string();
-        let bytes = byte_for_utf16(&source, selection.location)..byte_for_utf16(&source, selection.location + selection.length);
+        let model = self.document_model();
+        let source = &*model.source;
+        let bytes = model.offsets.byte_for_utf16(selection.location)
+            ..model.offsets.byte_for_utf16(selection.location + selection.length);
         let chosen = &source[bytes.clone()];
         if chosen.contains(['\r', '\n']) || typing_rules::address(chosen).is_some() {
             return false;
         }
-        if spans(&source).iter().any(|span| {
+        if model.ast().spans.iter().any(|span| {
             matches!(span.treatment, Treatment::CodeBlock | Treatment::Code | Treatment::Table | Treatment::Link(_) | Treatment::Image)
                 && span.bytes.start < bytes.end
                 && bytes.start < span.bytes.end
         }) {
             return false;
         }
-        let Some(edit) = markdown_shortcuts::wrap(&source, bytes, "[", &format!("]({address})")) else { return false };
-        self.breakUndoCoalescing();
+        // Preserve valid URLs verbatim (including nested parentheses).
+        // An unmatched ')' would expose the rest of the URL as prose.
+        let balance = address.bytes().try_fold(0usize, |depth, byte| match byte {
+            b'(' => Some(depth + 1),
+            b')' => depth.checked_sub(1),
+            _ => Some(depth),
+        });
+        let escaped;
+        let address = if balance == Some(0) {
+            address
+        } else {
+            let Some(url) = link_address(address) else { return false };
+            escaped = url;
+            &escaped
+        };
+        let Some(mut edit) = markdown_shortcuts::wrap(source, bytes, "[", &format!("]({address})")) else { return false };
         let end = edit.range.start + edit.replacement.len();
-        let mut result = source.clone();
-        result.replace_range(edit.range.clone(), &edit.replacement);
+        edit.selection = end..end;
+        self.breakUndoCoalescing();
         apply_source_edit(self, edit);
-        // Writing goes on after the link.
-        {
-            let _own = OwnEdit::begin();
-            self.setSelectedRange(NSRange::new(utf16_offset(&result, end), 0));
-        }
         self.breakUndoCoalescing();
         notice("선택한 글자에 링크를 걸었습니다 · 주소 그대로 붙이려면 ⇧⌘V");
         true

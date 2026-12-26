@@ -248,6 +248,89 @@ unsafe fn check_block_clicks(text: &NSTextView, window: &NSWindow) {
 
 }
 
+/// The field editor and the selected grid both keep focus off the note.
+/// On Escape the timer has no text or focus change to tell it to lay out
+/// a different viewport. A table edit that changed nothing must suffice.
+unsafe fn check_deferred_table_layout(text: &NSTextView, window: &NSWindow) {
+    let table = "| 제목 | 값 |\n|---|---|\n| A | B |\n\n";
+    let source = format!("{table}{}\n{}끝", "중간 문단\n".repeat(160), table.replace('A', "끝 셀"));
+    text.setString(&NSString::from_str(&source));
+    text.setSelectedRange(NSRange::new(0, 0));
+    text.scrollPoint(NSPoint::ZERO);
+    window.makeFirstResponder(Some(text));
+    editor::style(text);
+    let cancel = |field: &NSText| {
+        let _: () = msg_send![field, doCommandBySelector:objc2::sel!(cancelOperation:)];
+        assert!(!editor::table_cell_is_editing(text));
+        if editor::table_cells_need_layout(text) {
+            editor::style_with_base(text, None);
+        }
+        assert!(!editor::table_cells_need_layout(text), "layout never settled");
+        assert_eq!(text.string().to_string(), source);
+    };
+    let first = cells(text);
+    assert_eq!(first.len(), 4);
+    first[2].selectText(None);
+    let field = first[2].currentEditor().unwrap();
+    text.scrollRangeToVisible(NSRange::new(source.encode_utf16().count() - 1, 1));
+    assert!(text.visibleRect().origin.y > 900.);
+    assert!(editor::table_cell_is_editing(text));
+    cancel(&field);
+    assert!(cells(text).iter().any(|cell| cell.stringValue().to_string() == "끝 셀"),
+        "the table in the new viewport is missing after Escape");
+    window.makeFirstResponder(Some(text));
+    text.scrollPoint(NSPoint::ZERO);
+    editor::style_if_changed(text, None);
+    let first = cells(text);
+    let width = first[0].frame().size.width;
+    first[0].selectText(None);
+    let field = first[0].currentEditor().unwrap();
+    let size = window.contentView().unwrap().frame().size;
+    window.setContentSize(NSSize::new(285., size.height));
+    assert!(text.bounds().size.width < 300.);
+    assert!(editor::table_cell_is_editing(text));
+    cancel(&field);
+    assert!(cells(text)[0].frame().size.width < width, "stale width after Escape");
+    window.makeFirstResponder(Some(text));
+    window.setContentSize(size);
+}
+
+unsafe fn check_tab_sequence(text: &NSTextView, window: &NSWindow) {
+    let source = "수업\n\n| **주제** | 단원 |\n|---|---|\n| A | B |\n\n끝";
+    text.setString(&NSString::from_str(source));
+    text.setSelectedRange(NSRange::new(0, 0));
+    text.scrollPoint(NSPoint::ZERO);
+    window.makeFirstResponder(Some(text));
+    editor::style(text);
+    let controls = cells(text);
+    controls[0].selectText(None);
+    editor::style_if_changed(text, None);
+    window.makeFirstResponder(Some(text));
+    assert!(!editor::table_cells_need_layout(text), "reading a cell requested another layout");
+    editor::style(text);
+    assert!(!editor::table_cells_need_layout(text), "reading a cell left an idle layout request");
+    assert_eq!(cells(text)[0].stringValue().to_string(), "주제");
+    assert_eq!(text.string().to_string(), source);
+    let tab = |index: usize, backwards: bool| {
+        let field = cells(text)[index].currentEditor().expect("no field editor");
+        let cmd = if backwards { objc2::sel!(insertBacktab:) } else { objc2::sel!(insertTab:) };
+        let _: () = msg_send![&*field, doCommandBySelector:cmd];
+    };
+    cells(text)[2].selectText(None);
+    tab(2, false);
+    tab(3, true);
+    tab(2, false);
+    let field = cells(text)[3].currentEditor().unwrap();
+    let _: () = msg_send![&*field, insertText:&*NSString::from_str("한글😀"), replacementRange:NSRange::new(0, 1)];
+    tab(3, false);
+    let next = cells(text);
+    assert_eq!(next.len(), 6);
+    assert!(next[4].currentEditor().is_some());
+    window.makeFirstResponder(Some(text));
+    assert!(text.string().to_string().contains("한글😀"));
+    assert!(text.string().to_string().ends_with("\n\n끝"));
+}
+
 fn main() {
     unsafe {
         let mtm = MainThreadMarker::new().unwrap();
@@ -257,6 +340,8 @@ fn main() {
         let allocated = SmokeWindow::alloc(mtm);
         let window: Retained<SmokeWindow> = msg_send![allocated, initWithContentRect:frame styleMask:NSWindowStyleMask::Titled backing:NSBackingStoreType::Buffered defer:false];
         window.setContentView(Some(&scroll));
+        check_deferred_table_layout(&text, &window);
+        check_tab_sequence(&text, &window);
         check_after_table_caret(&text, &window);
         check_block_clicks(&text, &window);
         // Each fixture replaces the document, as the app does when opening another note.
@@ -277,6 +362,7 @@ fn main() {
         // Commit one cell without reserializing the header or separator row.
         controls[2].setStringValue(&NSString::from_str("수정 | 한글"));
         let _: () = msg_send![&*controls[2], commitCell:std::ptr::null::<AnyObject>()];
+        assert!(editor::table_cells_need_layout(&text), "a cell commit must refresh the grid");
         let expected = original.replace("| 한글 |", "| 수정 \\| 한글 |");
         assert_eq!(text.string().to_string(), expected);
         assert_eq!(cells(&text).len(), 4);

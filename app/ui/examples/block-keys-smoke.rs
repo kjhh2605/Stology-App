@@ -7,6 +7,8 @@
 //! routing of the running app, a real input method, or what the caret and
 //! the selection look like on screen. `STOLOGY_BLOCK_KEYS_CAPTURE=<dir>`
 //! writes pictures of the selection for a look by eye.
+//! `STOLOGY_BLOCK_BENCH=1` runs only the warm event timings in a 3,000-line
+//! note, excluding drawing and the pasteboard. Use `--release` for comparisons.
 #[path = "../src/theme.rs"]
 mod theme;
 #[path = "../src/editor.rs"]
@@ -185,10 +187,10 @@ unsafe fn with_board<T>(run: impl FnOnce(&NSPasteboard) -> T) -> T {
     let board = NSPasteboard::generalPasteboard();
     let saved: Vec<_> = board.types().into_iter().flat_map(|types| types.to_vec())
         .filter_map(|kind| board.dataForType(&kind).map(|data| (kind, data))).collect();
-    let result = run(&board);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&board)));
     board.clearContents();
     for (kind, data) in saved { board.setData_forType(Some(&data), &kind); }
-    result
+    result.unwrap_or_else(|err| std::panic::resume_unwind(err))
 }
 unsafe fn copy(text: &NSTextView) {
     let _: () = msg_send![text, copy:std::ptr::null::<objc2::runtime::AnyObject>()];
@@ -206,6 +208,159 @@ const ENTER: (u16, &str) = (36, "\r");
 const TAB: (u16, &str) = (48, "\t");
 const BACKSPACE: (u16, &str) = (51, "\u{7f}");
 
+/// Scroll between mouse events, as when carrying a block or extending a
+/// selection beyond the original viewport. The note has more lines below.
+unsafe fn scrolled_drags(text: &NSTextView, window: &NSWindow, base: &Path) {
+    let lines: Vec<String> = (0..220).map(|i| format!("문단 {i:03}")).collect();
+    let source = lines.join("\n") + "\n";
+    let event = |kind, point| mouse(window, kind, text.convertPoint_toView(point, None));
+    let reveal = |index: usize| {
+        let byte = source.find(&lines[index]).unwrap();
+        text.scrollRangeToVisible(NSRange::new(source[..byte].encode_utf16().count(), 1));
+        editor::style_if_changed(text, Some(base));
+        // TextKit may initially estimate the height of paragraphs above
+        // the destination. Finish scrolling before the next mouse event.
+        let mut rect = rect_at(text, window, &lines[index]);
+        for _ in 0..4 {
+            let top = (rect.origin.y - 250.).max(0.);
+            text.scrollPoint(NSPoint::new(0., top));
+            editor::style_if_changed(text, Some(base));
+            let next = rect_at(text, window, &lines[index]);
+            if next == rect { break; }
+            rect = next;
+        }
+        let visible = text.visibleRect();
+        assert!(rect.origin.y >= visible.origin.y && rect.origin.y + rect.size.height < visible.origin.y + visible.size.height);
+        NSPoint::new(8., rect.origin.y + 5.)
+    };
+    show(text, base, &source);
+    let start = reveal(2);
+    let handle = handle_at(text, window, NSPoint::new(60., start.y));
+    handle.mouseDown(&event(NSEventType::LeftMouseDown, mid(handle.frame())));
+    handle.mouseDragged(&event(NSEventType::LeftMouseDragged, NSPoint::new(40., start.y + 12.)));
+    let end = reveal(120);
+    assert!(text.visibleRect().origin.y > start.y);
+    handle.mouseDragged(&event(NSEventType::LeftMouseDragged, end));
+    handle.mouseUp(&event(NSEventType::LeftMouseUp, end));
+    let moved = text.string().to_string();
+    let mut expected = lines.clone();
+    let from = expected.remove(2);
+    expected.insert(119, from);
+    assert_eq!(moved.lines().position(|line| line == lines[2]), Some(119), "drop at the previewed line");
+    assert_eq!(moved, expected.join("\n") + "\n");
+    undo(text, base);
+    assert_eq!(text.string().to_string(), source);
+
+    for (from, to) in [(2, 120), (120, 2)] {
+        show(text, base, &source);
+        let start = reveal(from);
+        text.mouseDown(&event(NSEventType::LeftMouseDown, start));
+        text.mouseDragged(&event(NSEventType::LeftMouseDragged, NSPoint::new(14., start.y + 1.)));
+        let end = reveal(to);
+        text.mouseDragged(&event(NSEventType::LeftMouseDragged, end));
+        text.mouseUp(&event(NSEventType::LeftMouseUp, end));
+        assert_eq!(picked(text), lines[2..=120], "select continuously during a scroll from {from} to {to}");
+        assert_eq!(text.string().to_string(), source);
+    }
+    select_all(text);
+    key(text, window, DOWN.0, DOWN.1);
+    assert_eq!(picked(text), [lines.last().unwrap().as_str()]);
+    assert!(text.visibleRect().origin.y > 1_000., "↓ follows the selected last block");
+    let last = rect_at(text, window, lines.last().unwrap());
+    let visible = text.visibleRect();
+    assert!(last.origin.y >= visible.origin.y && last.origin.y + last.size.height <= visible.origin.y + visible.size.height,
+        "the selection must be on screen: {last:?}, {visible:?}");
+}
+
+/// Menu navigation stays inside the note even in a short window.
+unsafe fn slash_menu(text: &NSTextView, window: &NSWindow, base: &Path) {
+    let menu = || text.subviews().into_iter()
+        .find(|v| v.isKindOfClass(class!(StologySlashMenu)) && !v.isHidden())
+        .expect("slash menu");
+    let original = window.contentView().unwrap().frame().size;
+    window.setContentSize(NSSize::new(original.width, 235.));
+    show(text, base, "");
+    insert(text, "/");
+    let visible = text.visibleRect();
+    let frame = menu().frame();
+    assert!(frame.origin.y >= visible.origin.y && frame.origin.y + frame.size.height <= visible.origin.y + visible.size.height,
+        "the menu fits the visible note: {frame:?}, {visible:?}");
+    key(text, window, UP.0, UP.1);
+    capture(&text.enclosingScrollView().unwrap(), "short-menu");
+    key(text, window, ENTER.0, ENTER.1);
+    assert_eq!(text.string().to_string(), "---\n", "wrapped selection reaches the last command");
+    window.setContentSize(original);
+    show(text, base, "");
+    insert(text, "/");
+    key(text, window, ENTER.0, ENTER.1);
+    assert_eq!(text.string().to_string(), "# ", "a new menu starts on the first row");
+    show(text, base, "");
+    insert(text, "/");
+    let view = menu();
+    let point = view.convertPoint_toView(NSPoint::new(40., 5. + 28. * 2.5), None);
+    view.mouseMoved(&mouse(window, NSEventType::MouseMoved, point));
+    key(text, window, ENTER.0, ENTER.1);
+    assert_eq!(text.string().to_string(), "### ", "pointer and keyboard agree on the highlighted row");
+
+    // In a narrow note all seven formatting buttons fit, including after
+    // the same selection is resized. The panel never covers those words.
+    show(text, base, "오늘의 복습");
+    text.setSelectedRange(NSRange::new(4, 2));
+    for width in [200., original.width] {
+        window.setContentSize(NSSize::new(width, original.height));
+        window.contentView().unwrap().layoutSubtreeIfNeeded();
+        let visible = text.visibleRect();
+        let bar = text.subviews().into_iter().find(|v| v.isKindOfClass(class!(StologyFormatBar)) && !v.isHidden()).unwrap();
+        let frame = bar.frame();
+        let line = rect_at(text, window, "복습");
+        assert!(frame.origin.x >= visible.origin.x && frame.origin.x + frame.size.width <= visible.origin.x + visible.size.width,
+            "format bar fits the narrow pane: {frame:?} in {visible:?}");
+        assert!(frame.origin.y >= line.origin.y + line.size.height || frame.origin.y + frame.size.height <= line.origin.y);
+        let buttons: Vec<_> = bar.subviews().into_iter().filter_map(|v| v.downcast::<NSButton>().ok()).collect();
+        assert_eq!(buttons.len(), 7);
+        assert!(buttons.iter().all(|b| b.frame().origin.x + b.frame().size.width <= frame.size.width));
+        if width == 200. { capture(&text.enclosingScrollView().unwrap(), "narrow-format"); }
+    }
+}
+
+unsafe fn benchmark_blocks(text: &NSTextView, window: &NSWindow, base: &Path) {
+    let lines: Vec<String> = (0..3_000).map(|i| format!("복습 문단 {i:04} 여러 줄을 선택하고 이동하는 노트")).collect();
+    let source = lines.join("\n") + "\n";
+    show(text, base, &source);
+    place(text, "문단 0000");
+    let point = NSPoint::new(56., rect_at(text, window, "문단 0000").origin.y + 4.);
+    let handle = handle_at(text, window, point);
+    let bench = |label: &str, run: &dyn Fn()| {
+        let mut times = Vec::new();
+        for i in 0..14 {
+            objc2::rc::autoreleasepool(|_| {
+                let start = std::time::Instant::now();
+                run();
+                let elapsed = start.elapsed().as_secs_f64() * 1_000.;
+                if i >= 3 { times.push(elapsed); }
+            });
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{label}: {:.3} ms median, {:.3} ms max", times[5], times[10]);
+    };
+    bench("Handle click", &|| drag(&handle, text, window, mid(handle.frame()), &[]));
+    assert_eq!(picked(text), [lines[0].as_str()]);
+    bench("Select all 3,000 blocks", &|| select_all(text));
+    assert_eq!(editor::selected_block_count(text), lines.len());
+    key(text, window, ESC.0, ESC.1);
+    place(text, "문단 0000");
+    key(text, window, ESC.0, ESC.1);
+    let extend = |key| key_with(text, window, key, NSEventModifierFlags::Shift);
+    bench("Extend by five blocks and shrink back", &|| {
+        for _ in 0..5 { extend(DOWN); }
+        for _ in 0..5 { extend(UP); }
+    });
+    assert_eq!(picked(text), [lines[0].as_str()]);
+    assert_eq!(text.string().to_string(), source);
+    assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(PANICS.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 fn main() {
     unsafe {
         let report = std::panic::take_hook();
@@ -214,7 +369,9 @@ fn main() {
             report(info);
         }));
         let mtm = MainThreadMarker::new().unwrap();
-        let _app = NSApplication::sharedApplication(mtm);
+        let app = NSApplication::sharedApplication(mtm);
+        // Match the note window, including on a Mac using Dark Mode.
+        app.setAppearance(NSAppearance::appearanceNamed(NSAppearanceNameAqua).as_deref());
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 700.));
         let (scroll, text) = editor::make_editor(frame);
         let window = NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -226,8 +383,13 @@ fn main() {
         window.setContentView(Some(&scroll));
         window.makeFirstResponder(Some(&text));
         let base = tempfile::tempdir().unwrap();
+        if std::env::var_os("STOLOGY_BLOCK_BENCH").is_some() {
+            return benchmark_blocks(&text, &window, base.path());
+        }
         std::fs::write(base.path().join("a.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><rect width="200" height="120" fill="#6556D9"/></svg>"##).unwrap();
         let none = NSEventModifierFlags::empty();
+        scrolled_drags(&text, &window, base.path());
+        slash_menu(&text, &window, base.path());
         let command = NSEventModifierFlags::Command;
         let shift = NSEventModifierFlags::Shift;
         let press = |key: (u16, &str), flags: NSEventModifierFlags| chord(&text, &window, key.0, key.1, flags);
@@ -447,6 +609,13 @@ fn main() {
         let column = format!("위 문단\n{}\n\n옆 하나\n옆 둘\n아래 문단\n", image(2));
         show(&text, base.path(), &column);
         place(&text, "옆 하나");
+        press(ESC, none);
+        insert(&text, "새 줄");
+        assert_eq!(text.string().to_string(), column.replace("옆 하나", "새 줄"), "replacement stays in the original column");
+        undo(&text, base.path());
+        assert_eq!(text.string().to_string(), column);
+        show(&text, base.path(), &column);
+        place(&text, "옆 하나");
         press(DOWN, command | shift);
         assert_eq!(text.string().to_string(), format!("위 문단\n{}\n\n옆 둘\n옆 하나\n아래 문단\n", image(2)), "a side line steps inside its column");
         assert_eq!(before_caret(&text), "옆");
@@ -476,6 +645,30 @@ fn main() {
         undo(&text, base.path());
         assert_eq!(text.string().to_string(), note);
 
+        // A line must not disappear inside the unfinished code below it.
+        let open = "앞 문단\n이동할 줄\n```rs\nlet a = 1;\n";
+        show(&text, base.path(), open);
+        place(&text, "이동할 줄");
+        press(DOWN, command | shift);
+        assert_eq!(text.string().to_string(), open);
+        let handle = handle_at(&text, &window, mid(rect_at(&text, &window, "이동할 줄")));
+        let beyond = rect_at(&text, &window, "let a").origin.y + 100.;
+        drag(&handle, &text, &window, mid(handle.frame()), &[NSPoint::new(40., beyond)]);
+        assert_eq!(text.string().to_string(), open);
+
+        // Empty pasteboards and unknown data cannot erase a block selection.
+        show(&text, base.path(), note);
+        place(&text, "첫 문단");
+        press(ESC, none);
+        with_board(|board| {
+            board.clearContents();
+            paste(&text);
+            board.setString_forType(&NSString::from_str(""), NSPasteboardTypeString);
+            paste(&text);
+        });
+        assert_eq!(text.string().to_string(), note);
+        assert_eq!(picked(&text), ["첫 문단입니다."]);
+
         // Copied blocks come back as blocks: below the block the caret is
         // in, not in the middle of its line.
         show(&text, base.path(), note);
@@ -494,6 +687,21 @@ fn main() {
             press(ESC, none);
             paste(&text);
             assert!(text.string().to_string().starts_with("# 제목\n- 항목 하나\n  - 하위 항목\n- 항목 하나\n  - 하위 항목\n- 항목 둘\n"), "paste replaces the selected block: {:?}", text.string().to_string());
+            let crlf = "위\r\n\r\n아래\r\n";
+            show(&text, base.path(), crlf);
+            text.setSelectedRange(NSRange::new("위\r\n".encode_utf16().count(), 0));
+            paste(&text);
+            assert_eq!(text.string().to_string(), "위\r\n- 항목 하나\r\n  - 하위 항목\r\n아래\r\n");
+            undo(&text, base.path());
+            assert_eq!(text.string().to_string(), crlf);
+            // A quoted fence cannot capture a paste in the prose below.
+            for quote in ["> ~~~rust\n> 코드\n> ~~~", "> ~~~\n> 인용 안에서 끝"] {
+                let source = format!("{quote}\n\n일반 문단\n");
+                show(&text, base.path(), &source);
+                place(&text, "일반");
+                paste(&text);
+                assert_eq!(text.string().to_string(), format!("{source}- 항목 하나\n  - 하위 항목\n"));
+            }
         });
         // Text from elsewhere over selected blocks replaces them too.
         show(&text, base.path(), note);
@@ -520,7 +728,10 @@ fn main() {
             let _: () = msg_send![&*handle, mouseDown:&*event(NSEventType::LeftMouseDown)];
             let _: () = msg_send![&*handle, mouseUp:&*event(NSEventType::LeftMouseUp)];
         };
+        text.setSelectedRange(NSRange::new(2, 2));
         click_handle("첫 문단", none);
+        assert_eq!(selection(&text).1, 0, "the handle takes the selection away from selected words");
+        assert!(text.subviews().iter().all(|v| !v.isKindOfClass(class!(StologyFormatBar)) || v.isHidden()));
         assert_eq!(picked(&text), ["첫 문단입니다."]);
         click_handle("인용", shift);
         assert_eq!(picked(&text), ["첫 문단입니다.", "- 항목 하나", "  - 하위 항목", "- 항목 둘", "> 인용"], "Shift-click selects through to the clicked block");

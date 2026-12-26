@@ -176,12 +176,45 @@ pub fn set_web_link_opener(text: &NSTextView, open: fn(&NSURL) -> bool) {
 
 const LINK_BOX_SIZE: NSSize = NSSize { width: 348.0, height: 34.0 };
 
+/// The address stays editable in a narrow split view. Use the space
+/// above the line when the box would fall below the viewport.
+fn link_box_frame(visible: NSRect, line: NSRect) -> NSRect {
+    let width = LINK_BOX_SIZE.width.min((visible.size.width - 12.0).max(160.0));
+    let height = LINK_BOX_SIZE.height;
+    let left = visible.origin.x + 6.0;
+    let right = visible.origin.x + visible.size.width - 6.0;
+    let x = line.origin.x.min(right - width).max(left);
+    let below = line.origin.y + line.size.height + 4.0;
+    let above = line.origin.y - height - 4.0;
+    let y = if below + height > visible.origin.y + visible.size.height && above >= visible.origin.y {
+        above
+    } else {
+        below
+    };
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+#[test]
+fn address_field_and_buttons_fit_next_to_the_caret() {
+    for width in [240.0, 360.0, 760.0] {
+        let area = NSRect::new(NSPoint::new(0., 640.), NSSize::new(width, 300.));
+        for y in [640., 730., 920.] {
+            let line = NSRect::new(NSPoint::new(width - 32., y), NSSize::new(1., 18.));
+            let frame = link_box_frame(area, line);
+            assert!(frame.origin.x >= 0. && frame.origin.x + frame.size.width <= width);
+            assert!(frame.origin.y >= 640. && frame.origin.y + frame.size.height <= 940.);
+            assert!(frame.origin.y >= y + 18. || frame.origin.y + frame.size.height <= y);
+        }
+    }
+}
+
 struct LinkBoxState {
     text: Weak<NSTextView>,
     /// The link shown, and the fingerprint of the note it was read from.
     link: RefCell<Option<(u64, LinkSource)>>,
     field: Retained<NSTextField>,
     open: Retained<NSButton>,
+    remove: Retained<NSButton>,
 }
 
 define_class!(
@@ -256,6 +289,7 @@ impl LinkBox {
             link: RefCell::new(None),
             field: field.clone(),
             open: open.clone(),
+            remove: remove.clone(),
         });
         let view: Retained<Self> = msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), LINK_BOX_SIZE)];
         let delegate: &AnyObject = &view;
@@ -291,12 +325,18 @@ impl LinkBox {
         !self.isHidden() && self.ivars().field.currentEditor().is_some()
     }
 
-    unsafe fn show(&self, mark: u64, source: &str, link: LinkSource, origin: NSPoint) {
+    unsafe fn show(&self, mark: u64, source: &str, link: LinkSource, frame: NSRect) {
         let address = Self::shown(source, &link);
         self.ivars().field.setStringValue(&NSString::from_str(&address));
         self.ivars().open.setEnabled(opens(&link.destination));
         *self.ivars().link.borrow_mut() = Some((mark, link));
-        self.setFrameOrigin(origin);
+        let width = frame.size.width;
+        if self.frame().size.width != width {
+            self.ivars().field.setFrameSize(NSSize::new((width - 132.0).max(1.0), 20.0));
+            self.ivars().open.setFrameOrigin(NSPoint::new(width - 116.0, 5.0));
+            self.ivars().remove.setFrameOrigin(NSPoint::new(width - 60.0, 5.0));
+        }
+        self.setFrame(frame);
         self.setHidden(false);
     }
 
@@ -411,7 +451,10 @@ impl MarkdownEditor {
         if selection.length != 0 {
             return None;
         }
-        if self.ivars().links.borrow().2.is_empty() {
+        if self.ivars().selected_image.get().is_some()
+            || !self.ivars().selected_blocks.borrow().1.is_empty()
+            || self.ivars().links.borrow().2.is_empty()
+        {
             return None;
         }
         let model = self.document_model();
@@ -443,17 +486,17 @@ impl MarkdownEditor {
             return;
         };
         let Some(window) = self.window() else { return };
-        // Under the first line of the link, starting where its text starts.
-        let first = utf16_range(&source, link.label.start..link.label.start);
-        let screen: NSRect = msg_send![self, firstRectForCharacterRange: NSRange::new(first.location, 0), actualRange: std::ptr::null_mut::<NSRange>()];
+        // Anchor to the line being edited, including wrapped labels.
+        let caret: NSRange = msg_send![self, selectedRange];
+        let screen: NSRect = msg_send![self, firstRectForCharacterRange: caret, actualRange: std::ptr::null_mut::<NSRange>()];
         if screen.size.height <= 0.0 {
             return;
         }
         let line = self.convertRect_fromView(window.convertRectFromScreen(screen), None);
-        let room = self.bounds().size.width - EDITOR_INSET - LINK_BOX_SIZE.width;
-        let origin = NSPoint::new(line.origin.x.min(room).max(EDITOR_INSET), line.origin.y + line.size.height + 4.0);
+        let visible = self.visibleRect();
+        let frame = link_box_frame(visible, line);
         let link_box = existing.unwrap_or_else(|| LinkBox::new(self));
-        link_box.show(mark, &source, link, origin);
+        link_box.show(mark, &source, link, frame);
         // Tables and pictures are put back on every pass: the box goes on top.
         self.addSubview(&link_box);
     }

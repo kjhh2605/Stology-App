@@ -81,7 +81,8 @@ define_class!(
                 let select_all = start == 0 && length >= field.stringValue().length() as isize;
                 self.setStringValue(&NSString::from_str(&raw));
                 field.ivars().editing_markdown.set(true);
-                field.ivars().needs_layout.set(true);
+                // End-edit and Escape restore the styled cell. Only a
+                // committed change requires another layout of the note.
                 if select_all {length = raw.encode_utf16().count() as isize;}
             }
             let _:() = msg_send![super(self),selectWithFrame:frame,inView:view,editor:editor,delegate:delegate,start:start,length:length];
@@ -121,8 +122,9 @@ impl InlineTable {
             let (r, c) = cell.position();
             let selected = (a.0.min(b.0)..=a.0.max(b.0)).contains(&r)
                 && (a.1.min(b.1)..=a.1.max(b.1)).contains(&c);
-            cell.ivars().selected.set(selected);
-            cell.setBackgroundColor(Some(&crate::theme::table_cell_bg(r == 0, selected)));
+            if cell.ivars().selected.replace(selected) != selected {
+                cell.setBackgroundColor(Some(&crate::theme::table_cell_bg(r == 0, selected)));
+            }
         }
     }
 }
@@ -152,6 +154,7 @@ unsafe fn track_grid_selection(cell: &TableCell) {
     }
     let anchor = cell.position();
     view.select(anchor, anchor);
+    let mut last = anchor;
     let cells = view.cells();
     while let Some(event) =
         window.nextEventMatchingMask(NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp)
@@ -164,7 +167,10 @@ unsafe fn track_grid_selection(cell: &TableCell) {
                 && p.x < f.origin.x + f.size.width
                 && p.y < f.origin.y + f.size.height
         }) {
-            view.select(anchor, end.position());
+            if end.position() != last {
+                last = end.position();
+                view.select(anchor, last);
+            }
         }
         if event.r#type() == NSEventType::LeftMouseUp {
             break;
@@ -193,14 +199,17 @@ unsafe fn move_grid_selection(view: &InlineTable, key: u16) -> bool {
 }
 
 /// The table a grid shows, read from the note as it is now.
-unsafe fn grid_spec(view: &InlineTable) -> Option<(Retained<NSTextView>, String, InlineTableSpec)> {
+unsafe fn grid_spec(view: &InlineTable) -> Option<(Retained<NSTextView>, std::sync::Arc<String>, InlineTableSpec)> {
     let text = view.ivars().text.load()?;
-    with_text_model(&text, |source| {
-        let spec = table_previews(source)
-            .into_iter()
-            .find(|t| utf16_range(source, t.bytes.clone()) == view.ivars().range.get())?;
-        Some((text.clone(), source.to_owned(), spec))
-    })
+    let model = match text.downcast_ref::<MarkdownEditor>() {
+        Some(editor) => editor.document_model(),
+        None => DocumentModel::new_ephemeral(&copy_text_utf8(&text)),
+    };
+    let range = view.ivars().range.get();
+    let spec = model.ast().tables.iter()
+        .find(|t| model.offsets.utf16_range(t.bytes.clone()) == range)?
+        .clone();
+    Some((text, model.source.clone(), spec))
 }
 
 /// Keys while cells are selected. Arrows and Tab move, typing opens the cell,
@@ -380,8 +389,7 @@ unsafe fn copy_grid_cells(view: &InlineTable) -> bool {
     }
     let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
-    pasteboard.setString_forType(&NSString::from_str(&copied), NSPasteboardTypeString);
-    true
+    pasteboard.setString_forType(&NSString::from_str(&copied), NSPasteboardTypeString)
 }
 
 /// Paste text over the selected cells.
@@ -389,32 +397,36 @@ unsafe fn paste_grid_cells(view: &InlineTable) {
     let Some(pasted) = NSPasteboard::generalPasteboard().stringForType(NSPasteboardTypeString) else {
         return;
     };
-    let selected = view
-        .cells()
-        .iter()
+    let cells = view.cells();
+    let Some(last) = cells.last() else { return };
+    let (row, column) = last.position();
+    let selected = cells.iter()
         .filter(|cell| cell.ivars().selected.get())
         .map(|cell| cell.position())
         .collect();
-    write_grid_cells(view, pasted_grid_cells(&pasted.to_string(), selected));
+    write_grid_cells(view, pasted_grid_cells(&pasted.to_string(), selected, (row + 1, column + 1)));
 }
 
 /// Where pasted text goes. Tab-separated rows from a spreadsheet fill the
 /// cells to the right of and below the first selected one; other text goes
 /// into every selected cell.
-fn pasted_grid_cells(pasted: &str, selected: Vec<(usize, usize)>) -> Vec<((usize, usize), String)> {
+fn pasted_grid_cells(pasted: &str, selected: Vec<(usize, usize)>, (rows, columns): (usize, usize)) -> Vec<((usize, usize), String)> {
     let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
     let pasted = pasted.trim_end_matches('\n');
     let Some(&(top, left)) = selected.first() else {
         return Vec::new();
     };
     if !pasted.contains('\t') {
-        return selected.into_iter().map(|at| (at, escaped_table_cell(pasted))).collect();
+        let value = escaped_table_cell(pasted);
+        return selected.into_iter().map(|at| (at, value.clone())).collect();
     }
     pasted
         .split('\n')
+        .take(rows.saturating_sub(top))
         .enumerate()
         .flat_map(|(r, line)| {
             line.split('\t')
+                .take(columns.saturating_sub(left))
                 .enumerate()
                 .map(move |(c, value)| ((top + r, left + c), escaped_table_cell(value)))
         })
@@ -424,14 +436,18 @@ fn pasted_grid_cells(pasted: &str, selected: Vec<(usize, usize)>) -> Vec<((usize
 #[test]
 fn pasted_text_fills_cells_from_the_first_selected_one() {
     assert_eq!(
-        pasted_grid_cells("가\t나|다\r\n1\t2\n", vec![(1, 0), (1, 1)]),
+        pasted_grid_cells("가\t나|다\r\n1\t2\n", vec![(1, 0), (1, 1)], (3, 2)),
         vec![((1, 0), "가".into()), ((1, 1), "나\\|다".into()), ((2, 0), "1".into()), ((2, 1), "2".into())],
     );
     assert_eq!(
-        pasted_grid_cells("첫 줄\n둘째 줄", vec![(0, 1), (2, 1)]),
+        pasted_grid_cells("첫 줄\n둘째 줄", vec![(0, 1), (2, 1)], (3, 2)),
         vec![((0, 1), "첫 줄<br>둘째 줄".into()), ((2, 1), "첫 줄<br>둘째 줄".into())],
     );
-    assert!(pasted_grid_cells("값", Vec::new()).is_empty());
+    assert!(pasted_grid_cells("값", Vec::new(), (2, 2)).is_empty());
+    assert_eq!(
+        pasted_grid_cells("하나\t둘\n셋\t넷", vec![(1, 1)], (2, 2)),
+        vec![((1, 1), "하나".into())],
+    );
 }
 
 /// Write new source into some cells as one undo step. Cells the table does
@@ -605,17 +621,11 @@ unsafe fn grid_menu(cell: &TableCell, event: &NSEvent) {
         menu.addItem(&item);
     }
     // Where the whole table sits in its row.
-    let current = view.ivars().text.load().and_then(|t| {
-        with_text_model(&t, |source| {
-            table_previews(source)
-                .into_iter()
-                .find(|tbl| utf16_range(source, tbl.bytes.clone()) == view.ivars().range.get())
-                .map(|tbl| tbl.placement())
-        })
-    });
+    let spec = grid_spec(&view);
+    let current = spec.as_ref().map(|(_, _, spec)| spec.placement());
     // Rows and columns, from the cell the menu was opened on.
     let (row, column) = cell.position();
-    let (rows, columns) = grid_spec(&view).map_or((1, 1), |(_, _, spec)| {
+    let (rows, columns) = spec.map_or((1, 1), |(_, _, spec)| {
         (spec.rows.len(), spec.rows.iter().map(Vec::len).max().unwrap_or(1))
     });
     menu.setAutoenablesItems(false);

@@ -22,17 +22,26 @@ impl MarkdownEditor {
             source.get(link.bytes.end..).is_some_and(|tail| tail.trim().is_empty())
                 && standalone(source, &link.bytes)
         }) {
-            return true;
+            // The editor hides only resolved pictures. Its structure includes
+            // offscreen pictures even before their views have been created.
+            if !self.structure_now_in(&model).is_some_and(|structure| structure.ends_hidden(source)) {
+                return false;
+            }
+            // A picture can disappear since the last edit. Reveal its link
+            // before AppKit moves the caret, without writing into the note.
+            let missing = self.ivars().image_layout.borrow().last().is_some_and(|image| {
+                image.ordinal + 1 == ast.images.len() && !image.file.path.is_file()
+            });
+            if missing {
+                invalidate_presentation(self);
+                style_with_base(self, None);
+            }
+            return !missing;
         }
         self.subviews().iter().any(|view| {
             if let Some(table) = view.downcast_ref::<InlineTable>() {
                 let range = table.ivars().range.get();
                 return range.location + range.length == model.source_utf16_len;
-            }
-            if let Some(image) = view.downcast_ref::<InlineImage>() {
-                let link = image.ivars().link.borrow();
-                return source.get(link.bytes.end..).is_some_and(|tail| tail.trim().is_empty())
-                    && standalone(source, &link.bytes);
             }
             false
         })

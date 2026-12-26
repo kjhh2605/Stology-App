@@ -78,7 +78,8 @@ impl MarkdownEditor {
     /// The block the selection began at and the one it was last taken to.
     /// A selection made with the pointer runs from its first block to its last.
     fn block_span(&self, note: &[note_blocks::Block], selected: &[usize]) -> (usize, usize) {
-        let at = |byte: usize| note.iter().position(|block| block.bytes.start == byte).filter(|index| selected.contains(index));
+        let at = |byte: usize| note.binary_search_by_key(&byte, |block| block.bytes.start).ok()
+            .filter(|index| selected.binary_search(index).is_ok());
         self.ivars().block_span.get()
             .and_then(|(anchor, head)| Some((at(anchor)?, at(head)?)))
             .unwrap_or((selected[0], selected[selected.len() - 1]))
@@ -94,13 +95,31 @@ impl MarkdownEditor {
     }
 
     unsafe fn reveal_block(&self, index: usize) {
-        let (_, boxes) = self.measured_blocks();
-        if let Some(outline) = boxes.get(index).copied().flatten() {
-            let rect = outline.rect;
+        let reveal = |rect: NSRect| {
             self.scrollRectToVisible(NSRect::new(
                 NSPoint::new(rect.origin.x, rect.origin.y - 12.0),
                 NSSize::new(1.0, rect.size.height + 24.0),
             ));
+        };
+        if let Some(outline) = self.with_measured_blocks(|_, boxes| boxes.get(index).copied().flatten()) {
+            return reveal(outline.rect);
+        }
+        // A long selection can collapse to an unmeasured paragraph. The
+        // first scroll replaces estimated paragraph heights with actual
+        // heights, so let the document grow and correct the position once.
+        let model = self.document_model();
+        let ast = model.ast();
+        let Some(block) = ast.blocks.get(index) else { return };
+        let at = model.offsets.utf16_offset(block.bytes.start);
+        let Some(manager) = self.textLayoutManager() else { return };
+        let Some(content) = manager.textContentManager() else { return };
+        ensure_utf16_range_layout(&manager, &content, NSRange::new(at, 1));
+        for _ in 0..2 {
+            let Some(rect) = layout_fragment_rect(self, at) else { break };
+            if rect.origin.y + rect.size.height > self.frame().size.height {
+                self.setFrameSize(self.frame().size);
+            }
+            reveal(rect);
         }
     }
 
@@ -131,17 +150,16 @@ impl MarkdownEditor {
         if !self.blocks_usable() {
             return false;
         }
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let touched = self.caret_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let touched = self.caret_blocks(source, note);
         let (Some(first), Some(last)) = (touched.first().copied(), touched.last().copied()) else {
             return false;
         };
-        let selection: NSRange = msg_send![self, selectedRange];
-        if selection.length > 0 {
-            self.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
-        }
-        self.select_block_span(&source, &note, first, last);
+        self.select_block_span(source, note, first, last);
         true
     }
 
@@ -151,16 +169,15 @@ impl MarkdownEditor {
         if !self.blocks_usable() {
             return false;
         }
-        let source = self.string().to_string();
-        let note = note_structure(&source);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
         if note.is_empty() {
             return false;
         }
-        let selection: NSRange = msg_send![self, selectedRange];
-        if selection.length > 0 || self.selectedRanges().count() > 1 {
-            self.setSelectedRange(NSRange::new(selection.location + selection.length, 0));
-        }
-        self.select_blocks(&source, note.iter().map(|block| block.bytes.clone()).collect());
+        self.select_blocks(source, note.iter().map(|block| block.bytes.clone()).collect());
         self.ivars().block_span.set(Some((note[0].bytes.start, note[note.len() - 1].bytes.start)));
         true
     }
@@ -169,25 +186,34 @@ impl MarkdownEditor {
     /// list item to its first deeper item; several let go of all but the one
     /// at that end. With Shift the selection grows or shrinks from where it began.
     unsafe fn step_block_selection(&self, down: bool, extend: bool) {
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let selected = self.selected_blocks(source, note);
         let (Some(first), Some(last)) = (selected.first().copied(), selected.last().copied()) else { return };
-        let (anchor, head) = self.block_span(&note, &selected);
+        let (anchor, head) = self.block_span(note, &selected);
         if !extend {
-            let one = selected == note_blocks::subtree(&note, first).collect::<Vec<_>>();
+            let one = selected.iter().copied().eq(note_blocks::subtree(note, first));
             let to = match (one, down) {
                 (true, true) => (first + 1).min(note.len() - 1),
                 (true, false) => first.saturating_sub(1),
                 // The last block, as the list item that holds it when that is selected too.
-                (false, true) => selected.iter().copied().find(|index| note_blocks::subtree(&note, *index).contains(&last)).unwrap_or(last),
+                (false, true) => selected.iter().copied().find(|index| note_blocks::subtree(note, *index).contains(&last)).unwrap_or(last),
                 (false, false) => first,
             };
-            return self.select_block_span(&source, &note, to, to);
+            return self.select_block_span(source, note, to, to);
         }
         // A step that selects the same blocks, into the deeper items of an
         // item already taken, is passed over.
-        let current = note_blocks::span(&note, anchor, head);
+        let current = note_blocks::span(note, anchor, head);
+        if down && head >= anchor {
+            if current.end < note.len() {
+                self.select_block_span(source, note, anchor, current.end);
+            }
+            return;
+        }
         let mut next = head;
         loop {
             next = match down {
@@ -195,8 +221,8 @@ impl MarkdownEditor {
                 false if next > 0 => next - 1,
                 _ => return,
             };
-            if note_blocks::span(&note, anchor, next) != current {
-                return self.select_block_span(&source, &note, anchor, next);
+            if note_blocks::span(note, anchor, next) != current {
+                return self.select_block_span(source, note, anchor, next);
             }
         }
     }
@@ -204,13 +230,16 @@ impl MarkdownEditor {
     /// ← and → let go of the blocks and leave the caret at that end of them,
     /// as they do with selected text.
     unsafe fn leave_block_selection(&self, end: bool) {
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
-        let ranges = block_text_ranges(&source, &note, &selected);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let selected = self.selected_blocks(source, note);
+        let ranges = block_text_ranges(source, note, &selected);
         self.clear_block_selection();
         let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return };
-        let at = utf16_range(&source, if end { last.end..last.end } else { first.start..first.start });
+        let at = utf16_range(source, if end { last.end..last.end } else { first.start..first.start });
         self.setSelectedRange(at);
         self.scrollRangeToVisible(at);
     }
@@ -220,15 +249,18 @@ impl MarkdownEditor {
     /// cell of a table.
     unsafe fn edit_selected_block(&self) {
         use note_blocks::Kind;
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let selected = self.selected_blocks(source, note);
         let Some(block) = selected.first().map(|index| note[*index].clone()) else { return };
         self.clear_block_selection();
         let at = match block.kind {
             Kind::Table => {
                 let table = self.subviews().into_iter().filter_map(|view| view.downcast::<InlineTable>().ok())
-                    .find(|table| block.bytes.contains(&byte_for_utf16(&source, table.ivars().range.get().location)));
+                    .find(|table| block.bytes.contains(&byte_for_utf16(source, table.ivars().range.get().location)));
                 if let (Some(table), Some(window)) = (table, self.window()) {
                     if window.makeFirstResponder(Some(&table)) {
                         table.select((0, 0), (0, 0));
@@ -238,15 +270,15 @@ impl MarkdownEditor {
                 block.bytes.end
             }
             Kind::Image => {
-                let link = image_edit::markdown::images(&source).into_iter().find(|link| block.bytes.contains(&link.bytes.start));
+                let link = ast.images.iter().find(|link| block.bytes.contains(&link.bytes.start));
                 if let Some(link) = link {
                     image_edit::select_image(self, Some(link.bytes.start));
                     return;
                 }
                 block.bytes.end
             }
-            Kind::Code => code_blocks(&source).into_iter()
-                .find(|code| code.bytes.start == block.bytes.start)
+            Kind::Code => ast.codes.iter()
+                .find(|code| block.bytes.contains(&code.bytes.start))
                 .map_or(block.bytes.end, |code| {
                     let body = source[code.open.end..code.close.start.max(code.open.end)].trim_end_matches(['\r', '\n']);
                     code.open.end + body.len()
@@ -257,7 +289,7 @@ impl MarkdownEditor {
                 block.bytes.start + line.len()
             }
         };
-        let range = utf16_range(&source, at..at);
+        let range = utf16_range(source, at..at);
         self.setSelectedRange(range);
         self.scrollRangeToVisible(range);
     }
@@ -265,21 +297,24 @@ impl MarkdownEditor {
     /// Tab and ⇧Tab over selected blocks move their list items a step in or
     /// out. The same blocks stay selected.
     unsafe fn indent_selected_blocks(&self, outdent: bool) {
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let selected = self.selected_blocks(source, note);
         if selected.is_empty() {
             return;
         }
-        let span = self.block_span(&note, &selected);
+        let span = self.block_span(note, &selected);
         // The last run first, so the offsets before it stay true.
         let mut result = source.clone();
-        for run in block_text_ranges(&source, &note, &written_blocks(&note, &selected)).into_iter().rev() {
+        for run in block_text_ranges(source, note, &written_blocks(note, &selected)).into_iter().rev() {
             if let Some(edit) = markdown_input::indent_selected_lines(&result, run, outdent) {
                 result.replace_range(edit.range, &edit.replacement);
             }
         }
-        if result == source || !commit_source(self, &result, None) {
+        if result == *source || !commit_source(self, &result, None) {
             return;
         }
         let moved = note_structure(&result);
@@ -305,7 +340,14 @@ impl MarkdownEditor {
         if selected.is_empty() {
             return false;
         }
-        let counted = recounted(source, &note, &rows, &selected, None, None);
+        // A replacement leaves one writing line in the original column.
+        // Count only the further lines that actually leave it.
+        let removed = if rows.iter().any(|row| row.side.contains(&selected[0])) {
+            &selected[1..]
+        } else {
+            &selected
+        };
+        let counted = recounted(source, &note, &rows, removed, None, None);
         let (base, blocks) = counted.as_ref().map_or((source.as_str(), &note), |(counted, blocks)| (counted.as_str(), blocks));
         let Some((mut result, _)) = note_blocks::reordered(base, blocks, &selected, None) else {
             return false;
@@ -386,19 +428,25 @@ impl MarkdownEditor {
         if !self.blocks_usable() {
             return;
         }
-        let source = self.string().to_string();
-        let (note, rows) = note_rows(&source);
-        let selected = self.selected_blocks(&source, &note);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let (note, rows) = note_rows(source);
+        let selected = self.selected_blocks(source, &note);
         let writing = selected.is_empty();
-        let chosen = if writing { self.caret_blocks(&source, &note) } else { selected };
+        let chosen = if writing { self.caret_blocks(source, &note) } else { selected };
         let moving = note_blocks::with_subtrees(&note, &chosen);
         let (Some(first), Some(last)) = (moving.first().copied(), moving.last().copied()) else { return };
         // An unclosed fence would swallow whatever is moved below it.
-        if code_blocks(&source).iter().any(|code| code.close.is_empty() && moving.iter().any(|index| note[*index].bytes.contains(&code.bytes.start))) {
+        let open = unclosed_code(&model);
+        if open.is_some_and(|index| moving.binary_search(&index).is_ok()) {
             return notice("닫히지 않은 코드 블록은 옮길 수 없습니다");
         }
         let Some((target, joining)) = note_blocks::step(&note, &rows, &moving, down) else { return };
-        let Some((result, landed)) = moved_blocks(&source, &note, &rows, &moving, Some(target), joining) else { return };
+        if open.is_some_and(|index| index < target) {
+            return notice("코드 블록을 닫은 뒤 그 아래로 옮길 수 있습니다");
+        }
+        let Some((result, landed)) = moved_blocks(source, &note, &rows, &moving, Some(target), joining) else { return };
         // While writing, the caret and the selection go along with their text.
         let kept: Vec<NSRange> = self.selectedRanges().iter().map(|value| value.rangeValue()).collect();
         let from = note[first].bytes.start;
@@ -409,7 +457,7 @@ impl MarkdownEditor {
         }
         if writing && together {
             let shifted = |unit: usize| {
-                let byte = (landed.start + byte_for_utf16(&source, unit).saturating_sub(from)).min(landed.end).min(result.len());
+                let byte = (landed.start + byte_for_utf16(source, unit).saturating_sub(from)).min(landed.end).min(result.len());
                 utf16_offset(&result, (0..=byte).rev().find(|at| result.is_char_boundary(*at)).unwrap_or(0))
             };
             let values: Vec<_> = kept.iter().map(|range| {
@@ -433,31 +481,34 @@ impl MarkdownEditor {
     /// ⌘B makes them bold, ⌘⌥1 makes them headings.
     unsafe fn format_selected_blocks(&self, event: &NSEvent) -> bool {
         // ⌘K over blocks stays the app's own command.
-        if self.ivars().selected_blocks.borrow().1.is_empty() || event.keyCode() == 40 || !self.blocks_usable() {
+        if self.ivars().selected_blocks.borrow().1.is_empty() {
             return false;
         }
-        let source = self.string().to_string();
-        let note = note_structure(&source);
-        let selected = self.selected_blocks(&source, &note);
-        let ranges = block_text_ranges(&source, &note, &written_blocks(&note, &selected));
+        use NSEventModifierFlags as Flags;
+        let flags = event.modifierFlags();
+        if !flags.contains(Flags::Command) || flags.contains(Flags::Control) || event.keyCode() == 40
+            || (block_format_key(event.keyCode(), flags.contains(Flags::Option), flags.contains(Flags::Shift)).is_none() && inline_format(event).is_none())
+            || !self.blocks_usable() {
+            return false;
+        }
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let ast = model.ast();
+        let note = &*ast.blocks;
+        let selected = self.selected_blocks(source, note);
+        let ranges = block_text_ranges(source, note, &written_blocks(note, &selected));
         if ranges.iter().all(|range| range.is_empty()) {
-            return false;
+            // Never apply a text command at an unrelated, dormant caret.
+            notice("서식을 적용할 글이 없습니다");
+            return true;
         }
-        let kept = (self.ivars().selected_blocks.borrow().clone(), self.ivars().block_span.get(), self.selectedRanges());
         let values: Vec<_> = ranges.into_iter().filter(|range| !range.is_empty())
-            .map(|range| objc2_foundation::NSValue::valueWithRange(utf16_range(&source, range)))
+            .map(|range| objc2_foundation::NSValue::valueWithRange(utf16_range(source, range)))
             .collect();
         self.clear_block_selection();
         self.setSelectedRanges(&objc2_foundation::NSArray::from_retained_slice(&values));
-        if formatting_shortcut(self, event) {
-            return true;
-        }
-        // Not a writing shortcut: the blocks stay selected as they were.
-        self.setSelectedRanges(&kept.2);
-        *self.ivars().selected_blocks.borrow_mut() = kept.0;
-        self.ivars().block_span.set(kept.1);
-        self.refresh_blocks();
-        false
+        formatting_shortcut(self, event)
     }
 
     /// Paste where blocks are concerned. Over selected blocks the clipboard
@@ -469,14 +520,22 @@ impl MarkdownEditor {
         if !self.blocks_usable() {
             return false;
         }
+        let board = NSPasteboard::generalPasteboard();
         if !self.ivars().selected_blocks.borrow().1.is_empty() {
-            self.open_line_for_blocks();
+            // Picture import opens the replacement line only after a
+            // successful save. Empty or unsupported contents change nothing.
+            if image_edit::has_clipboard_image() && image_edit::paste(self) {
+                return true;
+            }
+            if board.stringForType(NSPasteboardTypeString).is_none_or(|s| s.length() == 0)
+                || !self.open_line_for_blocks() {
+                return true;
+            }
         }
         // "그대로 붙여넣기" writes the clipboard at the caret as it is.
         if plain {
             return false;
         }
-        let board = NSPasteboard::generalPasteboard();
         let Some(copied) = board.stringForType(&NSString::from_str(NOTE_BLOCKS_TYPE)).map(|text| text.to_string()) else {
             return false;
         };
@@ -488,14 +547,18 @@ impl MarkdownEditor {
         if selection.length != 0 || self.selectedRanges().count() != 1 {
             return false;
         }
-        let source = self.string().to_string();
-        let caret = byte_for_utf16(&source, selection.location);
+        let model = self.document_model();
+        let _guard = DocumentModelGuard::push(model.clone());
+        let source = &*model.source;
+        let caret = model.offsets.byte_for_utf16(selection.location);
         // Inside code and tables the clipboard is text like any other.
-        if code_blocks(&source).iter().any(|code| code.open.end <= caret && caret <= code.close.start.max(code.open.end) && !code.close.is_empty())
-            || code_blocks(&source).iter().any(|code| code.close.is_empty() && code.open.end <= caret) {
+        if model.ast().codes.iter().any(|code| {
+            code.open.end <= caret && caret <= code.close.start
+                && (caret < code.bytes.end || caret == source.len())
+        }) {
             return false;
         }
-        let (note, rows) = note_rows(&source);
+        let (note, rows) = note_rows(source);
         // A column beside a picture counts its lines: there the clipboard
         // is typed in like any other text, and the count follows.
         if note_blocks::block_at(&note, caret).is_some_and(|index| rows.iter().any(|row| row.side.contains(&index))) {
@@ -505,13 +568,24 @@ impl MarkdownEditor {
         // The line break that ends the last block is the line's own. A blank
         // line a table or a picture carries under it stays with it.
         let body = copied.strip_suffix('\n').map_or(copied.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
+        let normalized;
+        let body = if newline == "\r\n" && body.contains('\n') {
+            normalized = body.replace("\r\n", "\n").replace('\n', newline);
+            normalized.as_str()
+        } else if newline == "\n" && body.contains("\r\n") {
+            normalized = body.replace("\r\n", newline);
+            normalized.as_str()
+        } else {
+            body
+        };
         let shown = body.trim_end_matches(['\r', '\n']).len();
         let line_start = source[..caret].rfind('\n').map_or(0, |at| at + 1);
         let line_end = source[caret..].find('\n').map_or(source.len(), |at| caret + at);
         let mut result = source.clone();
         let end = if source[line_start..line_end].trim().is_empty() {
-            // An empty line is the place itself.
-            result.replace_range(line_start..line_end, body);
+            // Leave the whole existing line break in place, including CR.
+            let end = line_end - usize::from(source[..line_end].ends_with('\r'));
+            result.replace_range(line_start..end, body);
             line_start + shown
         } else {
             let own = note_blocks::block_at(&note, caret).map(|index| note_blocks::subtree(&note, index).end - 1);

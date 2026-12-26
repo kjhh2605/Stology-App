@@ -46,6 +46,8 @@ struct SlashMenuState {
     /// The commands listed, as places in `QUICK_COMMANDS`.
     rows: RefCell<Vec<usize>>,
     chosen: std::cell::Cell<usize>,
+    first: std::cell::Cell<usize>,
+    scroll: std::cell::Cell<f64>,
 }
 
 define_class!(
@@ -58,6 +60,34 @@ define_class!(
     impl SlashMenu {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool { true }
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.addCursorRect_cursor(self.bounds(), &NSCursor::arrowCursor());
+        }
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) { guarded((), || unsafe {
+            if let Some(row) = self.row_at(event) {
+                self.choose(row);
+            }
+        })}
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) { guarded((), || unsafe {
+            let count = self.ivars().rows.borrow().len();
+            let visible = self.visible_rows();
+            if count <= visible {
+                let _: () = msg_send![super(self), scrollWheel:event];
+                return;
+            }
+            let delta = event.scrollingDeltaY() * if event.hasPreciseScrollingDeltas() { 1.0 } else { SLASH_ROW };
+            let pending = self.ivars().scroll.get() - delta;
+            self.ivars().scroll.set(pending % SLASH_ROW);
+            let step = (pending / SLASH_ROW) as isize;
+            let first = self.ivars().first.get().saturating_add_signed(step).min(count - visible);
+            if self.ivars().first.replace(first) != first {
+                self.ivars().chosen.set(self.ivars().chosen.get().clamp(first, first + visible - 1));
+                self.setNeedsDisplay(true);
+            }
+        })}
         #[unsafe(method(drawRect:))]
         fn draw(&self, _dirty: NSRect) { unsafe {
             let panel = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(objc2_foundation::NSInsetRect(self.bounds(), 0.5, 0.5), 8.0, 8.0);
@@ -69,35 +99,67 @@ define_class!(
             let title = NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*crate::font::regular(13.0) as &AnyObject, &*ink() as &AnyObject]);
             let hint_ink = crate::theme::ink_muted();
             let hint = NSDictionary::from_slices(&[NSFontAttributeName, NSForegroundColorAttributeName], &[&*crate::font::regular(11.5) as &AnyObject, &*hint_ink as &AnyObject]);
-            for (row, command) in self.ivars().rows.borrow().iter().enumerate() {
-                let top = SLASH_EDGE + row as f64 * SLASH_ROW;
+            let first = self.ivars().first.get();
+            let visible = self.visible_rows();
+            let rows = self.ivars().rows.borrow();
+            let width = self.bounds().size.width;
+            for (row, command) in rows.iter().enumerate().skip(first).take(visible) {
+                let top = SLASH_EDGE + (row - first) as f64 * SLASH_ROW;
                 if row == self.ivars().chosen.get() {
                     crate::theme::table_cell_bg(true, false).setFill();
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(SLASH_EDGE, top), NSSize::new(SLASH_WIDTH - 2.0 * SLASH_EDGE, SLASH_ROW)), 5.0, 5.0).fill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(SLASH_EDGE, top), NSSize::new(width - 2.0 * SLASH_EDGE, SLASH_ROW)), 5.0, 5.0).fill();
                 }
                 let command = &QUICK_COMMANDS[*command];
                 NSString::from_str(command.title).drawAtPoint_withAttributes(NSPoint::new(SLASH_EDGE + 9.0, top + 6.0), Some(&title));
                 let label = NSString::from_str(command.hint);
-                let width = label.sizeWithAttributes(Some(&hint)).width;
-                label.drawAtPoint_withAttributes(NSPoint::new(SLASH_WIDTH - SLASH_EDGE - 9.0 - width, top + 7.5), Some(&hint));
+                let label_width = label.sizeWithAttributes(Some(&hint)).width;
+                label.drawAtPoint_withAttributes(NSPoint::new(width - SLASH_EDGE - 9.0 - label_width, top + 7.5), Some(&hint));
+            }
+            if visible < rows.len() {
+                let scale = visible as f64 * SLASH_ROW / rows.len() as f64;
+                let track = NSRect::new(NSPoint::new(width - 4.0, SLASH_EDGE + first as f64 * scale), NSSize::new(2.0, scale * visible as f64));
+                crate::theme::ink_muted_alpha(0.6).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(track, 1.0, 1.0).fill();
             }
         }}
         // A click on a row is that command; one anywhere on the menu is not
         // a click in the note under it.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) { guarded((), || unsafe {
-            let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            let row = ((point.y - SLASH_EDGE) / SLASH_ROW).floor();
-            if row < 0.0 || row as usize >= self.ivars().rows.borrow().len() {
-                return;
-            }
-            self.ivars().chosen.set(row as usize);
+            let Some(row) = self.row_at(event) else { return };
+            self.choose(row);
             if let Some(editor) = self.ivars().text.load().and_then(|text| text.downcast::<MarkdownEditor>().ok()) {
                 editor.slash_run();
             }
         })}
     }
 );
+
+impl SlashMenu {
+    fn visible_rows(&self) -> usize {
+        (((self.bounds().size.height - 2.0 * SLASH_EDGE) / SLASH_ROW).round() as usize).max(1)
+    }
+
+    unsafe fn row_at(&self, event: &NSEvent) -> Option<usize> {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let offset = ((point.y - SLASH_EDGE) / SLASH_ROW).floor();
+        if offset < 0.0 || offset as usize >= self.visible_rows() {
+            return None;
+        }
+        let row = self.ivars().first.get() + offset as usize;
+        (row < self.ivars().rows.borrow().len()).then_some(row)
+    }
+
+    fn choose(&self, row: usize) {
+        let visible = self.visible_rows();
+        let last_start = self.ivars().rows.borrow().len().saturating_sub(visible);
+        let first = self.ivars().first.get().clamp((row + 1).saturating_sub(visible), row).min(last_start);
+        let changed = self.ivars().chosen.replace(row) != row;
+        if self.ivars().first.replace(first) != first || changed {
+            self.setNeedsDisplay(true);
+        }
+    }
+}
 
 const FORMAT_BAR_BUTTON: f64 = 30.0;
 /// The formats of the bar with the symbol and the words of each button.
@@ -110,6 +172,36 @@ const FORMAT_BAR: [(&str, &str); 7] = [
     ("highlighter", "형광펜 ⌘⇧H"),
     ("link", "링크 ⌘K"),
 ];
+
+/// Keep the panel inside a narrow split view without shifting it away
+/// from the text when there is room beside the selection.
+fn quick_panel_x(visible: NSRect, anchor: f64, width: f64) -> f64 {
+    let room = visible.size.width - width;
+    let margin = (room / 2.0).min(EDITOR_INSET);
+    anchor.min(visible.origin.x + room - margin).max(visible.origin.x + margin)
+}
+
+fn format_bar_frame(visible: NSRect, first: NSRect, last: NSRect) -> Option<NSRect> {
+    let width = (visible.size.width - 8.0).min(FORMAT_BAR.len() as f64 * FORMAT_BAR_BUTTON + 8.0);
+    let height = 32.0;
+    let above = first.origin.y - height - 6.0;
+    let below = last.origin.y + last.size.height + 6.0;
+    let top = visible.origin.y;
+    let bottom = top + visible.size.height;
+    if width < 8.0 + 18.0 * FORMAT_BAR.len() as f64 {
+        return None;
+    }
+    let y = if above >= top && above + height <= bottom {
+        above
+    } else if below >= top && below + height <= bottom {
+        below
+    } else {
+        // A selection taller than the viewport leaves no room for a bar
+        // without covering the words the writer is selecting.
+        return None;
+    };
+    Some(NSRect::new(NSPoint::new(quick_panel_x(visible, first.origin.x, width), y), NSSize::new(width, height)))
+}
 
 define_class!(
     #[unsafe(super(NSView, NSResponder))]
@@ -142,6 +234,7 @@ impl FormatBar {
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::new(NSPoint::new(4.0 + index as f64 * FORMAT_BAR_BUTTON, 3.0), NSSize::new(FORMAT_BAR_BUTTON, 26.0)));
             button.setBordered(false);
             button.setTitle(&NSString::new());
+            button.setContentTintColor(Some(&crate::theme::ink_editor()));
             let label = NSString::from_str(words);
             button.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&label)).as_deref());
             button.setToolTip(Some(&label));
@@ -156,9 +249,32 @@ impl FormatBar {
         bar.setHidden(true);
         bar
     }
+
+    unsafe fn show_at(&self, frame: NSRect) {
+        if self.frame().size.width != frame.size.width {
+            let width = (frame.size.width - 8.0) / FORMAT_BAR.len() as f64;
+            for button in self.subviews().into_iter().filter_map(|view| view.downcast::<NSButton>().ok()) {
+                let x = 4.0 + button.tag() as f64 * width;
+                button.setFrame(NSRect::new(NSPoint::new(x, 3.0), NSSize::new(width, 26.0)));
+            }
+        }
+        self.setFrame(frame);
+        self.setHidden(false);
+    }
 }
 
 impl MarkdownEditor {
+    unsafe fn reposition_quick_tools(&self) {
+        if self.slash_open() {
+            self.slash_follow();
+        } else {
+            let selection: NSRange = msg_send![self, selectedRange];
+            if selection.length > 0 {
+                self.format_bar_follow(false);
+            }
+        }
+    }
+
     unsafe fn slash_menu(&self) -> Option<Retained<SlashMenu>> {
         self.subviews().into_iter().find_map(|view| view.downcast::<SlashMenu>().ok())
     }
@@ -172,6 +288,9 @@ impl MarkdownEditor {
         self.ivars().slash.set(None);
         if let Some(menu) = self.slash_menu().filter(|menu| !menu.isHidden()) {
             menu.setHidden(true);
+            menu.ivars().rows.borrow_mut().clear();
+            menu.ivars().first.set(0);
+            menu.ivars().scroll.set(0.0);
         }
     }
 
@@ -220,16 +339,18 @@ impl MarkdownEditor {
             self.ivars().slash.set(written.then_some(at));
         }
         let Some(at) = self.ivars().slash.get() else { return };
-        let model = self.document_model();
-        let source = &*model.source;
         let query = self.slash_query();
         // Nothing else is written on the line: a rule takes all of it.
+        // A composing syllable changes on every key. Read just this line
+        // instead of rebuilding a document model until it is committed.
         let line_empty = query.as_ref().is_some_and(|query| {
-            let slash = model.offsets.byte_for_utf16(at);
-            let start = source[..slash].rfind('\n').map_or(0, |n| n + 1);
-            let after = (slash + 1 + query.len()).min(source.len());
-            let end = source[after..].find('\n').map_or(source.len(), |n| after + n);
-            source[start..slash].trim().is_empty() && source[after..end].trim().is_empty()
+            let string = self.string();
+            let line = string.lineRangeForRange(NSRange::new(at, 1));
+            let after = at + 1 + query.encode_utf16().count();
+            let end = line.location + line.length;
+            after <= end
+                && string.substringWithRange(NSRange::new(line.location, at - line.location)).to_string().trim().is_empty()
+                && string.substringWithRange(NSRange::new(after, end - after)).to_string().trim().is_empty()
         });
         let rows: Vec<usize> = match query {
             Some(query) => QUICK_COMMANDS.iter().enumerate()
@@ -250,24 +371,33 @@ impl MarkdownEditor {
             return self.slash_close();
         }
         let line = self.convertRect_fromView(window.convertRectFromScreen(screen), None);
-        let size = NSSize::new(SLASH_WIDTH, rows.len() as f64 * SLASH_ROW + 2.0 * SLASH_EDGE);
         let visible = self.visibleRect();
-        // Under the line, or over it where the window ends below.
+        // Prefer below. If neither side can hold the whole list, show
+        // complete rows on the roomier side and keep the choice in view.
         let below = line.origin.y + line.size.height + 4.0;
-        let fits = below + size.height <= visible.origin.y + visible.size.height;
-        let y = if fits || line.origin.y - 4.0 - size.height < visible.origin.y { below } else { line.origin.y - 4.0 - size.height };
-        let x = line.origin.x.min(self.bounds().size.width - EDITOR_INSET - size.width).max(EDITOR_INSET);
+        let above = line.origin.y - 4.0;
+        let room_below = visible.origin.y + visible.size.height - below;
+        let room_above = above - visible.origin.y;
+        let room = room_below.max(room_above);
+        let count = (((room - 2.0 * SLASH_EDGE) / SLASH_ROW).floor() as usize).clamp(1, rows.len());
+        let size = NSSize::new(SLASH_WIDTH.min(visible.size.width), count as f64 * SLASH_ROW + 2.0 * SLASH_EDGE);
+        let y = if room_below >= size.height { below } else { above - size.height };
+        let x = quick_panel_x(visible, line.origin.x, size.width);
         let menu = self.slash_menu().unwrap_or_else(|| {
-            let state = SlashMenuState { text: Weak::new(self), rows: RefCell::new(Vec::new()), chosen: std::cell::Cell::new(0) };
+            let state = SlashMenuState {
+                text: Weak::new(self), rows: RefCell::new(Vec::new()), chosen: Default::default(),
+                first: Default::default(), scroll: Default::default(),
+            };
             let menu: Retained<SlashMenu> = msg_send![super(SlashMenu::alloc(self.mtm()).set_ivars(state)), initWithFrame: NSRect::new(NSPoint::new(x, y), size)];
             menu.setAccessibilityLabel(Some(&NSString::from_str("블록 삽입 메뉴")));
+            crate::theme::track_bounds(&menu, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveInKeyWindow);
             menu
         });
         // The command chosen stays chosen while it is still listed.
         let kept = menu.ivars().rows.borrow().get(menu.ivars().chosen.get()).and_then(|chosen| rows.iter().position(|row| row == chosen));
-        menu.ivars().chosen.set(kept.unwrap_or(0));
         menu.ivars().rows.replace(rows);
         menu.setFrame(NSRect::new(NSPoint::new(x, y), size));
+        menu.choose(kept.unwrap_or(0));
         menu.setHidden(false);
         menu.setNeedsDisplay(true);
         // Tables and pictures are put back on every pass: the menu goes on top.
@@ -289,8 +419,7 @@ impl MarkdownEditor {
         let chosen = menu.ivars().chosen.get();
         if command == sel!(moveDown:) || command == sel!(moveUp:) {
             let step = if command == sel!(moveDown:) { 1 } else { count - 1 };
-            menu.ivars().chosen.set((chosen + step) % count);
-            menu.setNeedsDisplay(true);
+            menu.choose((chosen + step) % count);
             true
         } else if command == sel!(insertNewline:) || command == sel!(insertTab:) {
             self.slash_run();
@@ -380,7 +509,7 @@ impl MarkdownEditor {
         let _guard = DocumentModelGuard::push(model.clone());
         let source = &*model.source;
         let bytes = model.offsets.byte_for_utf16(selection.location)..model.offsets.byte_for_utf16(selection.location + selection.length);
-        let fixed = spans(source).iter().any(|span| matches!(span.treatment, Treatment::CodeBlock | Treatment::Table) && span.bytes.start < bytes.end && bytes.start < span.bytes.end);
+        let fixed = model.ast().spans.iter().any(|span| matches!(span.treatment, Treatment::CodeBlock | Treatment::Table) && span.bytes.start < bytes.end && bytes.start < span.bytes.end);
         if fixed || source[bytes].trim().is_empty() {
             return put_away(existing);
         }
@@ -388,16 +517,11 @@ impl MarkdownEditor {
             let screen: NSRect = msg_send![self, firstRectForCharacterRange: NSRange::new(location, 0), actualRange: std::ptr::null_mut::<NSRange>()];
             (screen.size.height > 0.0).then(|| self.convertRect_fromView(window.convertRectFromScreen(screen), None))
         };
-        let (Some(first), Some(last)) = (rect_at(selection.location), rect_at(selection.location + selection.length)) else { return put_away(existing) };
+        let end = self.string().rangeOfComposedCharacterSequenceAtIndex(selection.location + selection.length - 1);
+        let (Some(first), Some(last)) = (rect_at(selection.location), rect_at(end.location)) else { return put_away(existing) };
+        let Some(frame) = format_bar_frame(self.visibleRect(), first, last) else { return put_away(existing) };
         let bar = existing.unwrap_or_else(|| FormatBar::new(self));
-        let size = bar.frame().size;
-        let visible = self.visibleRect();
-        // Over the first line, or under the last one at the top of the window.
-        let above = first.origin.y - size.height - 6.0;
-        let y = if above >= visible.origin.y { above } else { last.origin.y + last.size.height + 6.0 };
-        let x = first.origin.x.min(self.bounds().size.width - EDITOR_INSET - size.width).max(EDITOR_INSET);
-        bar.setFrameOrigin(NSPoint::new(x, y));
-        bar.setHidden(false);
+        bar.show_at(frame);
         self.addSubview(&bar);
     }
 

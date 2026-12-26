@@ -231,6 +231,14 @@ unsafe fn misfires(h: &H) {
     type_keys(h, "*\n");
     assert_eq!(string(h), "***\n");
     assert!(font_size_at(h, 0) < 1.0, "R-1 the finished line is not drawn as a rule");
+    for rule in ["***", "___"] {
+        show(h, "\n\n첫 줄\n둘째 줄\n마지막", 0);
+        type_keys(h, rule);
+        assert!(font_size_at(h, 0) > 1.0);
+        select(h, h.text.string().length(), 0);
+        insert(h, "!");
+        assert!(font_size_at(h, 0) < 1.0, "R-1 rule still visible after typing elsewhere");
+    }
     // `---` is a rule at once, as before.
     show(h, "", 0);
     type_keys(h, "---본문");
@@ -359,6 +367,136 @@ unsafe fn pairs(h: &H) {
     assert_eq!(string(h), "> 인용", "R-4 the quote shorthand kept the written closer");
 }
 
+/// Backspace restores an automatic conversion only at the original edit.
+unsafe fn fresh_typing_context(h: &H) {
+    show(h, "앞 ", 2);
+    type_keys(h, "->");
+    assert_eq!(string(h), "앞 →");
+    show(h, "새 글", 3);
+    cmd(h, sel!(deleteBackward:));
+    assert_eq!(string(h), "새 ", "a conversion from another note replaced text");
+
+    show(h, "앞 ", 2);
+    type_keys(h, "->");
+    select(h, 0, 0);
+    select(h, 3, 0);
+    cmd(h, sel!(deleteBackward:));
+    assert_eq!(string(h), "앞 ", "a later deletion restored a stale conversion");
+
+    show(h, "앞 ", 2);
+    type_keys(h, "->");
+    editor::set_raw_view(&h.text, true);
+    editor::set_raw_view(&h.text, false);
+    cmd(h, sel!(deleteBackward:));
+    assert_eq!(string(h), "앞 ");
+
+    show(h, "", 0);
+    type_keys(h, "(");
+    show(h, "()", 1);
+    type_keys(h, ")");
+    assert_eq!(string(h), "())", "a closer in another note was swallowed");
+}
+
+/// A window key equivalent is offered to the editor even when another
+/// field has focus. Only the active, editable note owns the drawing command.
+unsafe fn diagram_focus(h: &H) {
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    show(h, "수업", 2);
+    editor::set_menu_diagram_action(&h.text, Some(|| { OPENED.fetch_add(1, Ordering::SeqCst); }));
+    let press = || key_equivalent(h, 2, COMMAND | NSEventModifierFlags::Shift);
+    h.window.makeFirstResponder(None);
+    press();
+    h.window.makeFirstResponder(Some(&h.text));
+    editor::set_raw_view(&h.text, true);
+    press();
+    editor::set_raw_view(&h.text, false);
+    h.text.setEditable(false);
+    press();
+    h.text.setEditable(true);
+    h.window.makeFirstResponder(Some(&h.text));
+    assert_eq!(OPENED.load(Ordering::SeqCst), 0);
+    mark(h, &["ㅈ", "주", "중"]);
+    assert!(press());
+    assert!(!composing(h));
+    assert_eq!(string(h), "수업중");
+    assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+    editor::set_menu_diagram_action(&h.text, None);
+}
+
+/// A change at the start of several identical line endings must update
+/// the affected heading and blank-line spacing immediately.
+unsafe fn repeated_line_endings(h: &H) {
+    for eol in ["\n", "\r\n"] {
+        let note = ["# 수업", "", "", "", "## 요약", "뒤"].join(eol);
+        show(h, &note, u16len("# 수업") + eol.len());
+        cmd(h, sel!(deleteBackward:));
+        assert_eq!(string(h), ["# 수업", "", "", "## 요약", "뒤"].join(eol));
+        let _ = editor::take_restyled_lines();
+        editor::refresh_theme(&h.text);
+        assert_eq!(editor::take_restyled_lines(), 0, "stale heading after deleting a line break");
+    }
+    // A line no longer needed as a table separator should have normal
+    // paragraph height again, even when the edit is several rows above.
+    let note = "> 인용\n| 가 | 나 |\n\n|---|---|\n| A | B |\n| 가 | 나 |\n|---|---|\n| A | B |\n\n| 가 | 나 |\n|---|---|\n| A | B |\n끝";
+    show(h, note, u16pos(note, "|---"));
+    insert(h, ">");
+    let _ = editor::take_restyled_lines();
+    editor::refresh_theme(&h.text);
+    assert_eq!(editor::take_restyled_lines(), 0, "table separator remained hidden");
+    // Turning a quoted opener into text can turn its closer into an
+    // opening fence. The former gap after the quote is then a real row.
+    for eol in ["\n", "\r\n"] {
+        let note = ["> 인용", "> ~~~rust", "> let x = 1;", "> ~~~", "> 인용끝", "", "다음"].join(eol);
+        show(h, &note, u16pos(&note, "> ~~~rust"));
+        insert(h, "*");
+        let _ = editor::take_restyled_lines();
+        editor::refresh_theme(&h.text);
+        assert_eq!(editor::take_restyled_lines(), 0, "stale gap below a former quote");
+        // A protected replacement can insert the same delimiters in the
+        // same operation. TextKit still replaced their attributes.
+        let note = ["- ~~~", "  old", "  ~~~", "```rs", "let x = 1;", "```", "뒤"].join(eol);
+        let from = u16pos(&note, "old") + 3;
+        show(h, &note, from);
+        select(h, from, u16pos(&note, "let x") - from);
+        insert(h, "끝");
+        assert_eq!(string(h), note.replace("old", "old끝"));
+        let _ = editor::take_restyled_lines();
+        editor::refresh_theme(&h.text);
+        assert_eq!(editor::take_restyled_lines(), 0, "next code opener became visible");
+    }
+    // Toggling the final caret line should restore the exact table height.
+    let note = "앞\n\n| 가 | 나 |\n|---|---|\n| A | B |\n마지막";
+    show(h, note, u16len(note));
+    insert(h, " ");
+    cmd(h, sel!(deleteBackward:));
+    select(h, 0, 0);
+    cmd(h, sel!(moveToEndOfDocument:));
+    editor::style_if_changed(&h.text, None);
+    let _ = editor::take_restyled_lines();
+    editor::refresh_theme(&h.text);
+    assert_eq!(editor::take_restyled_lines(), 0, "table height drift after a caret round trip");
+}
+
+/// The old clip position can outlive the text during a fast note switch.
+unsafe fn short_note_after_scroll(h: &H) {
+    let long = "위 문단과 긴 글\n\n아래 글\n".repeat(80);
+    let short = "# 수업\n\n1. 개념\n쓰기 *한글* 🧭\n첫 문단과 **굵은 글자**를 읽고\n문단\n- [ ] ";
+    for offset in [1111.0, 1115.0] {
+        show(h, &long, u16len(&long));
+        spin(0.02);
+        h.text.scrollPoint(NSPoint::new(0.0, offset));
+        assert!(h.text.visibleRect().origin.y > 700.0);
+        show(h, short, u16len(short));
+        insert(h, "#");
+        spin(0.04);
+        editor::style_if_changed(&h.text, None);
+        assert_eq!(string(h), format!("{short}#"));
+        assert_eq!(selection(h), NSRange::new(u16len(short) + 1, 0));
+        assert_eq!(checkboxes(h).len(), 1);
+        assert!(h.text.visibleRect().origin.y < 200.0, "short note still scrolled offscreen");
+    }
+}
+
 /// R-5. Marks that cannot hug their text are written as tags, and a space
 /// at the end of formatted text never shows its marks.
 unsafe fn marks_hold(h: &H) {
@@ -425,10 +563,10 @@ unsafe fn highlight_and_links(h: &H) {
     assert!(key_equivalent(h, 4, COMMAND | NSEventModifierFlags::Shift));
     assert_eq!(string(h), "앞 글자 뒤");
 
-    // The check pastes from the real clipboard: what the writer had on it
-    // as text is put back afterwards.
+    // Restore non-text representations as well as text.
     let board = NSPasteboard::generalPasteboard();
-    let kept = board.stringForType(NSPasteboardTypeString);
+    let kept: Vec<_> = board.types().into_iter().flat_map(|types| types.to_vec())
+        .filter_map(|kind| board.dataForType(&kind).map(|data| (kind, data))).collect();
     let copy = |value: &str| {
         board.clearContents();
         assert!(board.setString_forType(&NSString::from_str(value), NSPasteboardTypeString));
@@ -447,14 +585,26 @@ unsafe fn highlight_and_links(h: &H) {
     show(h, "앞 ", 2);
     let _: () = msg_send![&*h.text, paste: std::ptr::null::<AnyObject>()];
     assert_eq!(string(h), "앞 https://example.com/a?b=1");
+    copy("https://example.com/a)나");
+    show(h, "앞 글자 뒤", 0);
+    select(h, 2, 2);
+    let _: () = msg_send![&*h.text, paste: std::ptr::null::<AnyObject>()];
+    assert_eq!(string(h), "앞 [글자](https://example.com/a%29나) 뒤");
+    type_keys(h, "!");
+    assert_eq!(string(h), "앞 [글자](https://example.com/a%29나)! 뒤");
+    copy("https://example.com/세포_(생물학)");
+    show(h, "앞 글자 뒤", 0);
+    select(h, 2, 2);
+    let _: () = msg_send![&*h.text, paste: std::ptr::null::<AnyObject>()];
+    assert_eq!(string(h), "앞 [글자](https://example.com/세포_(생물학)) 뒤");
     copy("그냥 글");
     show(h, "앞 글자 뒤", 0);
     select(h, 2, 2);
     let _: () = msg_send![&*h.text, paste: std::ptr::null::<AnyObject>()];
     assert_eq!(string(h), "앞 그냥 글 뒤");
     board.clearContents();
-    if let Some(kept) = kept {
-        board.setString_forType(&kept, NSPasteboardTypeString);
+    for (kind, data) in kept {
+        board.setData_forType(Some(&data), &kind);
     }
 }
 
@@ -725,6 +875,10 @@ fn main() {
             ("R-4 pairs", pairs),
             ("R-5 marks that hold", marks_hold),
             ("R-6 highlight and pasted links", highlight_and_links),
+            ("R-7 fresh typing context", fresh_typing_context),
+            ("S-3 repeated line endings", repeated_line_endings),
+            ("S-4 short note after scroll", short_note_after_scroll),
+            ("D-3 diagram focus", diagram_focus),
             ("S-1 spacing", spacing),
             ("S-2 room under the last line", end_room),
             ("D-1 the / menu", slash_menu),

@@ -210,6 +210,40 @@ fn main() {
                 .to_string()
                 .starts_with(&format!("{prefix}내용")));
         }
+        // A block shortcut preserves the place in Korean text across emoji.
+        let option_command = command | NSEventModifierFlags::Option;
+        reset(&text, "앞😀뒤");
+        text.setSelectedRange(NSRange::new(3, 0));
+        shortcut(&text, 19, option_command);
+        assert_eq!(text.string().to_string(), "## 앞😀뒤");
+        let selected: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(selected, NSRange::new(6, 0));
+        shortcut(&text, 19, option_command);
+        assert_eq!(text.string().to_string(), "앞😀뒤");
+        let selected: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(selected, NSRange::new(3, 0));
+
+        // A mixed task selection keeps its completed work, and the same
+        // selection can be toggled back to plain paragraphs in one step.
+        reset(&text, "- [x] 완료😀\n다음 항목");
+        text.setSelectedRange(NSRange::new(6, text.string().length() - 6));
+        shortcut(&text, 21, option_command);
+        assert_eq!(text.string().to_string(), "- [x] 완료😀\n- [ ] 다음 항목");
+        let selected: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(selected, NSRange::new(6, text.string().length() - 6));
+        shortcut(&text, 21, option_command);
+        assert_eq!(text.string().to_string(), "완료😀\n다음 항목");
+
+        // Enter before a completed item leaves its check with the text.
+        reset(&text, "- [x] 완료😀");
+        text.setSelectedRange(NSRange::new(6, 0));
+        let _: () = msg_send![&*undo, removeAllActions];
+        let _: () = msg_send![&*text, insertNewline:std::ptr::null::<AnyObject>()];
+        assert_eq!(text.string().to_string(), "- [ ] \n- [x] 완료😀");
+        let selected: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(selected, NSRange::new(13, 0));
+        let _: () = msg_send![&*undo, undo];
+        assert_eq!(text.string().to_string(), "- [x] 완료😀");
         reset(&text, "```text\ncode\n```");
         text.setSelectedRange(NSRange::new(8, 4));
         shortcut(&text, 11, command);

@@ -94,6 +94,13 @@ pub fn blocks(source: &str) -> Vec<BlockLine> {
             .then_some(range)
         })
         .collect();
+    blocks_from_excluded(source, &excluded)
+}
+
+/// Use the same line pass for the live editor and uncached source edits.
+/// The parser reports code, tables and rules in document order.
+pub(super) fn blocks_from_excluded(source: &str, excluded: &[Range<usize>]) -> Vec<BlockLine> {
+    let mut excluded = excluded.iter().peekable();
     let mut open: Vec<Numbered> = Vec::new();
     let mut after_blank = false;
     let mut result = Vec::new();
@@ -106,7 +113,10 @@ pub fn blocks(source: &str) -> Vec<BlockLine> {
             .bytes()
             .take_while(|b| *b == b' ' || *b == b'\t')
             .count();
-        if let Some(block) = excluded.iter().find(|r| r.start < offset && start < r.end) {
+        while excluded.peek().is_some_and(|r| r.end <= start) {
+            excluded.next();
+        }
+        if let Some(block) = excluded.peek().filter(|r| r.start < offset) {
             // Code, a table or a rule that is not inside an item ends the list.
             if block.start >= start {
                 open.retain(|list| leading >= list.content);
@@ -135,8 +145,10 @@ pub fn blocks(source: &str) -> Vec<BlockLine> {
         if matches!(rest.as_bytes().first(), Some(b'-' | b'+' | b'*'))
             && rest.as_bytes().get(1) == Some(&b' ')
         {
-            // A bullet beside a numbered item is another list.
-            open.retain(|list| leading >= list.content);
+            // A sibling bullet ends the numbered list. Imported notes
+            // often indent child bullets by two spaces, even after '10.'.
+            // Keep the parent count just as block moves keep those children.
+            open.retain(|list| leading >= list.indent + 2);
             pos += 2;
             label = Some("•".into());
             list = true;
@@ -326,74 +338,121 @@ pub fn block_edit(source: &str, selection: Range<usize>, kind: u8) -> Option<Edi
     };
     let end = source[tail..].find('\n').map_or(source.len(), |n| tail + n);
     if kind == 8 {
-        // Code is taken as it stands: `- name: a` and `# 설명` are code too.
+        // Keep the existing line endings, including the break after this block.
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let end = end - usize::from(source[start..end].ends_with('\r') && end < source.len());
+        let caret = start + "```text".len() + newline.len();
         return Some(Edit {
             range: start..end,
-            replacement: format!("```text\n{}\n```", &source[start..end]),
-            selection: start + 8..start + 8,
+            replacement: format!("```text{newline}{}{newline}```", &source[start..end]),
+            selection: caret..caret,
         });
     }
-    let lines = blocks(source);
+    let lines = super::block_lines(source);
+    let mut index = lines.partition_point(|b| b.bytes.start < start);
     let mut position = start;
-    // Each line: its text behind what marks its block, and the kind it has.
-    let mut rows: Vec<(&str, u8)> = Vec::new();
+    // Prefix, text, kind. Look up each line once even on a long selection.
+    let mut rows = Vec::new();
     for raw in source[start..end].split('\n') {
-        rows.push(if let Some(block) = lines.iter().find(|b| b.bytes.start == position) {
-            let prefix = &raw[..block.prefix.end - position];
-            let has = if !block.is_list {
-                0
-            } else if prefix.trim_end().ends_with(']') {
-                4
-            } else if block.ordinal.is_some() {
-                6
+        let (prefix, has) =
+            if let Some(block) = lines.get(index).filter(|b| b.bytes.start == position) {
+                index += 1;
+                let prefix = &raw[..block.prefix.end - position];
+                let has = if !block.is_list {
+                    0
+                } else if prefix.trim_end().ends_with(']') {
+                    4
+                } else if block.ordinal.is_some() {
+                    6
+                } else {
+                    5
+                };
+                (prefix.len(), has)
             } else {
-                5
+                let n = raw.bytes().take_while(|b| *b == b'#').count();
+                if (1..=6).contains(&n) && raw.as_bytes().get(n) == Some(&b' ') {
+                    (n + 1, if n <= 3 { n as u8 } else { u8::MAX })
+                } else {
+                    (0, 0)
+                }
             };
-            (&raw[prefix.len()..], has)
-        } else {
-            let n = raw.bytes().take_while(|b| *b == b'#').count();
-            if (1..=6).contains(&n) && raw.as_bytes().get(n) == Some(&b' ') {
-                (&raw[n + 1..], if n <= 3 { n as u8 } else { u8::MAX })
-            } else {
-                (raw, 0)
-            }
-        });
+        rows.push((&raw[..prefix], &raw[prefix..], has));
         position += raw.len() + 1;
     }
-    // Blank lines between the selected paragraphs stay blank; a single blank
-    // line is where a list or a heading is about to be written.
-    let written = |row: &&(&str, u8)| rows.len() == 1 || !row.0.trim().is_empty();
-    let kind = if kind != 0 && rows.iter().any(|row| !row.0.trim().is_empty()) && rows.iter().filter(written).all(|row| row.1 == kind) {
+
+    // Empty items still have a kind. A blank paragraph between items stays blank.
+    let written =
+        |prefix: &str, body: &str| rows.len() == 1 || !prefix.is_empty() || !body.trim().is_empty();
+    let mut kinds = rows
+        .iter()
+        .filter(|(p, b, _)| written(p, b))
+        .map(|row| row.2);
+    let kind = if kinds.next() == Some(kind) && kinds.all(|k| k == kind) {
         0
     } else {
         kind
     };
+
     let mut number = 0;
-    let output: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            if !written(&row) {
-                return row.0.to_string();
-            }
-            let prefix = match kind {
-                1..=3 => format!("{} ", "#".repeat(kind as usize)),
-                4 => "- [ ] ".into(),
-                5 => "- ".into(),
-                6 => {
-                    number += 1;
-                    format!("{number}. ")
+    let mut replacement = String::with_capacity(end - start);
+    let mut after = selection.clone();
+    let mut at = start;
+    for &(old, body, has) in &rows {
+        if at != start {
+            replacement.push('\n');
+        }
+        if written(old, body) {
+            // Keep existing task states in mixed selections. A change between
+            // bullets and tasks also keeps children under their original parent.
+            if kind == has && matches!(kind, 4 | 5) {
+                replacement.push_str(old);
+            } else {
+                if matches!(kind, 4 | 5) && matches!(has, 4 | 5) {
+                    let indent = old.len() - old.trim_start_matches([' ', '\t']).len();
+                    replacement.push_str(&old[..indent]);
                 }
-                _ => String::new(),
-            };
-            format!("{prefix}{}", row.0)
-        })
-        .collect();
-    let replacement = output.join("\n");
-    let caret = start + replacement.len();
+                match kind {
+                    1 => replacement.push_str("# "),
+                    2 => replacement.push_str("## "),
+                    3 => replacement.push_str("### "),
+                    4 => replacement.push_str("- [ ] "),
+                    5 => replacement.push_str("- "),
+                    6 => {
+                        use std::fmt::Write;
+                        number += 1;
+                        write!(replacement, "{number}. ").unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Keep the caret or both ends of the selection on the same text.
+        // Positions within the old marker belong at the new text start.
+        let body_start = at + old.len();
+        let body_end = body_start + body.len();
+        for (before, offset) in [
+            (selection.start, &mut after.start),
+            (selection.end, &mut after.end),
+        ] {
+            if (at..=body_end).contains(&before) {
+                *offset = start + replacement.len() + before.saturating_sub(body_start);
+            }
+        }
+        replacement.push_str(body);
+        at = body_end + 1;
+    }
+    if selection.end > end {
+        // Selecting through the final newline excludes the next line.
+        after.end = start + replacement.len() + (selection.end - end);
+    }
     Some(Edit {
         range: start..end,
         replacement,
-        selection: caret..caret,
+        selection: after,
     })
 }
 
@@ -440,6 +499,8 @@ mod tests {
         assert_eq!(labels("1. 부모\n  2. 자식"), ["1.", " 2."]);
         assert_eq!(labels("- 불릿\n  1. 하나\n  2. 둘\n- 불릿\n  1. 다시"), ["•", " 1.", " 2.", "•", " 1."]);
         assert_eq!(labels("1. a\n- b\n2. c"), ["1.", "•"]);
+        assert_eq!(labels("1. 부모\n  - [x] 자식\n  - [ ] 복습\n2. 다음"), ["1.", " ", " ", "2."]);
+        assert_eq!(labels("1. 부모\r\n  * 자식\r\n2. 다음"), ["1.", " •", "2."]);
         assert_eq!(labels("> 1. 인용\n> 2. 인용\n3. 밖"), ["1.", "2."]);
         assert_eq!(blocks("1. [ ] 할 일\n2. [x] 한 일").iter().map(|b| b.ordinal).collect::<Vec<_>>(), [Some(1), Some(2)]);
     }
@@ -465,6 +526,37 @@ mod tests {
         assert_eq!(apply("- [ ] 가\n- [x] 나", 4), "가\n나");
         assert_eq!(apply("1. 가\n2. 나", 6), "가\n나");
         assert_eq!(apply("#### 넷", 4), "- [ ] 넷");
+        assert_eq!(apply("- [ ] ", 4), "");
+        assert_eq!(
+            apply("- [x] 완료\n  + 자식\n글", 4),
+            "- [x] 완료\n  - [ ] 자식\n- [ ] 글"
+        );
+        assert_eq!(apply("- [x] 완료\n  - [ ] 자식", 5), "- 완료\n  - 자식");
+        assert_eq!(apply("앞\r\n뒤\r\n", 8), "```text\r\n앞\r\n뒤\r\n```\r\n");
+    }
+
+    #[test]
+    fn block_shortcuts_keep_selection_on_the_same_text() {
+        for newline in ["\n", "\r\n"] {
+            let source = ["머리", "가😀나", "둘째 항목", "끝"].join(newline);
+            let at = source.find('😀').unwrap();
+            let edit = block_edit(&source, at..at, 2).unwrap();
+            assert_eq!(edit.selection, at + 3..at + 3);
+            for end in [source.find("항목").unwrap(), source.find('끝').unwrap()] {
+                let edit = block_edit(&source, at..end, 4).unwrap();
+                let mut converted = source.clone();
+                converted.replace_range(edit.range, &edit.replacement);
+                assert_eq!(
+                    converted,
+                    ["머리", "- [ ] 가😀나", "- [ ] 둘째 항목", "끝"].join(newline)
+                );
+                assert_eq!(edit.selection, at + 6..end + 12);
+                let edit = block_edit(&converted, edit.selection, 4).unwrap();
+                converted.replace_range(edit.range, &edit.replacement);
+                assert_eq!(converted, source);
+                assert_eq!(edit.selection, at..end);
+            }
+        }
     }
     #[test]
     fn rules_are_whole_blocks_for_the_caret() {

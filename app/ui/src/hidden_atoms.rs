@@ -663,7 +663,11 @@ impl Structure {
         for (piece, line) in &kept {
             let starts_line = if replacement.is_empty() { at_line_start(source, a) } else { replacement.ends_with('\n') };
             if *line && !starts_line && at_line_start(source, piece.start) {
-                replacement.push('\n');
+                // Keep the original line ending when restoring a protected
+                // fence after a selection replacement.
+                let crlf = source[..piece.start].ends_with("\r\n")
+                    || (piece.start == 0 && source[piece.clone()].ends_with("\r\n"));
+                replacement.push_str(if crlf { "\r\n" } else { "\n" });
             }
             replacement.push_str(&source[piece.clone()]);
         }

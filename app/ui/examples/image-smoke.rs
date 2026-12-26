@@ -1,4 +1,7 @@
 //! Native image paste, placement, deletion, undo and read-only regression checks.
+//! Pass `--drag-perf` to measure synthetic AppKit drags without touching the
+//! clipboard. This times event handlers and layout, not screen presentation.
+//! Pass `--drop-files` to exercise a Finder-style drop on a private pasteboard.
 #[path = "../src/theme.rs"]
 mod theme;
 #[path = "../src/scrollbar.rs"]
@@ -18,10 +21,22 @@ mod pdf_save;
 #[path = "../src/pdf_session.rs"]
 #[allow(dead_code)]
 mod pdf_session;
-use objc2::{class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
+use objc2::{class, define_class, msg_send, rc::Retained, runtime::{NSObject, ProtocolObject}, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
-use objc2_foundation::{NSData, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSData, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL};
 use std::path::PathBuf;
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "StologyImageSmokeDrag"]
+    #[ivars = (Retained<NSPasteboard>, NSPoint)]
+    struct Drag;
+    impl Drag {
+        #[unsafe(method(draggingPasteboard))]
+        fn board(&self) -> *mut NSPasteboard { Retained::autorelease_return(self.ivars().0.clone()) }
+        #[unsafe(method(draggingLocation))]
+        fn location(&self) -> NSPoint { self.ivars().1 }
+    }
+);
 fn import(bytes: &[u8], _: &str) -> Result<(String, PathBuf), String> {
     let base = PathBuf::from(std::env::var("STOLOGY_IMAGE_TEST_DIR").unwrap());
     std::fs::create_dir_all(base.join("이미지")).unwrap();
@@ -43,6 +58,132 @@ unsafe fn image(text: &NSTextView) -> Retained<NSView> {
         })
         .expect("image overlay")
         .clone()
+}
+unsafe fn drop_batch(text: &NSTextView, window: &NSWindow) {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../qa/fixtures").canonicalize().unwrap();
+    editor::set_image_importer(|bytes, ext| {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../qa/fixtures");
+        let file = format!("diagram.{ext}");
+        assert_eq!(std::fs::read(base.join(&file)).unwrap(), bytes);
+        Ok((file, base))
+    });
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    let writers = ["diagram.jpg", "diagram.png"].map(|name| {
+        let file = NSString::from_str(fixtures.join(name).to_str().unwrap());
+        let item = NSPasteboardItem::new();
+        assert!(item.setString_forType(&NSURL::fileURLWithPath(&file).absoluteString().unwrap(), &NSString::from_str("public.file-url")));
+        ProtocolObject::from_retained(item)
+    });
+    assert!(board.writeObjects(&NSArray::from_retained_slice(&writers)));
+    let tail = "~~~rust\n코드\n~~~\n아래";
+    let source = format!("😀 위\n본문\n\n{tail}");
+    text.setString(&NSString::from_str(&source));
+    text.setSelectedRange(NSRange::new(0, 0));
+    editor::style_with_base(text, None);
+    text.undoManager().unwrap().removeAllActions();
+    let point = text.convertPoint_toView(rect_of(text, window, "본문").mid(), None);
+    let drag: Retained<Drag> = msg_send![super(Drag::alloc().set_ivars((board.clone(), point))), init];
+    let taken: bool = msg_send![text, performDragOperation: &*drag];
+    let _: () = msg_send![&*board, releaseGlobally];
+    assert!(taken);
+    let run_loop: Retained<objc2::runtime::AnyObject> = msg_send![class!(NSRunLoop), currentRunLoop];
+    let date: Retained<objc2::runtime::AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.02_f64];
+    let _: () = msg_send![&*run_loop, runUntilDate: &*date];
+    assert_eq!(text.undoManager().unwrap().groupingLevel(), 0);
+    let image = |ext| format!("![이미지](<diagram.{ext}> \"stology:width=280;x=0.000;wrap=0\")\n\n");
+    let one = format!("😀 위\n본문\n\n{}{tail}", image("jpg"));
+    let two = format!("😀 위\n본문\n\n{}{}{tail}", image("jpg"), image("png"));
+    assert_eq!(text.string().to_string(), two);
+    text.undoManager().unwrap().undo();
+    assert_eq!(text.string().to_string(), one);
+    text.undoManager().unwrap().undo();
+    assert_eq!(text.string().to_string(), source);
+    text.undoManager().unwrap().redo();
+    assert_eq!(text.string().to_string(), one);
+    text.undoManager().unwrap().redo();
+    assert_eq!(text.string().to_string(), two);
+    assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    println!("PASS: multiple-file drop / order / one undo and redo per image");
+}
+unsafe fn drag_perf(text: &NSTextView, window: &NSWindow) {
+    use std::time::Instant;
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join("a.png"), include_bytes!("../../qa/fixtures/diagram.png")).unwrap();
+    let source = format!("![그림](a.png \"stology:width=240;x=0;wrap=0\")\n\n옆 글\n{}",
+        "강의 **필기**\n- 다시 볼 내용과 참조 `p.37`\n- 확인할 내용\n\n".repeat(250));
+    text.setString(&NSString::from_str(&source));
+    text.setSelectedRange(NSRange::new(0, 0));
+    editor::style_with_base(text, Some(base.path()));
+    let view = image(text);
+    let center = view.convertPoint_toView(view.bounds().mid(), None);
+    let event = |kind, dx| NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, NSPoint::new(center.x + dx, center.y), NSEventModifierFlags::empty(),
+        0., window.windowNumber(), None, 0, 1, 1.).unwrap();
+    let down = event(NSEventType::LeftMouseDown, 0.);
+    let up = event(NSEventType::LeftMouseUp, 0.);
+    let drag = |dx| view.mouseDragged(&event(NSEventType::LeftMouseDragged, dx));
+    editor::take_parse_runs();
+    let at = Instant::now();
+    view.mouseDown(&down);
+    view.mouseUp(&up);
+    let click = at.elapsed();
+    let click_parses = editor::take_parse_runs();
+    view.mouseDown(&down);
+    let at = Instant::now();
+    drag(300.);
+    let first = at.elapsed();
+    let preview = || text.subviews().into_iter().find_map(|v| v.downcast::<NSTextView>().ok());
+    let right = preview().unwrap();
+    assert!(right.string().to_string().contains("x=1.000;wrap=1"));
+    editor::take_parse_runs();
+    editor::take_restyled_lines();
+    let mut ms = Vec::new();
+    for dx in 301..=340 {
+        let at = Instant::now();
+        drag(dx as f64);
+        ms.push(at.elapsed().as_secs_f64() * 1e3);
+    }
+    ms.sort_by(f64::total_cmp);
+    let (parses, lines) = (editor::take_parse_runs(), editor::take_restyled_lines());
+    println!("{} B, click {click:?} ({click_parses} parses), first preview {first:?}, 40 same-side moves p50={:.3}ms p95={:.3}ms ({parses} parses, {lines} restyled lines)", source.len(), ms[20], ms[38]);
+    assert_eq!((click_parses, parses, lines), (0, 0, 0));
+    assert_eq!(preview().unwrap(), right);
+    drag(0.);
+    view.mouseUp(&up);
+    assert!(preview().is_none());
+    assert_eq!(text.string().to_string(), source);
+    // Cross the initially laid-out viewport while holding the picture.
+    let link = "![그림](a.png \"stology:width=240;x=0;wrap=0\")\n\n";
+    let body: String = (0..90).map(|n| format!("필기 {n}\n")).collect();
+    let note = format!("{link}{body}");
+    text.setString(&NSString::from_str(&note));
+    text.setSelectedRange(NSRange::new(0, 0));
+    editor::style_with_base(text, Some(base.path()));
+    // The off-screen window has no run loop to size the document view.
+    let manager = text.textLayoutManager().unwrap();
+    manager.ensureLayoutForRange(&manager.textContentManager().unwrap().documentRange());
+    text.setFrameSize(NSSize::new(800., 3700.));
+    text.undoManager().unwrap().removeAllActions();
+    let view = image(text);
+    let original = view.frame();
+    let point = |kind, y| {
+        let p = text.convertPoint_toView(NSPoint::new(original.mid().x, y + original.size.height / 2.), None);
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, p, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 1, 1.).unwrap()
+    };
+    view.mouseDown(&point(NSEventType::LeftMouseDown, original.origin.y));
+    view.mouseDragged(&point(NSEventType::LeftMouseDragged, 300.));
+    text.scrollPoint(NSPoint::new(0., 1320.));
+    let y = rect_of(text, window, "필기 38").origin.y + 4.;
+    assert!(text.visibleRect().origin.y > 1000.);
+    view.mouseDragged(&point(NSEventType::LeftMouseDragged, y));
+    let expected = body.replace("필기 38", &format!("{link}필기 38"));
+    assert_eq!(preview().unwrap().string().to_string(), expected);
+    view.mouseUp(&point(NSEventType::LeftMouseUp, y));
+    assert_eq!(text.string().to_string(), expected);
+    text.undoManager().unwrap().undo();
+    assert_eq!(text.string().to_string(), note);
+    assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 /// Drag an image by its middle. Returns whether the drag changed the note;
 /// a drag that changes it must have shown the same result before mouse-up.
@@ -104,6 +245,12 @@ fn main() {
         window.setReleasedWhenClosed(false);
         window.setContentView(Some(&scroll));
         window.makeFirstResponder(Some(&text));
+        if std::env::args().any(|arg| arg == "--drag-perf") {
+            return drag_perf(&text, &window);
+        }
+        if std::env::args().any(|arg| arg == "--drop-files") {
+            return drop_batch(&text, &window);
+        }
         editor::set_image_importer(import);
         let fixture = std::fs::read(std::env::var("STOLOGY_IMAGE_FIXTURE").unwrap()).unwrap();
         let jpeg = NSString::from_str("public.jpeg");
@@ -171,6 +318,24 @@ fn main() {
         assert!(pasted.contains("x=0.000;wrap=0"), "{pasted}");
         assert!(image(&text).frame().size.width > 200.);
         assert_eq!(image(&text).frame().origin.x, 25.);
+        // The first press in the 32pt resize strip must not become a move
+        // when selection adds 11pt to the bounds. The left edge can grow too.
+        for dx in [-36.0_f64, 36.] {
+            let view = image(&text);
+            let size = view.bounds().size;
+            let point = NSPoint::new(if dx < 0. { 27. } else { size.width - 27. }, size.height / 2.);
+            let start = view.convertPoint_toView(point, None);
+            let event = |kind, delta| NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, NSPoint::new(start.x + delta, start.y), NSEventModifierFlags::empty(),
+                0., window.windowNumber(), None, 0, 1, 1.).unwrap();
+            view.mouseDown(&event(NSEventType::LeftMouseDown, 0.));
+            view.mouseDragged(&event(NSEventType::LeftMouseDragged, dx));
+            view.mouseUp(&event(NSEventType::LeftMouseUp, dx));
+            assert!(text.string().to_string().contains("width=316;x=0.000;wrap=0"));
+            text.undoManager().unwrap().undo();
+            editor::style_with_base(&text, None);
+            assert_eq!(text.string().to_string(), pasted);
+        }
         let original=image(&text);
         // Dragged past the middle it moves to the right column.
         assert!(drag_body(&original, &window, 800., 0.));
@@ -184,7 +349,7 @@ fn main() {
                 NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., window.windowNumber(), None,
                 &NSString::from_str(characters), &NSString::from_str(characters), false, key).unwrap();
             text.keyDown(&event);
-            assert!(!text.string().to_string().contains("!["));
+            assert_eq!(text.string().to_string(), "앞 문단\n\n뒷 문단", "no hidden separator left behind");
             text.undoManager().unwrap().undo();
             editor::style_with_base(&text, None);
             assert!(text.string().to_string().contains("!["));
@@ -367,11 +532,31 @@ fn main() {
             .stringForType(NSPasteboardTypeString)
             .unwrap()
             .to_string();
+        // A failed import leaves even a whole-note selection intact. The
+        // same paste after recovery must still replace exactly that selection.
+        board.clearContents();
+        board.setData_forType(Some(&NSData::with_bytes(&fixture)), kind);
+        editor::set_image_importer(|_, _| Err("저장 실패".into()));
+        let paste = || {
+            let _: () = msg_send![&*text, paste:std::ptr::null::<objc2::runtime::AnyObject>()];
+        };
+        paste();
+        let after_failure = (text.string().to_string(), editor::selected_block_count(&text), editor::take_notice());
+        editor::set_image_importer(import);
+        paste();
+        let after_success = text.string().to_string();
+        text.undoManager().unwrap().undo();
         board.clearContents();
         for (t, d) in copy_backup {
             board.setData_forType(Some(&d), &t);
         }
         assert_eq!(copied, select_source, "Cmd+A Cmd+C copies the note as it is written, pictures included");
+        assert_eq!(after_failure.0, select_source);
+        assert_eq!(after_failure.1, 5);
+        assert!(after_failure.2.is_some_and(|notice| notice.contains("저장 실패")));
+        assert!(after_success.starts_with("![이미지]") && !after_success.contains("필기"));
+        assert_eq!(text.string().to_string(), select_source, "one undo restores the selected blocks");
+        select_all(select_source);
         let delete = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., window.windowNumber(), None,
             &NSString::from_str("\u{7f}"), &NSString::from_str("\u{7f}"), false, 51).unwrap();
@@ -411,11 +596,11 @@ fn main() {
                 NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., window.windowNumber(), None,
                 &NSString::from_str(characters), &NSString::from_str(characters), false, key).unwrap();
             text.keyDown(&event);
-            assert!(!text.string().to_string().contains(".diagram/"));
-            assert!(text.string().to_string().contains("본문"));
+            assert_eq!(text.string().to_string(), "본문");
             text.undoManager().unwrap().undo();
             assert_eq!(text.string().to_string(), diagram);
         }
-        println!("PASS: paste / relative image / column geometry / left, right and whole-row placement / block moves / an image leaving its column of side lines / legacy offset / delete / undo / read-only");
+        assert_eq!(editor::EXCEPTIONS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        println!("PASS: paste / failed paste over blocks / edge resize / column geometry / placement / block moves / legacy offset / delete / undo / read-only");
     }
 }

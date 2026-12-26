@@ -204,6 +204,46 @@ fn main() {
             let _: () = msg_send![&*undo, undo];
             assert_eq!(text.string().to_string(), source);
         }
+        // A missing file or a remote link is ordinary text. Jumping to
+        // its end must not change the note or leave a new undo step.
+        for source in [
+            "본문\n\n![없음](missing.png)",
+            "본문\r\n\r\n![](https://example.invalid/picture.png)",
+            "![](pixel.png)\n\n![](missing.png)",
+            "본문 안의 그림 ![](pixel.png)",
+        ] {
+            show(source);
+            text.setSelectedRange(NSRange::new(0, 0));
+            let _: () = msg_send![&*undo, removeAllActions];
+            for _ in 0..2 {
+                let _: () = msg_send![&*text, moveToEndOfDocument:std::ptr::null::<AnyObject>()];
+                assert_eq!(text.string().to_string(), source);
+            }
+            let changed: bool = msg_send![&*undo, canUndo];
+            assert!(!changed, "jump unexpectedly edited {source:?}");
+        }
+        let removed = directory.join("removed.png");
+        std::fs::copy(&png, &removed).unwrap();
+        let source = "본문\n\n![사라짐](removed.png)";
+        show(source);
+        assert!(font_at(&text, position(source, "사라짐")).pointSize() < 1.0);
+        text.setSelectedRange(NSRange::new(0, 0));
+        std::fs::remove_file(removed).unwrap();
+        let _: () = msg_send![&*text, moveToEndOfDocument:std::ptr::null::<AnyObject>()];
+        assert_eq!(text.string().to_string(), source);
+        assert!(font_at(&text, position(source, "사라짐")).pointSize() >= 1.0);
+        // A valid picture at the end still gets a writing row even when
+        // its view is far outside the current viewport.
+        let distant = format!("{}![](pixel.png)", "본문\n".repeat(160));
+        text.setString(&NSString::from_str(&distant));
+        text.setSelectedRange(NSRange::new(0, 0));
+        editor::style_with_base(&text, Some(&directory));
+        assert!(!text.subviews().iter().any(|v| v.isKindOfClass(class!(StologyInlineMarkdownImage))));
+        let _: () = msg_send![&*undo, removeAllActions];
+        let _: () = msg_send![&*text, moveToEndOfDocument:std::ptr::null::<AnyObject>()];
+        assert_eq!(text.string().to_string(), format!("{distant}\n\n"));
+        let _: () = msg_send![&*undo, undo];
+        assert_eq!(text.string().to_string(), distant);
         show("");
         let _: () = msg_send![&*undo, removeAllActions];
         println!("PASS: caret geometry on empty Markdown writing rows and below end-of-document attachments.");
@@ -365,6 +405,20 @@ fn main() {
         assert_eq!(text.string().to_string(), format!("{java}\n\n코드 밖"));
         let full = text.string().to_string();
         assert_eq!(font_at(&text, position(&full, "코드 밖")).pointSize(), 16.0);
+
+        // Switching languages must keep fence metadata, Windows line
+        // endings and a selection above the code block.
+        let annotated = "머리말 토론\r\n\r\n~~~  rust title=예제\r\nlet x = 1;\r\n~~~\r\n";
+        text.setString(&NSString::from_str(annotated));
+        editor::style(&text);
+        let above = NSRange::new(0, 3);
+        text.setSelectedRange(above);
+        let popup = code_language_button(&text);
+        let _: () = msg_send![&*popup, selectItemWithTitle:&*NSString::from_str("Python")];
+        let _: () = msg_send![&*popup, changeLanguage:std::ptr::null::<AnyObject>()];
+        assert_eq!(text.string().to_string(), annotated.replacen("rust", "python", 1));
+        let kept: NSRange = msg_send![&*text, selectedRange];
+        assert_eq!(kept, above);
 
         for (source, expected) in [
             ("**한😀**", "**한**"),

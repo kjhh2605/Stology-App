@@ -1424,7 +1424,7 @@ unsafe fn dropped_pictures(h: &H) {
     assert!(taken, "I-5 the dropped picture was refused");
     let written = string(h);
     assert!(written.starts_with("위 문단\n둘째 줄\n\n![이미지](<dropped-1.png> "), "I-5 the picture is not a block after the paragraph: {written:?}");
-    assert!(written.ends_with("\n\n아래\n"), "I-5 the text below was changed: {written:?}");
+    assert!(written.ends_with(")\n\n아래\n"), "I-5 the text below was changed: {written:?}");
     let drawn = h.text.subviews().into_iter().filter(|view| view.isKindOfClass(class!(StologyInlineMarkdownImage))).count();
     assert_eq!(drawn, 1, "I-5 the dropped picture is not drawn");
     undo(h);

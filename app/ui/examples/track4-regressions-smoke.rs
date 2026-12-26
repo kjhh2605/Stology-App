@@ -124,9 +124,23 @@ unsafe fn check_image_file_replace_and_delete(dir: &Path) -> Result<(), String> 
     let (_w, _s, text) = make_window_editor(700.0, 600.0);
     let img_path = dir.join("img_dyn.png");
     std::fs::write(&img_path, make_png(120, 80, [255, 0, 0, 255])).unwrap();
-    let doc = "앞\n\n![동적](img_dyn.png)\n\n뒤\n";
+    let doc = "앞\n\n![동적](img_dyn.png)\n\n뒤\n다음 문단\n여기에서 입력";
     text.setString(&NSString::from_str(doc));
     editor::style_with_base(&text, Some(dir));
+    let write_at_end = |value: &str| {
+        use objc2_foundation::NSRange;
+        let end = NSRange::new(text.string().length(), 0);
+        text.setSelectedRange(end);
+        let _: () = msg_send![&*text, insertText:&*NSString::from_str(value), replacementRange:end];
+        editor::style_if_changed(&text, Some(dir));
+    };
+    // An unresolved image displays its alt text between the hidden brackets.
+    let alt_font = || {
+        let storage = text.textStorage().unwrap();
+        let font: Retained<NSFont> = msg_send![&*storage, attribute:NSFontAttributeName,
+            atIndex:5usize, effectiveRange:std::ptr::null_mut::<objc2_foundation::NSRange>()];
+        font.pointSize()
+    };
 
     let imgs0 = inline_images(&text);
     if imgs0.len() != 1 {
@@ -136,7 +150,7 @@ unsafe fn check_image_file_replace_and_delete(dir: &Path) -> Result<(), String> 
     // Overwrite file on disk with different dimensions (240x160)
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&img_path, make_png(240, 160, [0, 0, 255, 255])).unwrap();
-    editor::replace_document(&text, "앞\n\n![동적](img_dyn.png)\n\n뒤 수정\n");
+    write_at_end(" 수정");
     let imgs1 = inline_images(&text);
     if imgs1.len() != 1 || (imgs1[0].frame().size.width - 240.0).abs() > 1.0 {
         return Err(format!(
@@ -147,13 +161,132 @@ unsafe fn check_image_file_replace_and_delete(dir: &Path) -> Result<(), String> 
 
     // Delete file on disk
     std::fs::remove_file(&img_path).unwrap();
-    editor::replace_document(&text, "앞\n\n![동적](img_dyn.png)\n\n뒤 삭제\n");
+    write_at_end(" 삭제");
     let imgs2 = inline_images(&text);
     if !imgs2.is_empty() {
         return Err(format!(
             "InlineImage remained visible ({} views) after image file deleted from disk",
             imgs2.len()
         ));
+    }
+    if alt_font() < 1.0 {
+        return Err("the link to a deleted image is still invisible".to_owned());
+    }
+    std::fs::write(&img_path, make_png(120, 80, [255, 0, 0, 255])).unwrap();
+    write_at_end(" 복구");
+    if alt_font() >= 1.0 || inline_images(&text).len() != 1 {
+        return Err("the restored image overlaps its source".to_owned());
+    }
+    text.setString(&NSString::from_str("앞\n\n![](missing.png)\n"));
+    editor::style_with_base(&text, Some(dir));
+    if alt_font() < 1.0 || !inline_images(&text).is_empty() {
+        return Err("a broken image without a label left an invisible line".to_owned());
+    }
+    Ok(())
+}
+
+unsafe fn check_image_directory(dir: &Path) -> Result<(), String> {
+    let (_w, _s, text) = make_window_editor(700.0, 600.0);
+    let sub = dir.join("다른 폴더");
+    std::fs::create_dir(&sub).unwrap();
+    for (base, width) in [(dir, 120), (sub.as_path(), 240)] {
+        std::fs::write(base.join("same.png"), make_png(width, 80, [40, 180, 90, 255])).unwrap();
+    }
+    let doc = "앞\n\n![사진](same.png)\n\n뒤";
+    text.setString(&NSString::from_str(doc));
+    editor::style_with_base(&text, Some(dir));
+    editor::style_if_changed(&text, Some(&sub));
+    let width = || inline_images(&text).first().map(|v| v.frame().size.width.round() as usize);
+    if width() != Some(240) {
+        return Err(format!("the previous folder's image survived a move: {:?}", width()));
+    }
+    editor::refresh_theme(&text);
+    let _: () = msg_send![&*text, insertText:&*NSString::from_str("글"), replacementRange:objc2_foundation::NSRange::new(text.string().length(), 0)];
+    if width() != Some(240) {
+        return Err("the relative image disappeared after changing theme and typing".into());
+    }
+    Ok(())
+}
+
+unsafe fn check_diagram_refresh(dir: &Path) -> Result<(), String> {
+    use stology_core::diagram_svg::{Diagram, Element, Kind};
+    let (_w, _s, text) = make_window_editor(700.0, 600.0);
+    let name = ".diagram/abcd1234-1234-1234-1234-123456789012.svg";
+    std::fs::create_dir_all(dir.join(".diagram")).unwrap();
+    let doc = format!("수업\n\n![그림](<{name}>)\n\n아래");
+    let mut shape = Element::new(1, Kind::Rect, [20., 20.]);
+    shape.b = [140., 95.];
+    let diagram = Diagram(vec![shape]);
+    let write = |title| std::fs::write(dir.join(name), diagram.svg(title).unwrap()).unwrap();
+    write("처음");
+    text.setString(&NSString::from_str(&doc));
+    editor::style_with_base(&text, Some(dir));
+    let first = inline_images(&text).pop().ok_or("missing diagram")?;
+    let before = first.downcast_ref::<NSImageView>().unwrap().image().unwrap();
+    write("수정");
+    editor::refresh_diagram(&text, dir, name);
+    let view = inline_images(&text).pop().ok_or("missing updated diagram")?;
+    let after = view.downcast_ref::<NSImageView>().unwrap().image().unwrap();
+    let title: Retained<NSString> = msg_send![&*view, accessibilityLabel];
+    if Retained::as_ptr(&before) == Retained::as_ptr(&after) || !title.to_string().contains("수정") {
+        return Err("a same-sized diagram kept its old picture or title".into());
+    }
+    assert_eq!(text.string().to_string(), doc);
+    Ok(())
+}
+
+/// A sequential scan of more than 256 files used to evict every image,
+/// including the one on screen, on each keystroke.
+unsafe fn check_many_images(dir: &Path) -> Result<(), String> {
+    use objc2_foundation::NSRange;
+    let (_w, _s, text) = make_window_editor(700.0, 500.0);
+    let mut note = String::from("여기에서 쓴다\n\n");
+    let bytes = make_png(60, 45, [10, 80, 200, 255]);
+    for i in 0..257 {
+        std::fs::write(dir.join(format!("pic-{i}.png")), &bytes).unwrap();
+        note.push_str(&format!("![사진](pic-{i}.png)\n\n"));
+    }
+    std::fs::write(dir.join("pic-256.png"), make_png(127, 91, [255, 0, 0, 255])).unwrap();
+    note.push_str("마지막 문단");
+    text.setString(&NSString::from_str(&note));
+    text.setSelectedRange(NSRange::new(0, 0));
+    editor::style_with_base(&text, Some(dir));
+    let first = || -> Retained<NSImage> {
+        let view = inline_images(&text).into_iter()
+            .min_by(|a, b| a.frame().origin.y.total_cmp(&b.frame().origin.y)).unwrap();
+        msg_send![&*view, image]
+    };
+    let visible = first();
+    let mut elapsed = Vec::new();
+    for _ in 0..12 {
+        let start = std::time::Instant::now();
+        let at: NSRange = msg_send![&*text, selectedRange];
+        let _: () = msg_send![&*text, insertText:&*NSString::from_str("가"), replacementRange:at];
+        elapsed.push(start.elapsed());
+    }
+    elapsed.sort_unstable();
+    println!("257 linked images, typing p50 {:?}", elapsed[elapsed.len() / 2]);
+    if Retained::as_ptr(&visible) != Retained::as_ptr(&first()) {
+        return Err("a visible image was loaded again while typing".into());
+    }
+    assert_eq!(text.string().to_string(), format!("{}{note}", "가".repeat(12)));
+    // Prepending an image changes the ordinal of every other image.
+    // The first original image is still visible and can keep its bitmap.
+    std::fs::write(dir.join("new.png"), make_png(33, 26, [255, 0, 0, 255])).unwrap();
+    let prefix = NSString::from_str("![추가](new.png)\n\n");
+    let _: () = msg_send![&*text, insertText:&*prefix, replacementRange:NSRange::new(0, 0)];
+    if !inline_images(&text).iter().any(|view| {
+        let bitmap: Retained<NSImage> = msg_send![&**view, image];
+        Retained::as_ptr(&visible) == Retained::as_ptr(&bitmap)
+    }) {
+        return Err("prepending a picture evicted unrelated visible pictures".into());
+    }
+    let _: () = msg_send![&*text, moveToEndOfDocument:std::ptr::null::<objc2::runtime::AnyObject>()];
+    spin(0.05);
+    editor::style_if_changed(&text, Some(dir));
+    if !inline_images(&text).iter().any(|view| (view.frame().size.width - 127.0).abs() < 1.0) {
+        return Err(format!("last image missing after scroll: {:?} of {:?}, images {:?}",
+            text.visibleRect(), text.frame(), image_frames(&text)));
     }
     Ok(())
 }
@@ -281,7 +414,10 @@ fn main() {
         let checks = [
             ("scroll_observer_fires", check_scroll_observer_fires(temp_dir.path())),
             ("image_file_replace_and_delete", check_image_file_replace_and_delete(temp_dir.path())),
+            ("image_directory", check_image_directory(temp_dir.path())),
+            ("diagram_refresh", check_diagram_refresh(temp_dir.path())),
             ("selected_image_reuse", check_selected_image_reuse(temp_dir.path())),
+            ("many_images", check_many_images(temp_dir.path())),
             ("images_stay_while_typing_at_end", check_images_stay_while_typing_at_end(temp_dir.path())),
         ];
         let mut failed = 0usize;
