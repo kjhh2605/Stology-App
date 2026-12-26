@@ -3,6 +3,20 @@
     <channel>
         <title>Stology</title>
         <item>
+            <title>1.0.3</title>
+            <pubDate>Sat, 26 Dec 2026 23:54:40 +0900</pubDate>
+            <sparkle:version>14</sparkle:version>
+            <sparkle:shortVersionString>1.0.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.3/Stology-Local-1.0.3-arm64.dmg" length="15021280" type="application/octet-stream" sparkle:edSignature="UGu9h70I1f6zhkJPeD2WSYYgtO9iE2AoK/oBwhriYAKPHu71nlsy4MvD7lLUERWaX+K9etV24lVCuGtRAdddDA=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.3/Stology14-13.delta" sparkle:deltaFrom="13" length="1446078" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976432" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="CiXy9sy11lxl7c7Lx34sYamMdmkVC9RkXsTmXlae/0KOfdZVGdhGdlHFtF5vkpfhr3JIw7YAM5EkXylcF0hoDA=="/>
+                <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.3/Stology14-12.delta" sparkle:deltaFrom="12" length="2832886" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976432" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="5LhAo9KW5IfVjo2lFfmD0aZiTqKr4Uug0GatIDQIEXyZC4g2jrExObjMiqUJX9+SMR6WUXhpKOV4qp1P8eCXAA=="/>
+                <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.3/Stology14-11.delta" sparkle:deltaFrom="11" length="2794498" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976432" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="wNwf7LqCplGnppybLWd3tP3Gz728Cui/d/9uDOgny1MDJu21hEwAY15GItZwB7pUBg2vxgdnMFqB7q7SWZyOCw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.0.2</title>
             <pubDate>Wed, 16 Dec 2026 14:38:58 +0900</pubDate>
             <sparkle:version>13</sparkle:version>
@@ -26,15 +40,6 @@
             <sparkle:deltas>
                 <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.1/Stology12-11.delta" sparkle:deltaFrom="11" length="963350" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976432" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="R3m9Rb8iERO5qOoVWELLUJTfnNvkcTL7eO79QVkgEJVDPS3fESpGso/DOmGeh5yU8+P0EkFa5Y8ATj1CgZ0UDA=="/>
             </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.0.0</title>
-            <pubDate>Mon, 14 Dec 2026 02:54:01 +0900</pubDate>
-            <sparkle:version>11</sparkle:version>
-            <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kjhh2605/Stology-App/releases/download/v1.0.0/Stology-Local-1.0.0-arm64.dmg" length="13516599" type="application/octet-stream" sparkle:edSignature="oY2h4tRQn7T7tChFYUWtJOAyb+igVXD5r8sg9POqL/mjsJd6SGzY2hQHu3HiUEMaAFbygplS/dZ/YO98RM9BCQ=="/>
         </item>
     </channel>
 </rss>
